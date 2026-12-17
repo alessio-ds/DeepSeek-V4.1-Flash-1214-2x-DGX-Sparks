@@ -1,5 +1,33 @@
 # Changelog
 
+## 2026-12-16 (v1.4.2)
+
+- **Content-keyed image prompt caching & image-aware prefill pieces (`0088`, `0090`–`0093`, #189, #214, fixes #190, #168, #177):**
+  - `0088`: Content-keys image rows in the session store so multi-turn agent conversations with early screenshots reuse the prompt cache *past* images instead of re-prefilling from the first image.
+  - `0090`–`0092`: Adds opt-in multi-mark session snapshots (`SESSION_MARKS=1`, default `0`) for system-prefix and long-prompt rewind reuse, and unifies `sched_host.lookFn` + `target.begin` through `kv.vision_pieces.Plan` so resuming cached prompts with images under `PREFILL_PIECES=1` never desyncs into `error.NotAChain`.
+  - `0093`: Hardening from Codex review — accepts bounded virtual image IDs on NVMe session restore (`session_codec.zig`), bumps TP session protocol identity `5 → 6` for the new `op_sess_admit` key payload, excludes image-reading segments from batched `pieces()`/`replays()` independently of `IMAGES_MODE`, includes `images`/`image_bias` in persistent `session_identity`, clears borrowed `slot_images` on `clearMedia()`, rejects malformed sidecar hashes instead of collapsing to `0`, and preserves `0077`'s `decode_rows=512` default.
+- **Smoothness benchmark (`tools/smoothness.py`, #219 + M6):** Uses `client.MODEL` default (honoring `SERVED_NAME` / `DERISKED=1`), supports `--suite all`, and reads SSE lines via `resp.readline()` so HTTP/1.1 chunked responses decode cleanly.
+
+## 2026-12-16 (v1.4.1)
+
+- **Multi-stream CUDA data races (`0079`, #217, fixes #216, #173, #210):** Awaits deferred mHC coefficients before `ced_stash` in `Seg.encoderEnd` (`TensorFold#9460`) and gives `0005` `PlainBlas` per-stream cuBLASLt workspaces instead of sharing one 8 MiB workspace across `b.stream` and `main`, fixing `<｜begin▁of▁sentence｜>` token-0 loops, cache poisoning, and cluster hangs under concurrent load.
+- **Host program cache memory leak (`0080`, #215, fixes #187, #193):** Bounds DeepSeek-V4.1 row and decode host program caches (`Batch.program()` / `Graphed.program()`) so CUDA graph eviction no longer leaks host allocations until `memguard` kills the server after hours of serving.
+- **Vision multi-image routing, video budget, EXIF & sidecar timeouts (`0074` update #188, `0081`–`0082` #175, `0087` #179, #199, fixes #195, #198):**
+  - Wires `Forward.images` / `Forward.image_bias` so multi-image requests use visual MoE bias and skip text Engram (`0081`), fixes `"max_frames"` vs `"frame_budget"` mismatch (`0082`), updates stale `"20 MB"` limit text to `128 MiB` (`#188`), applies `ImageOps.exif_transpose()` before vision grid planning (`#199`), and adds bounded vision sidecar connect/IO deadlines + `/health` vision reporting (`0087`).
+- **RoCE boot barrier & transport resilience (`0083` #200, `0084` #180, fixes #158):** Synchronizes ranks before boot-time RoCE collectives (`TensorFold#8461`) so skewed weight-load times don't trigger false `PoolExhausted`, and bounds full RoCE send-ring waits with `reapWait` deadlines while surfacing transport failures to the model supervisor.
+- **Anthropic Messages thinking & cut tool calls (`0085` #202, `0086` #185, fixes #203):** Ports `0029-anthropic-budget-default.patch` so Anthropic `thinking: {"type": "enabled"}` without `budget_tokens` uses the server default instead of HTTP 400 (plus docs in `README.md`), and withholds incomplete unparseable tool calls cut by `max_tokens` in non-streamed chat replies (`TensorFold#8507`).
+- **Launcher & script fixes (#183, #218):** Runs remote worker SSH commands under `bash -c` so workers with `zsh` as login shell work cleanly (`#183`), and rejects failed checkpoint `sha256sum` reads instead of emitting an empty-stdin fingerprint (`#218`).
+
+## 2026-12-16 (v1.4)
+
+- **Concurrent streaming smoothness (`zig/patches-upstream/0077`–`0078`, `tools/smoothness.py`):**
+  - `0077`: Adaptive prefill chunking (`PREFILL_PIECES=1`, `PREFILL_DECODE_ROWS=512` → `TF_DSV41_PREFILL_DECODE_ROWS=512`) keeps full 2048-row prefill chunks when idle and caps prefill pieces to 512 rows while decoders are active; adds admission fairness yielding a decode round between back-to-back prompt admissions, and vision-safe per-slot `begin`/`piece`/`finish` handling.
+  - `0078`: Enables `TCP_NODELAY` on HTTP server sockets, cancels engine work immediately on client disconnect during prefill/hidden generation, and adds a bounded per-stream adaptive SSE pacer (`SSE_PACE=1` → `TF_SSE_PACE=1`, EMA-paced with `<=35 ms` max hold, immediate flush on first token / tool-call start / completion, fast drain on copy/spec bursts).
+  - Verified live on 2× DGX Spark via `tools/smoothness.py`: interrupted `C=2` max freeze `13.88 s → 641 ms` (`21.7×` lower), interrupted `C=3` max freeze `6.38 s → 487 ms` (`13.1×` lower, `0` stalls `>500 ms`), steady `C=2` P50 `58.7 → 18.0 ms` (`-69%`) / P99 `121.2 → 50.3 ms` (`-59%`), steady `C=4` P50 `63.1 → 24.2 ms` (`-62%`), tool-call streaming P99 `105.3 → 43.7 ms` (`0` gaps `>100 ms`).
+- **Optional `spark-attic` GB10 display-carveout support (`SPARK_ATTIC=auto|1|0`):**
+  - Auto-detects [`bertholomus/spark-attic`](https://github.com/bertholomus/spark-attic) (`atticd`) per rank in `start.sh` and wires TensorFold's native `TF_CUDA_CARVEOUT` daemon source to offload KV pool family tensors into unused GB10 display memory (~2 GiB/Spark on headless nodes; measured `+2.20 GiB` free RAM on a `2,044 MiB` node).
+  - Completely transparent when `spark-attic` is not installed (or when a display is active): silently falls back per rank to ordinary device memory with zero extra mounts or env vars.
+
 ## 2026-12-15 (v1214)
 
 - Add `DERISKED=0|1` flag (default `0`) in `scripts/config.sh`, `scripts/prepare.sh`, `scripts/local.sh.example`, and `README.md`: setting `DERISKED=1` selects [`Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw) (`MODEL_DIR=~/models/hf/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw`, `SERVED_NAME=DeepSeek-V4.1-Flash-1214-DERISKED`), isolates per-model caches (`prepared`, `assets`, `sessions`, `cache`), guards against accidentally reusing the stock `MODEL_DIR`, and reuses the packed 1214 Engram shards.

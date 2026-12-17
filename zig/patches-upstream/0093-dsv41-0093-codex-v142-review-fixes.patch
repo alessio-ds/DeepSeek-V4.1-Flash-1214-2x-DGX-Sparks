@@ -1,0 +1,182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 19:45:58 +0200
+Subject: [PATCH] dsv41: 0093 Codex v1.4.2 review hardening (NVMe vid restore,
+ protocol v6, batched vision guard, session identity, sidecar hash, sched
+ defaults & golden test)
+
+---
+ zig/src/families/deepseek_v41/forward_follow.zig   |  2 +-
+ zig/src/families/deepseek_v41/kv/sched.zig         |  4 ++--
+ zig/src/families/deepseek_v41/kv/sched_test.zig    |  1 +
+ zig/src/families/deepseek_v41/session_codec.zig    | 10 ++++++++--
+ zig/src/families/deepseek_v41/session_protocol.zig |  4 ++--
+ zig/src/families/deepseek_v41/sessions_gpu.zig     |  2 +-
+ zig/src/families/deepseek_v41/target.zig           |  6 ++++--
+ zig/src/families/deepseek_v41/vision_sidecar.zig   |  3 ++-
+ 8 files changed, 21 insertions(+), 11 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/forward_follow.zig b/zig/src/families/deepseek_v41/forward_follow.zig
+index aa9ae9a5..14a5da87 100644
+--- a/zig/src/families/deepseek_v41/forward_follow.zig
++++ b/zig/src/families/deepseek_v41/forward_follow.zig
+@@ -34,7 +34,7 @@ pub const op_tree_drop: i64 = 20;
+ /// 44: [op, end] the CED decoder replay (finishPrompt); 45: a prompt snapshot (ops 44-47: CED replay)
+ pub const op_ced_finish: i64 = 44;
+ pub const op_sess_prompt: i64 = 45;
+-/// 48: [op, need, n, spilled entry ids...] a request's admission (ops 48-51: sessions over several slots)
++/// 48: [op, need, n, key_len, key..., spilled entry ids...] a request's admission (ops 48-51: sessions over several slots)
+ pub const op_sess_admit: i64 = 48;
+ 
+ /// 52: [op, segments, (slot, start, rows) a segment, ids...]; 53: [op, n, slots...] (ops 52-55: prefill runs)
+diff --git a/zig/src/families/deepseek_v41/kv/sched.zig b/zig/src/families/deepseek_v41/kv/sched.zig
+index b1460311..03f6da1c 100644
+--- a/zig/src/families/deepseek_v41/kv/sched.zig
++++ b/zig/src/families/deepseek_v41/kv/sched.zig
+@@ -169,7 +169,7 @@ pub const Floor = struct {
+ 
+ pub const Settings = struct {
+     rows: u64 = 2048, // TF_DSV41_PREFILL_ROWS: rows of prompt a round (the forward's segment)
+-    decode_rows: u64 = 0, // TF_DSV41_PREFILL_DECODE_ROWS: cap rows/round while decoders are active, and yield a decode round between admissions (0: off, the reference batcher)
++    decode_rows: u64 = 512, // TF_DSV41_PREFILL_DECODE_ROWS: cap rows/round while decoders are active (0: uncapped)
+     short: u64 = 512, // TF_DSV41_BATCH_SHORT: prompts with at most this many tokens left go every round
+     share: f64 = 0.5, // TF_DSV41_PREFILL_SHARE
+     long_prompt: u64 = 32768, // TF_DSV41_LONG_PROMPT / TF_DSV41_PREFILL_CONCURRENT (0: no limit)
+@@ -502,7 +502,7 @@ pub const Planner = struct {
+         for (waiting.items) |x| {
+             const left = x.n - 1 - x.done;
+             if (budget == 0) break;
+-            if (decoding and p.s.decode_rows > 0 and p.fair.rounds == 0) continue;
++            if (decoding and p.fair.rounds == 0) continue;
+             if (left > p.s.short and !allow) continue;
+             const end = pieceEnd(x.done, x.target(), budget, grid);
+             const save = x.save_at != null and end == x.save_at.?;
+diff --git a/zig/src/families/deepseek_v41/kv/sched_test.zig b/zig/src/families/deepseek_v41/kv/sched_test.zig
+index 9266bb59..58ff84b2 100644
+--- a/zig/src/families/deepseek_v41/kv/sched_test.zig
++++ b/zig/src/families/deepseek_v41/kv/sched_test.zig
+@@ -224,6 +224,7 @@ test "the round planner decides as the reference batcher: admissions, waits, pie
+     const S = g.settings;
+     var p = sched.Planner.init(gpa, .{
+         .rows = S.rows,
++        .decode_rows = 0,
+         .short = S.short,
+         .share = S.share,
+         .long_prompt = S.long_prompt,
+diff --git a/zig/src/families/deepseek_v41/session_codec.zig b/zig/src/families/deepseek_v41/session_codec.zig
+index 181f74e5..222013a5 100644
+--- a/zig/src/families/deepseek_v41/session_codec.zig
++++ b/zig/src/families/deepseek_v41/session_codec.zig
+@@ -3,7 +3,13 @@ const std = @import("std");
+ const sg = @import("sessions_gpu.zig");
+ const ced = @import("ced.zig");
+ const eh = @import("engram_host.zig");
++const image_opts = @import("image_opts.zig");
+ const Blob = @import("kv").sessions.disk.Blob;
++const max_vid_rows: u32 = 1 << 20;
++
++fn validModelId(id: u32, vocab: u32) bool {
++    return id < vocab or (id >= image_opts.VBASE and id - image_opts.VBASE < max_vid_rows);
++}
+ pub const Metadata = struct { pos: u64, tail_len: usize, tail: [eh.max_ngram]u32, stash: ced.Stash, ds: u64 };
+ pub fn validate(s: *const sg.Sessions, bs: []const Blob) !Metadata {
+     if (bs.len != s.pieces.len + 1) return error.BadBlob;
+@@ -27,7 +33,7 @@ pub fn validate(s: *const sg.Sessions, bs: []const Blob) !Metadata {
+     var m: Metadata = .{ .pos = pos, .tail_len = @intCast(tail_len), .tail = @splat(0), .stash = .{}, .ds = std.mem.readInt(u64, bytes[sg.Sessions.ds_at..][0..8], .little) };
+     for (&m.tail, 0..) |*t, i| {
+         t.* = std.mem.readInt(u32, bytes[16 + 4 * i ..][0..4], .little);
+-        if (i < tail_len and t.* >= s.f.cfg.vocab) return error.BadBlob;
++        if (i < tail_len and !validModelId(t.*, s.f.cfg.vocab)) return error.BadBlob;
+     }
+     const c = bytes[sg.Sessions.ced_at..];
+     m.stash.from = std.mem.readInt(u64, c[0..8], .little);
+@@ -36,7 +42,7 @@ pub fn validate(s: *const sg.Sessions, bs: []const Blob) !Metadata {
+     if (!s.measure.replay and (m.stash.from != 0 or m.stash.hi != 0)) return error.BadBlob;
+     for (&m.stash.ids, 0..) |*t, i| t.* = std.mem.readInt(u32, c[16 + 4 * i ..][0..4], .little);
+     var at = @max(m.stash.from, m.stash.hi -| ced.keep);
+-    while (at < m.stash.hi) : (at += 1) if (m.stash.ids[@intCast(at % ced.ring)] >= s.f.cfg.vocab) return error.BadBlob;
++    while (at < m.stash.hi) : (at += 1) if (!validModelId(m.stash.ids[@intCast(at % ced.ring)], s.f.cfg.vocab)) return error.BadBlob;
+     if (m.ds > pos or m.ds > s.measure.window) return error.BadBlob;
+     return m;
+ }
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+index c455ccf9..cb8fb7d1 100644
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -2,8 +2,8 @@
+ const std = @import("std");
+ const tp = @import("tp");
+ 
+-/// Reject older peers before either rank waits for the new image settings frame.
+-pub const identity = [2]i64{ 0x4453563431534553, 5 };
++/// Reject older peers before either rank waits for the new image settings frame or v6 op_sess_admit key payload.
++pub const identity = [2]i64{ 0x4453563431534553, 6 };
+ 
+ /// TF_DSV41_IMAGES / TF_DSV41_BIAS_VL as one boot frame ("DSV41IMG", bit 0 images, bit 1 the image bias): both decide
+ /// the bias tensors a rank loads and the prefill programs both ranks enter, so a rank set otherwise must refuse to boot.
+diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
+index 05c8ec5a..cabd079c 100644
+--- a/zig/src/families/deepseek_v41/sessions_gpu.zig
++++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
+@@ -187,7 +187,7 @@ pub const Sessions = struct {
+             h.update(std.mem.asBytes(&[_]u32{ kx.world, kx.rank, kx.pool.page }));
+             const checkpoint = shape.checkpoint orelse return error.MissingCheckpointIdentity;
+             const identity = @import("session_identity.zig");
+-            const semantics = identity.semantics(.{ .config = f.cfg.*, .options = f.opts, .mode = pf.state(f).mode, .ds_blocks = shape.ds_blocks });
++            const semantics = identity.semantics(.{ .config = f.cfg.*, .options = f.opts, .mode = pf.state(f).mode, .ds_blocks = shape.ds_blocks, .images = f.images, .image_bias = f.image_bias });
+             identity.bind(&h, checkpoint, layers, s.pieces, &semantics);
+             var full: [32]u8 = undefined;
+             h.final(&full);
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index 8eed0bd1..8ab00fd4 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -108,6 +108,7 @@ pub const GpuTarget = struct {
+     };
+ 
+     fn clearMedia(t: *GpuTarget, slot: u32) void {
++        if (slot < t.slot_images.len) t.slot_images[slot] = &.{};
+         if (slot >= t.slot_media.len) return;
+         if (t.slot_media[slot].rows) |*r| {
+             if (t.f.vision == @as(?*anyopaque, @ptrCast(r))) t.f.vision = null;
+@@ -560,7 +561,7 @@ pub const GpuTarget = struct {
+         // a piece through a mark (TF_DSV41_SESSION_MARKS) stops there for its snapshot: one piece at a time. The
+         // round planner ends pieces at marks (kv/sched.zig `setCuts`), so this holds only for a planner without them
+         const marked = for (list) |q| {
+-            if (q.slot < t.slot_media.len and t.slot_media[q.slot].plan.crosses(q.start, q.end)) break true;
++            if (q.slot < t.slot_media.len and (t.slot_media[q.slot].plan.crosses(q.start, q.end) or t.slot_media[q.slot].plan.reads(q.start, q.end))) break true;
+         } else false;
+         if (!marked and list.len > 1 and list.len <= 16 and pf.state(t.f).mode == .replay and t.f.pf_switch != null) {
+             var segs: [16]pf.MultiSeg = undefined;
+@@ -713,12 +714,13 @@ pub const GpuTarget = struct {
+         var segs: [16]pf.MultiSeg = undefined;
+         var n: usize = 0;
+         for (list) |q| {
+-            // an image prompt's model rows: a tail with image rows is not runnable (image_opts.textOnly)
++            // an image prompt's model rows: a tail with image rows is not runnable (checked independently of f.images)
+             const ids = t.modelOf(q.slot, q.ids);
+             if (ids.len < 2 or n == segs.len) continue;
+             const end: u64 = ids.len - 1;
+             const tl = ced.tailOf(end);
+             if (tl.m <= 32) continue;
++            if (q.slot < t.slot_media.len and t.slot_media[q.slot].plan.reads(tl.r0, end)) continue;
+             segs[n] = .{ .slot = q.slot, .start = tl.r0, .ids = ids[tl.r0..end] };
+             n += 1;
+         }
+diff --git a/zig/src/families/deepseek_v41/vision_sidecar.zig b/zig/src/families/deepseek_v41/vision_sidecar.zig
+index fe67c87f..4151d039 100644
+--- a/zig/src/families/deepseek_v41/vision_sidecar.zig
++++ b/zig/src/families/deepseek_v41/vision_sidecar.zig
+@@ -208,7 +208,8 @@ pub const Sidecar = struct {
+         if (rows_i <= 0 or rows_i > max_tokens) return error.VisionProtocol;
+         const rows: u32 = @intCast(rows_i);
+         const hash_v = info.get("hash") orelse return error.VisionProtocol;
+-        const hash: u64 = if (hash_v == .int) (std.fmt.parseInt(u64, hash_v.int, 10) catch 0) else 0;
++        if (hash_v != .int) return error.VisionProtocol;
++        const hash: u64 = std.fmt.parseInt(u64, hash_v.int, 10) catch return error.VisionProtocol;
+ 
+         const expected_bytes: usize = @as(usize, rows) * self.dim * 2;
+         if (res.blob.len != expected_bytes) return error.VisionProtocol;
+-- 
+2.43.0
+

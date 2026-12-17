@@ -1,0 +1,512 @@
+Subject: [PATCH] dsv41: 0080 bound the row and decode host program caches
+
+Batch.program() and Graphed.program() emitted one host program per
+(rows, context bucket) graph key into the Forward's long-lived arena and
+kept it for the life of the process. Both halves of a split window share
+one program. Graph eviction freed the CUDA graph but not its host
+program, so host memory grew with each new key (about 4-6 MB for a
+row-mode program) and did not come back when the graph cache shrank.
+
+Each program now lives in its own arena. On a miss, a full cache frees
+the least recently used entries before it emits the replacement. The
+current borrowers (Batch.current, Graphed.current, the front boundary and
+candidates) are cleared before a lookup can free them.
+
+TF_DSV41_PROGRAMS_MAX sets the limit per cache and rank. Default:
+max(128, 2 x TF_DSV41_GRAPHS_MAX). 0 keeps the old unbounded caches.
+Evictions are logged at powers of two.
+---
+ docs/environment-names.md                     |  1 +
+ docs/environment.md                           |  3 +-
+ zig/src/families/deepseek_v41/batch.zig       | 13 ++--
+ zig/src/families/deepseek_v41/batch_graph.zig | 16 ++--
+ .../deepseek_v41/device_host_test.zig         |  1 +
+ .../deepseek_v41/env_validate_test.zig        |  2 +-
+ .../families/deepseek_v41/forward_graph.zig   | 42 ++++++++--
+ zig/src/families/deepseek_v41/graphs.zig      | 47 +++++++++++
+ zig/src/families/deepseek_v41/profile.zig     |  2 +
+ .../families/deepseek_v41/program_test.zig    | 77 +++++++++++++++++++
+ zig/src/platform/environment_deepseek.zig     |  9 +++
+ .../platform/environment_deepseek_test.zig    |  2 +
+ zig/src/platform/environment_valid_cases.zig  |  2 +-
+ zig/tests/fixtures/gradient-serving.tsv       |  2 +-
+ 14 files changed, 197 insertions(+), 22 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/program_test.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 16fd3d25c..0ac8b4224 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -527,6 +527,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_PREPARED_VERIFY` | tool, test | other |
+ | `TF_DSV41_PREPARED_WRITE` | tool, test | writes |
+ | `TF_DSV41_PROFILE` | tool, test | writes |
++| `TF_DSV41_PROGRAMS_MAX` | tool, test | other |
+ | `TF_DSV41_PROMPT_PROF` | tool, test | logs |
+ | `TF_DSV41_PROMPT_TAIL` | tool, test | other |
+ | `TF_DSV41_PRUNE_KIT` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 6b85b55d9..725fb4777 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -567,7 +567,7 @@ The trace does not reset these counters. Null physical fields and incomplete/eve
+ ### DeepSeek V4.1 runtime settings
+ 
+ These settings are checked when the DeepSeek family opens, before assets or GPU resources.
+-The parser treats unset or blank text as absent, except the stall timeout, draft-graph maximum/group, graph cache maximum/growth controls and session residency/staging controls, whose current readers refuse blank; graph bucket/rows use the reader-specific rules below.
++The parser treats unset or blank text as absent, except the stall timeout, draft-graph maximum/group, graph cache maximum/growth controls, the host program limit and session residency/staging controls, whose current readers refuse blank; graph bucket/rows use the reader-specific rules below.
+ Readers retain their own defaults and presence checks: blank `TF_DSV41_LOOKUP` disables lookup, and presence readers see the original text.
+ `TF_DSV41_BOOT_MEASURED` retains its legacy fallback to automatic selection for unrecognized text.
+ Paths keep each reader's original trimming; control characters are refused without printing the path.
+@@ -604,6 +604,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_ENGRAM_GATE_TIMEOUT_S` | a finite number from 0 to 9223372036 (default 30) |
+ | `TF_DSV41_ENGRAM_WAIT_S` | a finite number from 0 to 18446744073 (default 300) |
+ | `TF_DSV41_GRAPHS_MAX` | a whole graph-cache maximum from 0 to 2147483647 (unset: 48; blank refused) |
++| `TF_DSV41_PROGRAMS_MAX` | a whole host-program maximum per cache (row and decode) from 0 to 4294967295 (unset: larger of 128 and twice TF_DSV41_GRAPHS_MAX; 0: unlimited; blank refused) |
+ | `TF_DSV41_GRAPH_BUCKET` | a whole count 1..4294967295 (default 2048); graph capture refuses blank and padded text, while draft pricing trims text and treats blank as unset |
+ | `TF_DSV41_GRAPH_BUCKET_GROW` | a finite graph bucket growth factor from 1 to 16 (unset: 1.25; blank refused) |
+ | `TF_DSV41_GRAPH_ROWS_MAX` | a whole count 0..18446744073709551615 (default 64); graph capture requires 1–64 and refuses blank and padded text, while draft pricing trims text, treats blank as unset and clamps to 1–64 |
+diff --git a/zig/src/families/deepseek_v41/batch.zig b/zig/src/families/deepseek_v41/batch.zig
+index b1cdff3dc..33ab59873 100644
+--- a/zig/src/families/deepseek_v41/batch.zig
++++ b/zig/src/families/deepseek_v41/batch.zig
+@@ -50,9 +50,7 @@ pub const Batch = struct {
+     /// with taps: the pending windows' taps rows of a round split over forwards (taps_stash_role), null without
+     taps_stash: ?cuda.DeviceBuffer = null,
+     stages: std.ArrayList(graphs.EngramStage) = .empty,
+-    /// each key's row program (emitted once, the forward's arena)
+-    programs: std.AutoHashMapUnmanaged(graphs.Key, []const calls.Call) = .empty,
+-    taps_at: std.AutoHashMapUnmanaged(graphs.Key, ?usize) = .empty, // each key's program's last "w.taps" call, cached
++    programs: graphs.Programs(batch_graph.Program) = .{},
+     g: ?Graphs = null,
+     pend: []?Pend,
+     /// the last window's rows (real, padded)
+@@ -71,7 +69,7 @@ pub const Batch = struct {
+         rows: u64 = 0,
+         padded: u64 = 0,
+         split: u64 = 0,
+-        builds: u64 = 0, // first uses of a key: program emitted (host ms in build_ns); `eager`: windows without a graph
++        builds: u64 = 0, // program cache misses; `eager`: windows without a graph
+         build_ns: u64 = 0,
+         captures: u64 = 0,
+         capture_ns: u64 = 0,
+@@ -164,7 +162,6 @@ pub const Batch = struct {
+         for (b.stages.items) |*st| st.deinit();
+         b.stages.deinit(b.gpa);
+         b.programs.deinit(b.gpa);
+-        b.taps_at.deinit(b.gpa);
+         b.tab.deinit();
+         b.gpa.free(b.pend);
+         b.gpa.destroy(b);
+@@ -237,7 +234,8 @@ pub const Batch = struct {
+         pt.mark(.tables);
+         const s = b.settings;
+         const key: graphs.Key = .{ .rows = R, .ctx = graphs.bucketOf(rowtab.lastPos(mix), s.bucket, s.grow) };
+-        const cs = try b.program(key, s);
++        const prog = try b.program(key, s);
++        const cs = prog.calls;
+         pt.mark(.program);
+         const r = f.runner;
+         b.lap(&tp, &b.stats.prep_ns);
+@@ -268,6 +266,7 @@ pub const Batch = struct {
+             b.hash_ids = ids;
+         }
+         defer {
++            b.current = &.{};
+             b.hash_mix = &.{};
+             b.hash_ids = &.{};
+         }
+@@ -283,7 +282,7 @@ pub const Batch = struct {
+         b.marked = false;
+         if (r.taps_mark) |*m| {
+             m.armed = true;
+-            b.marked = (b.taps_at.get(key) orelse null) != null;
++            b.marked = prog.taps_at != null;
+         }
+         defer if (r.taps_mark) |*m| {
+             m.armed = false;
+diff --git a/zig/src/families/deepseek_v41/batch_graph.zig b/zig/src/families/deepseek_v41/batch_graph.zig
+index 9b085c15d..a061bd320 100644
+--- a/zig/src/families/deepseek_v41/batch_graph.zig
++++ b/zig/src/families/deepseek_v41/batch_graph.zig
+@@ -21,22 +21,26 @@ pub fn body(ctx: *anyopaque, stream: cuda.Stream) anyerror!void {
+     try b.f.runner.window(b.current[b.span[0]..b.span[1]]);
+ }
+ 
++pub const Program = struct { calls: []const calls.Call, taps_at: ?usize };
++
+ /// The key's program: block.emit at R rows ending at the context bucket's end, in row mode.
+-pub fn program(b: *Batch, key: graphs.Key, s: graphs.Settings) ![]const calls.Call {
+-    if (b.programs.get(key)) |cs| return cs;
++pub fn program(b: *Batch, key: graphs.Key, s: graphs.Settings) !Program {
++    if (b.programs.lookup(key, s.programs_max, "row")) |p| return p;
+     const t0 = ph.nowNs();
+     defer {
+         b.stats.builds += 1;
+         b.stats.build_ns += ph.nowNs() - t0;
+     }
+     const f = b.f;
+-    const a = f.arena.allocator();
++    var arena = std.heap.ArenaAllocator.init(b.gpa);
++    errdefer arena.deinit();
++    const a = arena.allocator();
+     const start = graphs.emitStart(key.rows, key.ctx, s, @intCast(f.opts.limit));
+     const one = try block.emit(a, f.cfg, f.widths, rowOptions(f), try f.backbone(a), key.rows, start, true);
+     const cs = try rowmode.transform(a, one, key.rows, .{ .slots = b.ss.n, .rmax = b.cap, .pts = f.kv.?.slot.max_pages });
+-    try b.taps_at.put(b.gpa, key, run.lastTaps(cs));
+-    try b.programs.put(b.gpa, key, cs);
+-    return cs;
++    const prog: Program = .{ .calls = cs, .taps_at = run.lastTaps(cs) };
++    try b.programs.put(b.gpa, key, arena, prog);
++    return prog;
+ }
+ 
+ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!void {
+diff --git a/zig/src/families/deepseek_v41/device_host_test.zig b/zig/src/families/deepseek_v41/device_host_test.zig
+index 9b3a5a8ff..8cfd5f470 100644
+--- a/zig/src/families/deepseek_v41/device_host_test.zig
++++ b/zig/src/families/deepseek_v41/device_host_test.zig
+@@ -14,6 +14,7 @@ test {
+     _ = @import("slot_transactions_test.zig");
+     inline for (.{ @import("target.zig").GpuTarget, @import("batch.zig").Batch, @import("sampling_gpu.zig").GpuSampler, @import("grammar_gpu.zig").Masks, @import("sampling_dev.zig").Gpu, @import("dspark_gpu.zig").GpuPass, @import("dspark_slots.zig").SlotPass, @import("dspark_dev.zig").Dev, @import("sched_host.zig"), @import("phases_timed.zig"), @import("profile.zig"), @import("aot_needs.zig") }) |m| std.testing.refAllDecls(m);
+     _ = @import("rows_test.zig");
++    _ = @import("program_test.zig");
+     _ = @import("slot_drafts_test.zig");
+     _ = @import("slot_drafts_chain_test.zig");
+     _ = @import("multi_test.zig");
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 6f066493c..f13302c25 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 94, 51, 34, 51 }, counts);
++    try t.expectEqual([4]usize{ 123, 74, 45, 54 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/forward_graph.zig b/zig/src/families/deepseek_v41/forward_graph.zig
+index c6e25ff4f..3dff74060 100644
+--- a/zig/src/families/deepseek_v41/forward_graph.zig
++++ b/zig/src/families/deepseek_v41/forward_graph.zig
+@@ -79,6 +79,7 @@ pub fn graphedWindow(f: *Forward, ids: []const u32) !bool {
+     defer g.active = false;
+     r.glue = .{ .ctx = f, .run = glueFn };
+     g.current = cs;
++    defer g.current = &.{};
+     const t0 = ph.nowNs();
+     const fp = f.fingerprint(g);
+     // TF_DSV41_ROUND_GRAPH=split: the head's graph, then the tail's, launched while the GPU runs the head
+@@ -145,7 +146,7 @@ pub const Graphed = struct {
+     cache: graphs.Cache,
+     statics: graphs.Statics,
+     stages: std.ArrayList(graphs.EngramStage) = .empty,
+-    programs: std.AutoHashMapUnmanaged(graphs.Key, Program) = .empty,
++    programs: graphs.Programs(Program) = .{},
+     current: []const calls.Call = &.{},
+     front_boundary: ?block_stage.StageBoundary = null,
+     front_candidates: ?calls.Tensor = null,
+@@ -224,10 +225,15 @@ pub const Graphed = struct {
+         return null;
+     }
+ 
+-    /// The key's calls, emitted once (forward's arena) at the start that puts the window's end at its bucket's end.
++    /// The key's calls at the start that puts the window's end at its bucket's end.
+     fn program(g: *Graphed, f: *Forward, key: graphs.Key) !Program {
+-        if (g.programs.get(key)) |p| return p;
+-        const a = f.arena.allocator();
++        // The previous window's front download is done before the next lookup can evict its tensors.
++        g.front_boundary = null;
++        g.front_candidates = null;
++        if (g.programs.lookup(key, g.settings.programs_max, "decode")) |p| return p;
++        var arena = std.heap.ArenaAllocator.init(g.gpa);
++        errdefer arena.deinit();
++        const a = arena.allocator();
+         const start = graphs.emitStart(key.rows, key.ctx, g.settings, @intCast(f.opts.limit));
+         const prog: Program = if (f.front_stage) blk: {
+             const sw = try block_stage.emitFront(a, f.cfg, f.widths, f.opts, key.rows, start);
+@@ -235,7 +241,33 @@ pub const Graphed = struct {
+         } else .{
+             .calls = try block.emit(a, f.cfg, f.widths, f.opts, try f.backbone(a), key.rows, start, true),
+         };
+-        try g.programs.put(g.gpa, key, prog);
++        try g.programs.put(g.gpa, key, arena, prog);
+         return prog;
+     }
+ };
++
++test "row mode: a failed decode replacement releases the old front tensors and leaves no partial entry" {
++    const t = std.testing;
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const w = try @import("slot_drafts_fixture.zig").widths(arena.allocator());
++    const cfg: @import("config.zig").Config = .{};
++    var f = Forward.init(t.allocator, &cfg, &w, .{ .front_stage = true }, undefined, undefined);
++    defer f.arena.deinit();
++    f.front_stage = true;
++    var tracked = t.FailingAllocator.init(t.allocator, .{});
++    var g: Graphed = undefined;
++    g.gpa = tracked.allocator();
++    g.settings = .{ .programs_max = 1 };
++    g.programs = .{};
++    defer g.programs.deinit(g.gpa);
++    const p = try g.program(&f, .{ .rows = 4, .ctx = 0 });
++    g.front_boundary = p.boundary.?;
++    g.front_candidates = p.candidates.?;
++    const before = tracked.freed_bytes;
++    try t.expectError(error.InvalidBlock, g.program(&f, .{ .rows = 0, .ctx = 1 }));
++    try t.expect(tracked.freed_bytes > before);
++    try t.expect(g.front_boundary == null and g.front_candidates == null);
++    try t.expectEqual(@as(usize, 0), g.programs.entries.count());
++    try t.expectEqual(@as(u64, 1), g.programs.evicted);
++}
+diff --git a/zig/src/families/deepseek_v41/graphs.zig b/zig/src/families/deepseek_v41/graphs.zig
+index 541c3e0d3..96d301c06 100644
+--- a/zig/src/families/deepseek_v41/graphs.zig
++++ b/zig/src/families/deepseek_v41/graphs.zig
+@@ -28,6 +28,7 @@ fn canonicalNumber(name: [:0]const u8) !void {
+ pub const Settings = struct {
+     on: bool = false,
+     max: u32 = 48,
++    programs_max: u32 = 128,
+     bucket: u32 = 2048,
+     grow: f64 = 1.25,
+     rows_max: u32 = 64,
+@@ -52,6 +53,7 @@ pub const Settings = struct {
+         var s: Settings = .{ .on = on_default };
+         s.on = try @import("sys").environment.read(bool, "TF_DSV41_GRAPHS", on_default);
+         s.max = try @import("sys").environment.read(u32, "TF_DSV41_GRAPHS_MAX", 48);
++        s.programs_max = try @import("sys").environment.read(u32, "TF_DSV41_PROGRAMS_MAX", @max(s.programs_max, 2 * s.max));
+         try canonicalNumber("TF_DSV41_GRAPH_BUCKET");
+         s.bucket = try @import("sys").environment.read(u32, "TF_DSV41_GRAPH_BUCKET", 2048);
+         s.grow = try @import("sys").environment.read(f64, "TF_DSV41_GRAPH_BUCKET_GROW", 1.25);
+@@ -112,6 +114,51 @@ pub const Key = struct { rows: u32, ctx: u32, part: u8 = 0 };
+ 
+ pub const Cache = gc.Cache(Key);
+ 
++/// Host programs outlive their window until an LRU miss. A split window shares one program across both graphs.
++pub fn Programs(comptime Program: type) type {
++    return struct {
++        const Self = @This();
++        const Entry = struct { arena: std.heap.ArenaAllocator, program: Program, used: u64 };
++
++        entries: std.AutoArrayHashMapUnmanaged(Key, Entry) = .empty,
++        tick: u64 = 0,
++        evicted: u64 = 0,
++
++        pub fn deinit(c: *Self, gpa: std.mem.Allocator) void {
++            for (c.entries.values()) |*e| e.arena.deinit();
++            c.entries.deinit(gpa);
++        }
++
++        /// Release the oldest before allocating the replacement. No previous window may still borrow its calls.
++        pub fn lookup(c: *Self, key: Key, max: u32, name: []const u8) ?Program {
++            c.tick += 1;
++            if (c.entries.getPtr(key)) |e| {
++                e.used = c.tick;
++                return e.program;
++            }
++            while (max != 0 and c.entries.count() >= max) {
++                const entries = c.entries.values();
++                var oldest: usize = 0;
++                for (entries, 0..) |e, i| {
++                    if (e.used < entries[oldest].used) oldest = i;
++                }
++                const victim = &entries[oldest];
++                c.evicted += 1;
++                if ((c.evicted & (c.evicted - 1)) == 0)
++                    std.log.scoped(.dsv41).info("{s} programs: eviction {d} ({d} held, max {d}), {d} calls, {d} arena bytes", .{ name, c.evicted, entries.len, max, victim.program.calls.len, victim.arena.queryCapacity() });
++                victim.arena.deinit();
++                c.entries.swapRemoveAt(oldest);
++            }
++            return null;
++        }
++
++        /// Only the arena's allocations escape emission, so the arena itself can move with its entry.
++        pub fn put(c: *Self, gpa: std.mem.Allocator, key: Key, arena: std.heap.ArenaAllocator, program: Program) !void {
++            try c.entries.putNoClobber(gpa, key, .{ .arena = arena, .program = program, .used = c.tick });
++        }
++    };
++}
++
+ /// The window's start for emitting a graphed program: its end lands at the bucket's end (the indexer's NK).
+ pub fn emitStart(n: u32, b: u32, s: Settings, limit: u64) i64 {
+     return @as(i64, @intCast(bucketEnd(b, s.bucket, limit, s.grow))) + 1 - n;
+diff --git a/zig/src/families/deepseek_v41/profile.zig b/zig/src/families/deepseek_v41/profile.zig
+index e0ec3ec09..b403b6214 100644
+--- a/zig/src/families/deepseek_v41/profile.zig
++++ b/zig/src/families/deepseek_v41/profile.zig
+@@ -126,6 +126,7 @@ pub const Profile = struct {
+ 
+     /// The window's end: wait for the stream, add every call's time and the window's wall time.
+     pub fn end(p: *Profile, s: cuda.Stream) !void {
++        defer p.open.clearRetainingCapacity();
+         try s.synchronize();
+         const wall = nowNs() -| p.t0;
+         const map = if (p.prefill) &p.pf.calls else &p.totals;
+@@ -141,6 +142,7 @@ pub const Profile = struct {
+             const ns: u64 = @intFromFloat(@max(0.0, ms) * 1e6);
+             const g = try map.getOrPut(p.gpa, o.name);
+             if (!g.found_existing) {
++                errdefer map.swapRemoveAt(g.index); // the key still borrows the window's name until dupe succeeds
+                 g.key_ptr.* = try p.gpa.dupe(u8, o.name);
+                 g.value_ptr.* = .{};
+             }
+diff --git a/zig/src/families/deepseek_v41/program_test.zig b/zig/src/families/deepseek_v41/program_test.zig
+new file mode 100644
+index 000000000..b2c6cce3c
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/program_test.zig
+@@ -0,0 +1,77 @@
++//! Host program eviction on the real row emitter, without a driver.
++
++const std = @import("std");
++const t = std.testing;
++const graphs = @import("graphs.zig");
++const fixture = @import("slot_drafts_fixture.zig");
++const program = @import("batch_graph.zig").program;
++
++test "row mode: a hit protects the row program and an evicted key rebuilds the same calls and taps" {
++    var fx: fixture.Fixture = .{ .arena = undefined };
++    try fx.init();
++    defer fx.arena.deinit();
++    fx.o.pool = .{ .comp_pages = 17, .ik_pages = 17, .pts = 16 };
++    var f = @import("forward.zig").Forward.init(t.allocator, &fx.cfg, &fx.w, fx.o, undefined, undefined);
++    defer f.arena.deinit();
++    var slot: @import("kv").sessions.Slot = undefined;
++    slot.max_pages = 16;
++    var kv: @import("cuda_kv.zig").Kv = undefined;
++    kv.slot = &slot;
++    f.kv = &kv;
++    var ss: @import("slots.zig").SlotSet = undefined;
++    ss.n = 4;
++    const s: graphs.Settings = .{ .programs_max = 2 };
++    var b: @import("batch.zig").Batch = .{ .gpa = t.allocator, .f = &f, .ss = &ss, .cap = 16, .settings = s, .tab = undefined, .pend = undefined };
++    defer b.programs.deinit(b.gpa);
++    const a: graphs.Key = .{ .rows = 1, .ctx = 0 };
++    const cold: graphs.Key = .{ .rows = 4, .ctx = 2 };
++    const next: graphs.Key = .{ .rows = 4, .ctx = 3 };
++    const hot = try program(&b, a, s);
++    const first = try program(&b, cold, s);
++    const taps_at = first.taps_at;
++    const alloc = fx.arena.allocator();
++    const names = try alloc.alloc([]const u8, first.calls.len);
++    for (first.calls, names) |c, *name| name.* = try alloc.dupe(u8, c.name);
++    try t.expect(taps_at != null);
++    try t.expect(hot.calls.ptr == (try program(&b, a, s)).calls.ptr);
++    _ = try program(&b, next, s);
++    try t.expectEqual(@as(usize, 2), b.programs.entries.count());
++    try t.expect(b.programs.entries.contains(a) and !b.programs.entries.contains(cold));
++    const rebuilt = try program(&b, cold, s);
++    try t.expectEqual(@as(usize, 2), b.programs.entries.count());
++    try t.expectEqual(@as(u64, 2), b.programs.evicted);
++    try t.expectEqual(@as(u64, 4), b.stats.builds);
++    try t.expectEqual(@as(usize, 0), f.arena.queryCapacity());
++    try t.expectEqual(taps_at, rebuilt.taps_at);
++    try t.expectEqual(names.len, rebuilt.calls.len);
++    for (names, rebuilt.calls) |name, c| try t.expectEqualStrings(name, c.name);
++}
++
++test "row mode: a zero program limit keeps every key" {
++    var cache: graphs.Programs(@import("batch_graph.zig").Program) = .{};
++    defer cache.deinit(t.allocator);
++    for (0..129) |i| {
++        const key: graphs.Key = .{ .rows = 1, .ctx = @intCast(i) };
++        try t.expect(cache.lookup(key, 0, "row") == null);
++        try cache.put(t.allocator, key, .init(t.allocator), .{ .calls = &.{}, .taps_at = null });
++    }
++    try t.expectEqual(@as(usize, 129), cache.entries.count());
++    try t.expectEqual(@as(u64, 0), cache.evicted);
++}
++
++test "DeepSeek strict env: the program default covers split graphs and explicit limits win" {
++    const env = @import("sys").env;
++    const limit = "TF_DSV41_PROGRAMS_MAX";
++    const held = "TF_DSV41_GRAPHS_MAX";
++    _ = env.unsetenv(limit);
++    _ = env.unsetenv(held);
++    defer _ = env.unsetenv(limit);
++    defer _ = env.unsetenv(held);
++    try t.expectEqual(@as(u32, 128), (try graphs.Settings.fromEnv()).programs_max);
++    _ = env.setenv(held, "100", 1);
++    try t.expectEqual(@as(u32, 200), (try graphs.Settings.fromEnv()).programs_max);
++    _ = env.setenv(limit, "1", 1);
++    try t.expectEqual(@as(u32, 1), (try graphs.Settings.fromEnv()).programs_max);
++    _ = env.setenv(limit, "0", 1);
++    try t.expectEqual(@as(u32, 0), (try graphs.Settings.fromEnv()).programs_max);
++}
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index 12fbbce66..39d8151f6 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -3,6 +3,14 @@ pub fn rules(comptime Rule: type) @TypeOf(Rules(Rule).all) {
+     return Rules(Rule).all;
+ }
+ 
++pub fn programCases(comptime Case: type) []const Case {
++    return &.{
++        .{ .name = "TF_DSV41_PROGRAMS_MAX", .raw = "0", .n = 0 },
++        .{ .name = "TF_DSV41_PROGRAMS_MAX", .raw = "128", .n = 128 },
++        .{ .name = "TF_DSV41_PROGRAMS_MAX", .raw = "4294967295", .n = 4294967295 },
++    };
++}
++
+ fn Rules(comptime Rule: type) type {
+     return struct {
+         const all = [_]Rule{
+@@ -35,6 +43,7 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_ENGRAM_GATE_TIMEOUT_S", .scope = .dsv41, .kind = .real, .max = 9223372036, .trim = " \t", .forms = "a finite number from 0 to 9223372036 (default 30)" },
+             .{ .name = "TF_DSV41_ENGRAM_WAIT_S", .scope = .dsv41, .kind = .real, .max = 18446744073, .trim = " \t", .forms = "a finite number from 0 to 18446744073 (default 300)" },
+             .{ .name = "TF_DSV41_GRAPHS_MAX", .scope = .dsv41, .kind = .u32, .max = 2147483647, .blank_default = false, .forms = "a whole graph-cache maximum from 0 to 2147483647 (unset: 48)" },
++            .{ .name = "TF_DSV41_PROGRAMS_MAX", .scope = .dsv41, .kind = .u32, .blank_default = false, .forms = "a whole program-cache maximum from 0 to 4294967295 (unset: larger of 128 and twice TF_DSV41_GRAPHS_MAX; 0: unlimited)" },
+             .{ .name = "TF_DSV41_GRAPH_BUCKET", .scope = .dsv41, .kind = .u32, .min = 1, .trim = " \t\r\n", .forms = "a whole count 1..4294967295 (default 2048)" },
+             .{ .name = "TF_DSV41_GRAPH_BUCKET_GROW", .scope = .dsv41, .kind = .positive_real, .min = 1, .max = 16, .blank_default = false, .forms = "a finite graph bucket growth factor from 1 to 16 (unset: 1.25)" },
+             .{ .name = "TF_DSV41_GRAPH_ROWS_MAX", .scope = .dsv41, .kind = .u64, .trim = " \t\r\n", .forms = "a whole count 0..18446744073709551615 (default 64)" },
+diff --git a/zig/src/platform/environment_deepseek_test.zig b/zig/src/platform/environment_deepseek_test.zig
+index 82cf69831..1ef884017 100644
+--- a/zig/src/platform/environment_deepseek_test.zig
++++ b/zig/src/platform/environment_deepseek_test.zig
+@@ -55,6 +55,7 @@ test "DeepSeek runtime: every new declaration has a valid value and a named star
+         .{ "TF_DSV41_ENGRAM_GATE_TIMEOUT_S", "1" },
+         .{ "TF_DSV41_ENGRAM_WAIT_S", "1" },
+         .{ "TF_DSV41_GRAPHS_MAX", "1" },
++        .{ "TF_DSV41_PROGRAMS_MAX", "1" },
+         .{ "TF_DSV41_GRAPH_BUCKET", "1" },
+         .{ "TF_DSV41_GRAPH_BUCKET_GROW", "1" },
+         .{ "TF_DSV41_GRAPH_ROWS_MAX", "1" },
+@@ -198,6 +199,7 @@ test "DeepSeek runtime: legacy aliases, sets, case and pair grammar retain accep
+ }
+ 
+ test "DeepSeek runtime: bounds and tool controls never leak into common startup" {
++    try t.expectError(error.InvalidEnvironment, e.parse("TF_DSV41_PROGRAMS_MAX", "4294967296"));
+     for ([_][2][]const u8{
+         .{ "TF_DSV41_MHC_SITE_ROWS", "257" },     .{ "TF_DSV41_PF_TBO_GM_SMS", "7" },
+         .{ "TF_DSV41_GRAPH_BUCKET_GROW", "0.5" }, .{ "TF_DSV41_GRAPH_BUCKET_GROW", "17" },
+diff --git a/zig/src/platform/environment_valid_cases.zig b/zig/src/platform/environment_valid_cases.zig
+index 81262ddfa..b17559f8a 100644
+--- a/zig/src/platform/environment_valid_cases.zig
++++ b/zig/src/platform/environment_valid_cases.zig
+@@ -1,7 +1,7 @@
+ //! The valid forms of each environment setting and the number each reads as; environment_test.zig checks every row.
+ const std = @import("std");
+ pub const Case = struct { name: []const u8, raw: []const u8, n: u64 };
+-pub const valid = [_]Case{
++pub const valid = @import("environment_deepseek.zig").programCases(Case) ++ [_]Case{
+     .{ .name = "TF_X_PROBE_CACHE_DIR", .raw = "cache/fixture tables", .n = 0 },
+     .{ .name = "TF_X_PROBE_CACHE", .raw = "0", .n = 0 },
+     .{ .name = "TF_X_PROBE_CACHE", .raw = "1", .n = 1 },
+diff --git a/zig/tests/fixtures/gradient-serving.tsv b/zig/tests/fixtures/gradient-serving.tsv
+index 39f890a33..7a6ec2293 100644
+--- a/zig/tests/fixtures/gradient-serving.tsv
++++ b/zig/tests/fixtures/gradient-serving.tsv
+@@ -202,7 +202,7 @@ zig/src/families/inkling2/metal/loop.zig	3f4093a970d7b0dbf29391c6fc5ae3cc9648285
+ zig/src/families/inkling2/metal/model.zig	75bafc62498aaf964ffbb61a74796637bb7430e8660c547cc68bb5ceb72a9b1c	raw	#5656: retain main dense6 routes; fuse remaining matrix-route projections and decode role gates; device equality/timing unrun; #5656 fix: default off: TF_INKLING2_FEWER_LAUNCHES=1 opts in until device byte equality with main; #5208: opt-in mlx_affine4 quantized-pack path, official NVFP4 path unchanged
+ zig/src/families/inkling2/metal/synthetic_model.zig	50ceb2da8919efe78c2d1f1147fee3a371ba8a86954e8566e9fc684c289e918c	raw	#5656: retain main dense6 routes; fuse remaining matrix-route projections and decode role gates; device equality/timing unrun; #5678: forced-path witness parity
+ zig/src/platform/environment_test.zig	2731b3f2f363cd8ef0dcd3afceaf725f4cb2184e8367f70fb98e00012e98f091	raw	#5656: retain main dense6 routes; fuse remaining matrix-route projections and decode role gates; device equality/timing unrun; #4749: TF_INKLING2_UNIT_SUMS strict env flag coverage; #7434: strict CUDA/HIP tree settings before model work; #6547: strict scalar projection override coverage
+-zig/src/platform/environment_valid_cases.zig	bea4b97fb8608f8de4d2edb10111c9c3ef236d59869ae703d14bf7d26d1fc9b0	raw	#5656: retain main dense6 routes; fuse remaining matrix-route projections and decode role gates; device equality/timing unrun; #6773: TF_XPU_FAST_PREFILL 256-GRF prefill GEMMs; TF_DSV41_CSA2_SGMM valid flag cases appended via environment_dsv41_csa2_valid.zig (default off, serving unchanged); #7333: TF_EXL3_FAST/TF_EXL3_FAST_MOE128 valid cases via environment_exl3_fast_valid.zig; TENSORFOLD_PREFILL_BETWEEN valid cases appended via environment_prefill_between_valid.zig (default off)
++zig/src/platform/environment_valid_cases.zig	2cca2aa7e42396ecbaadf30bed920c6e1b3dbbdeefff4918c0e764cae35dbfa2	raw	#5656: retain main dense6 routes; fuse remaining matrix-route projections and decode role gates; device equality/timing unrun; #6773: TF_XPU_FAST_PREFILL 256-GRF prefill GEMMs; TF_DSV41_CSA2_SGMM valid flag cases appended via environment_dsv41_csa2_valid.zig (default off, serving unchanged); #7333: TF_EXL3_FAST/TF_EXL3_FAST_MOE128 valid cases via environment_exl3_fast_valid.zig; TENSORFOLD_PREFILL_BETWEEN valid cases appended via environment_prefill_between_valid.zig (default off); TF_DSV41_PROGRAMS_MAX valid cases prepended via environment_deepseek.zig programCases (bounded host program caches; serving unchanged)
+ zig/src/families/inkling2/metal/dense_plan.zig	b83db90aa467bdf69d63f0fb7c7eaf148aa0a226dee8314a1126e89359209431	raw	#5656: retain main dense6 routes; fuse remaining matrix-route projections and decode role gates; device equality/timing unrun
+ zig/src/core/weight_only_wide_metal_impl.zig	b9787b92475d6e7adbdd50dca161e8b9b5e0917aa40be91f634fbbc0c03f9ce2	raw	#6547: small-M dispatch and unchanged per-row projection arithmetic
+ zig/src/families/qwen4/metal_gpu.zig	9f1c49ad3f90c2bfb4dac1f8c251e5b716998826cb92cb385699fdde7bafed76	raw	#6547: small-M dispatch and unchanged per-row projection arithmetic

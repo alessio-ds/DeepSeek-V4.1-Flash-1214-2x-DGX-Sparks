@@ -116,7 +116,10 @@ def load_image(record, args):
     """Load and transform one image record into ViT patches."""
     p = args.vision_patch_size
     with Image.open(io.BytesIO(load_image_bytes(record))) as source:
-        image = source.convert("RGB")
+        # Camera orientation changes both the patch order and the grid dimensions.
+        image = ImageOps.exif_transpose(source)
+        if image.mode != "RGB":
+            image = image.convert("RGB")
     n_llm_h, n_llm_w, best_height, best_width = plan_image_grid(image.width, image.height, args)
     n_vit_h, n_vit_w = best_height // p, best_width // p
     if args.vision_max_wh_ratio is not None and image.width >= args.vision_max_wh_ratio * image.height:

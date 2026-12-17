@@ -19,6 +19,7 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # Prefix KV cache / sessions across all live slots (default: on when SESSIONS=1).
 # SESSIONS=1
 # SESSION_SLOTS=1
+# SESSION_MARKS=1    # 0090 opt-in (default 0): optional extra system-prefix and long-prompt rewind snapshots
 
 # Vision & video sidecar (defaults: enabled on 127.0.0.1:18950, up to 50 images/frames, 40K visual tokens).
 # Set VISION_ON_WORKER=1 to run the sidecar on the worker over CX7 when the head Spark is tighter on RAM.
@@ -31,6 +32,12 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # Requires HF access to ABLIT_ID (gated, auto-approve) or a local ABLIT_OVERLAY=/path/to/exl3_wo_b.safetensors.
 # ABLIT=0
 # ABLIT_OVERLAY=
+
+# Optional: spark-attic GB10 display carveout (https://github.com/bertholomus/spark-attic).
+# Defaults to auto: borrows unused display memory (~2 GiB/Spark on headless nodes) for the KV pool whenever atticd is ready.
+# SPARK_ATTIC=auto              # auto | 1 (require on both ranks) | 0 (disable)
+# SPARK_ATTIC_MIB=auto          # auto (largest free run up to SPARK_ATTIC_MAX_MIB) or even integer MiB (e.g. 1792, 2044)
+# SPARK_ATTIC_MAX_MIB=2044
 
 # Optional: Hugging Face cache / token (used by prepare.sh to download 1214 Engram shards 47 & 48).
 # HF_CACHE=$HOME/.cache/huggingface

@@ -1,0 +1,759 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: laidick <20418690+laidick@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 06:15:29 +0800
+Subject: [PATCH] dsv41: 0086 chat/completions whole reply withholds a cut call
+ whose arguments do not parse
+
+---
+ docs/api.md                                  |  4 +-
+ zig/src/server/anthropic.zig                 |  2 +-
+ zig/src/server/inkling2_chat_test.zig        | 39 ++++++++++++++------
+ zig/src/server/inkling2_utf8_test.zig        | 17 ++++++---
+ zig/src/server/ollama.zig                    |  2 +-
+ zig/src/server/openai.zig                    |  9 +++--
+ zig/src/server/openai_calls.zig              | 21 ++++++++---
+ zig/src/server/recipient_cut_test.zig        | 13 +++++--
+ zig/src/server/recipient_reply_test.zig      |  6 ++-
+ zig/src/server/responses.zig                 |  2 +-
+ zig/src/server/stream_dsml_test.zig          |  9 +++--
+ zig/src/server/stream_preflight_test.zig     |  8 ++--
+ zig/src/server/structure_field_test.zig      |  2 +-
+ zig/src/server/tool_call_ids_test.zig        | 36 ++++++++++++------
+ zig/src/server/tool_cut_test.zig             | 11 ++++--
+ zig/src/server/tool_dsml_reply_test.zig      | 20 +++++-----
+ zig/src/server/tool_finish_test.zig          | 18 ++++-----
+ zig/src/server/tool_glm_commit_test.zig      | 10 +++--
+ zig/src/server/tool_glm_stream_test.zig      |  8 ++--
+ zig/src/server/tool_prose_code_http_test.zig | 12 ++++--
+ 20 files changed, 164 insertions(+), 85 deletions(-)
+
+diff --git a/docs/api.md b/docs/api.md
+index aad9f92a9..20fae7380 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -1539,7 +1539,9 @@ When a reply keeps tool-call envelopes as text instead of returning them as call
+ kept unoffered calls, in order, without duplicates, at most 8 names of 64 bytes each. The whole reply and the
+ streamed finish event carry the same object; a reply that kept none has no `kept_tool_calls` field.
+ When `max_tokens` ends a reply with tool calls, the block also carries `complete_tool_calls`: the zero-based indices
+-of calls whose envelopes closed. Any other returned call was cut, even if its arguments already form complete JSON.
++of calls whose envelopes closed. Any other returned call was cut, even if its arguments already form complete JSON; a
++whole (non-streamed) chat/completions reply withholds a cut call whose arguments do not parse (a stream has already sent
++its deltas; Messages and Responses report it as far as written).
+ The whole reply and streamed finish event carry the same array; a reply the token limit did not end omits the field.
+ A request that sends `return_token_ids` adds `token_ids`, the reply's tokens, to the block — the tokens `token_sha` and
+ `token_sha256` hash — on the whole reply and on the streamed finish event alike. A loop-guarded reply adds
+diff --git a/zig/src/server/anthropic.zig b/zig/src/server/anthropic.zig
+index 546579743..31df89222 100644
+--- a/zig/src/server/anthropic.zig
++++ b/zig/src/server/anthropic.zig
+@@ -94,7 +94,7 @@ pub fn post(srv: *Server, conn: *Conn, a: Allocator) void {
+     reply.init() catch return;
+     var wire: Wire = .{ .reply = &reply };
+     const format_name = translate_mod.formatName(prepared[1]);
+-    openai.runNamed(srv, a, wire.out(), .{ .conn = conn }, true, prepared[0], format_name, translate_mod.thinkingSent(prepared[1]), false);
++    openai.runNamed(srv, a, wire.out(), .{ .conn = conn }, true, prepared[0], format_name, translate_mod.thinkingSent(prepared[1]), false, false);
+     if (wire.opened or wire.status == null or conn.broken) return;
+     const payload = wire.payload;
+     if (wire.status.? != 200) {
+diff --git a/zig/src/server/inkling2_chat_test.zig b/zig/src/server/inkling2_chat_test.zig
+index 9c9abe21c..60db93aed 100644
+--- a/zig/src/server/inkling2_chat_test.zig
++++ b/zig/src/server/inkling2_chat_test.zig
+@@ -129,8 +129,15 @@ pub const Seen = struct {
+     tool_grammars: usize = 0, // grammars the required-call compiler compiled (ends: eos and the end of message)
+     token_ids: []const u8 = "", // the tensorfold block's token_ids, as JSON, when the request asked for them
+     grammar: []const u8 = "", // the shared compiler's last grammar text
++    calls: Calls = .{},
++    withheld: Withheld = .{}, // probeIds: what the streams sent of the cut call the whole reply withholds
+ };
+ 
++/// How many calls opened, and where the last one starts in the joined ids, names and arguments.
++const Calls = struct { n: usize = 0, id: usize = 0, name: usize = 0, args: usize = 0 };
++/// A call max_tokens cut whose arguments do not parse: the stream sent it, the whole chat reply withholds it.
++pub const Withheld = struct { name: []const u8 = "", arguments: []const u8 = "" };
++
+ /// Grammars accepted as compiled, with no grammar library: the route attaches them, the script ignores them.
+ const Grammars = struct {
+     compiled: usize = 0,
+@@ -190,7 +197,8 @@ fn rejectedOf(v: json.Value) i64 {
+     return if (n == .int) std.fmt.parseInt(i64, n.int, 10) catch 0 else 0;
+ }
+ 
+-fn appendCall(a: std.mem.Allocator, call: json.Value, ids: *std.ArrayList(u8), names: *std.ArrayList(u8), arguments: *std.ArrayList(u8)) !void {
++fn appendCall(a: std.mem.Allocator, call: json.Value, ids: *std.ArrayList(u8), names: *std.ArrayList(u8), arguments: *std.ArrayList(u8), calls: *Calls) !void {
++    if (call.strField("id") != null) calls.* = .{ .n = calls.n + 1, .id = ids.items.len, .name = names.items.len, .args = arguments.items.len };
+     if (call.get("id")) |v| if (v == .string) try ids.appendSlice(a, v.string);
+     const f = call.get("function") orelse return;
+     if (f.get("name")) |v| if (v == .string) try names.appendSlice(a, v.string);
+@@ -239,6 +247,7 @@ fn runModeBudget(a: std.mem.Allocator, kind: []const u8, reply: []const u32, ext
+     var ids: std.ArrayList(u8) = .empty;
+     var names: std.ArrayList(u8) = .empty;
+     var arguments: std.ArrayList(u8) = .empty;
++    var calls_seen: Calls = .{};
+     var rejected: i64 = 0;
+     var usage: Usage = .{};
+     var kept: []const u8 = "";
+@@ -259,7 +268,7 @@ fn runModeBudget(a: std.mem.Allocator, kind: []const u8, reply: []const u32, ext
+         if (m.get("reasoning_content")) |r| if (r == .string) try reasoning.appendSlice(a, r.string);
+         if (m.get("content")) |c| if (c == .string) try content.appendSlice(a, c.string);
+         if (m.get("text")) |c| if (c == .string) try content.appendSlice(a, c.string);
+-        if (m.get("tool_calls")) |calls| if (calls == .array) for (calls.array) |call| try appendCall(a, call, &ids, &names, &arguments);
++        if (m.get("tool_calls")) |calls| if (calls == .array) for (calls.array) |call| try appendCall(a, call, &ids, &names, &arguments, &calls_seen);
+     } else for (got.events.items) |e| {
+         const v = (try json.parseText(a, e)).ok;
+         rejected += rejectedOf(v);
+@@ -276,9 +285,9 @@ fn runModeBudget(a: std.mem.Allocator, kind: []const u8, reply: []const u32, ext
+         if (d.get("reasoning_content")) |r| if (r == .string) try reasoning.appendSlice(a, r.string);
+         if (d.get("content")) |c| if (c == .string) try content.appendSlice(a, c.string);
+         if (d.get("text")) |c| if (c == .string) try content.appendSlice(a, c.string);
+-        if (d.get("tool_calls")) |calls| if (calls == .array) for (calls.array) |call| try appendCall(a, call, &ids, &names, &arguments);
++        if (d.get("tool_calls")) |calls| if (calls == .array) for (calls.array) |call| try appendCall(a, call, &ids, &names, &arguments, &calls_seen);
+     }
+-    return .{ .reasoning = reasoning.items, .content = content.items, .ids = ids.items, .names = names.items, .arguments = arguments.items, .rejected = rejected, .finish = finish, .usage = usage, .kept = kept, .eos_len = script.eos_len, .grammars = grammars.compiled, .tool_grammars = tool_grammars.compiled, .token_ids = token_ids, .grammar = try a.dupe(u8, grammars.text[0..grammars.len]) };
++    return .{ .reasoning = reasoning.items, .content = content.items, .ids = ids.items, .names = names.items, .arguments = arguments.items, .rejected = rejected, .finish = finish, .usage = usage, .kept = kept, .eos_len = script.eos_len, .grammars = grammars.compiled, .tool_grammars = tool_grammars.compiled, .token_ids = token_ids, .grammar = try a.dupe(u8, grammars.text[0..grammars.len]), .calls = calls_seen };
+ }
+ 
+ pub fn ask(a: std.mem.Allocator, kind: []const u8, reply: []const u32, extra: []const u8, stream: bool, stride: usize) !Seen {
+@@ -314,15 +323,19 @@ fn probe(a: std.mem.Allocator, raw: []const u8, extra: []const u8) !Seen {
+     return probeIds(a, "inkling2", try encodeReply(a, raw), extra);
+ }
+ 
++/// Compare the whole body with streams at several chunk widths; the whole chat reply withholds a cut unparseable call.
+ pub fn probeIds(a: std.mem.Allocator, kind: []const u8, reply: []const u32, extra: []const u8) !Seen {
+-    const whole = try ask(a, kind, reply, extra, false, 1);
+-    for ([_]usize{ 1, 2, 3, 256 }) |stride| {
++    var whole = try ask(a, kind, reply, extra, false, 1);
++    for ([_]usize{ 1, 2, 3, 256 }, 0..) |stride, i| {
+         const s = try ask(a, kind, reply, extra, true, stride);
++        const withheld = std.mem.eql(u8, s.finish, "length") and s.calls.n > 0 and !try std.json.validate(a, s.arguments[s.calls.args..]);
++        const cut: Withheld = if (withheld) .{ .name = s.names[s.calls.name..], .arguments = s.arguments[s.calls.args..] } else .{};
++        if (i == 0) whole.withheld = cut else try t.expectEqualDeep(whole.withheld, cut);
+         try t.expectEqualStrings(whole.content, s.content);
+         try t.expectEqualStrings(whole.reasoning, s.reasoning);
+-        try t.expectEqualStrings(whole.ids, s.ids);
+-        try t.expectEqualStrings(whole.names, s.names);
+-        try t.expectEqualStrings(whole.arguments, s.arguments);
++        try t.expectEqualStrings(whole.ids, s.ids[0..if (withheld) s.calls.id else s.ids.len]);
++        try t.expectEqualStrings(whole.names, s.names[0..if (withheld) s.calls.name else s.names.len]);
++        try t.expectEqualStrings(whole.arguments, s.arguments[0..if (withheld) s.calls.args else s.arguments.len]);
+         try t.expectEqualStrings(whole.finish, s.finish);
+     }
+     return whole;
+@@ -493,13 +506,15 @@ pub fn fixture(a: std.mem.Allocator, opener: []const u8, ids: []const u32) ![]co
+     return std.mem.concat(a, u32, &.{ &.{ try control(a, "<|message_model|>"), try control(a, opener) }, ids });
+ }
+ 
+-test "Inkling 2 reply: a bare grammar reply cut by the token cap returns its call cut, no markup" {
++test "Inkling 2 reply: a bare grammar reply cut by the token cap streams its call cut, no markup, and the whole reply withholds it" {
+     var arena = std.heap.ArenaAllocator.init(t.allocator);
+     defer arena.deinit();
+     const a = arena.allocator();
+     const got = try probeIds(a, "release", try encodeReply(a, "<tool_call>{\"name\":\"lookup\",\"arguments\":{\"q\":\"x"), lookup);
+-    try t.expectEqualStrings("lookup", got.names);
+-    try t.expectEqualStrings("{\"q\":\"x", got.arguments);
++    try t.expectEqualStrings("", got.names);
++    try t.expectEqualStrings("", got.arguments);
++    try t.expectEqualStrings("lookup", got.withheld.name);
++    try t.expectEqualStrings("{\"q\":\"x", got.withheld.arguments);
+     try t.expectEqualStrings("", got.content);
+     try t.expectEqualStrings("length", got.finish);
+ }
+diff --git a/zig/src/server/inkling2_utf8_test.zig b/zig/src/server/inkling2_utf8_test.zig
+index fa6876c32..72e1c0673 100644
+--- a/zig/src/server/inkling2_utf8_test.zig
++++ b/zig/src/server/inkling2_utf8_test.zig
+@@ -73,22 +73,27 @@ test "Inkling 2 reply: every invalid UTF-8 form reads as the tokenizer's replace
+     for (cases) |case| try t.expectEqualStrings(case.want, (try h.probeIds(a, "release", try text(a, case.bytes), "")).content);
+ }
+ 
+-test "Inkling 2 reply: finished bare calls before a cut one all return, and the reply keeps length" {
++test "Inkling 2 reply: finished bare calls before a cut one all return, the cut one streamed alone, and the reply keeps length" {
+     var arena = std.heap.ArenaAllocator.init(t.allocator);
+     defer arena.deinit();
+     const a = arena.allocator();
+     const one = "<tool_call>{\"name\":\"lookup\",\"arguments\":{\"q\":\"one\"}}</tool_call>";
+     const two = try h.probeIds(a, "release", try h.encodeReply(a, one ++ "<tool_call>{\"name\":\"lookup\",\"arguments\":{\"q\":\"tw"), h.lookup);
+-    try t.expectEqualStrings("lookuplookup", two.names);
+-    try t.expectEqualStrings("{\"q\":\"one\"}{\"q\":\"tw", two.arguments);
++    try t.expectEqualStrings("lookup", two.names);
++    try t.expectEqualStrings("{\"q\":\"one\"}", two.arguments);
++    try t.expectEqualStrings("lookup", two.withheld.name);
++    try t.expectEqualStrings("{\"q\":\"tw", two.withheld.arguments);
+     try t.expectEqualStrings("", two.content);
+     try t.expectEqualStrings("length", two.finish);
+     const many = try h.probeIds(a, "release", try h.encodeReply(a, one ++ one ++ "<tool_call>{\"name\":\"lookup\",\"arguments\":{\"q\":\"x"), h.lookup);
+-    try t.expectEqualStrings("lookuplookuplookup", many.names);
++    try t.expectEqualStrings("lookuplookup", many.names);
++    try t.expectEqualStrings("lookup", many.withheld.name);
+     try t.expectEqualStrings("length", many.finish);
+     const prose = try h.probeIds(a, "release", try h.encodeReply(a, "Sure.<tool_call>{\"name\":\"lookup\",\"arguments\":{\"q\":\"x"), h.lookup);
+-    try t.expectEqualStrings("lookup", prose.names);
+-    try t.expectEqualStrings("{\"q\":\"x", prose.arguments);
++    try t.expectEqualStrings("", prose.names);
++    try t.expectEqualStrings("", prose.arguments);
++    try t.expectEqualStrings("lookup", prose.withheld.name);
++    try t.expectEqualStrings("{\"q\":\"x", prose.withheld.arguments);
+     try t.expectEqualStrings("Sure.", prose.content);
+     try t.expectEqualStrings("length", prose.finish);
+ }
+diff --git a/zig/src/server/ollama.zig b/zig/src/server/ollama.zig
+index 0416e9f0d..82b70e620 100644
+--- a/zig/src/server/ollama.zig
++++ b/zig/src/server/ollama.zig
+@@ -418,7 +418,7 @@ fn serve(srv: *Server, conn: *Conn, a: Allocator, is_generate: bool) void {
+     conn.addHeader("Content-Type", "application/x-ndjson") catch return;
+     conn.addHeader("Connection", "close") catch return;
+     conn.finish("") catch return;
+-    openai.runNamed(srv, a, wire.out(), .{ .conn = conn }, true, translated, null, true, false);
++    openai.runNamed(srv, a, wire.out(), .{ .conn = conn }, true, translated, null, true, false, false);
+ }
+ 
+ pub fn embed(srv: *Server, conn: *Conn, a: Allocator) void {
+diff --git a/zig/src/server/openai.zig b/zig/src/server/openai.zig
+index ccf02db19..d71feeb7f 100644
+--- a/zig/src/server/openai.zig
++++ b/zig/src/server/openai.zig
+@@ -237,11 +237,11 @@ fn parsePrediction(a: Allocator, raw: ?Value) []const []const u8 {
+ 
+ /// The chat or completion reply to ``raw`` (already decoded), written to ``out``.
+ pub fn run(srv: *Server, a: Allocator, out: Out, gone: Gone, is_chat: bool, raw: Value) void {
+-    runNamed(srv, a, out, gone, is_chat, raw, null, true, false);
++    runNamed(srv, a, out, gone, is_chat, raw, null, true, false, true);
+ }
+ 
+-/// ``run`` for a route whose client named the grammar field (Responses' text.format, Messages' output_config.format).
+-pub fn runNamed(srv: *Server, a: Allocator, out: Out, gone: Gone, is_chat: bool, raw: Value, format: ?[]const u8, client_thinking: bool, skip_request_log: bool) void {
++/// ``run`` for a named grammar field (Responses, Messages); `own_route`: the client called chat/completions itself.
++pub fn runNamed(srv: *Server, a: Allocator, out: Out, gone: Gone, is_chat: bool, raw: Value, format: ?[]const u8, client_thinking: bool, skip_request_log: bool, own_route: bool) void {
+     const field: []const u8 = if (is_chat) "messages" else "prompt";
+     const id = ids.make(a, if (is_chat) "chatcmpl-" else "cmpl-", 32) catch return;
+     gone.conn.id = id;
+@@ -280,7 +280,7 @@ pub fn runNamed(srv: *Server, a: Allocator, out: Out, gone: Gone, is_chat: bool,
+     if (p.choices > 1) return @import("choices.zig").run(srv, a, observed, gone, is_chat, p, raw);
+     if (srv.config.journal != null or srv.config.request_log_replies) p.input.trace = &trace;
+     const turn = cortheon.begin(srv, a, raw, id, is_chat, &p.input);
+-    var r: Run = .{ .srv = srv, .a = a, .out = observed, .is_chat = is_chat, .plan = p, .id = id, .created = std.Io.Clock.real.now(srv.io).toSeconds(), .turn = turn, .call_ids = .{ .key = &srv.tool_ids, .body = raw } };
++    var r: Run = .{ .srv = srv, .a = a, .out = observed, .is_chat = is_chat, .plan = p, .id = id, .created = std.Io.Clock.real.now(srv.io).toSeconds(), .turn = turn, .call_ids = .{ .key = &srv.tool_ids, .body = raw }, .withhold_cut_call = own_route };
+     if (p.stream) r.stream(gone, field) else r.whole(gone, field);
+ }
+ 
+@@ -304,6 +304,7 @@ pub const Run = struct {
+     turn: ?*cortheon.Turn = null, // --cortheon's work on this request
+     call_ids: ids.Calls, // the reply's tool-call ids, from this request (openai_calls.zig)
+     warm: bool = true, // the next turn prefills from this reply (one of n choices: choice 0's alone)
++    withhold_cut_call: bool = false, // the whole reply drops a cut call whose arguments do not parse (openai_calls.zig)
+ 
+     fn chunk(r: *Run, delta: ?Value, finish: ?[]const u8) Allocator.Error!Value {
+         const a = r.a;
+diff --git a/zig/src/server/openai_calls.zig b/zig/src/server/openai_calls.zig
+index be6e91232..fbb600189 100644
+--- a/zig/src/server/openai_calls.zig
++++ b/zig/src/server/openai_calls.zig
+@@ -18,8 +18,9 @@ pub fn attach(r: anytype, reply: *chat.Reply) Allocator.Error!?[]Value {
+         reply.content = try r.plan.policy.parsedContent(r.a, reply.content);
+         if (!reply.native_cut_calls) reply.finish_reason = finished(reply.finish_reason);
+         reply.tool_calls_streamed = false;
+-        const kept = if (r.plan.policy.single and calls.len > 1) calls[0..1] else calls;
++        const kept = try withoutCut(r, if (r.plan.policy.single and calls.len > 1) calls[0..1] else calls, reply.native_cut_call);
+         try complete(r, reply, kept, reply.native_cut_call);
++        if (kept.len == 0) return null;
+         return if (@import("chat_inkling2.zig").enabled(r.srv)) try numbered(r, kept) else kept;
+     }
+     const parsed = try tool_parse.parse(r.a, reply.content, tools, r.plan.policy.maxCalls());
+@@ -28,7 +29,7 @@ pub fn attach(r: anytype, reply: *chat.Reply) Allocator.Error!?[]Value {
+         r.srv.metrics.keptToolCalls(r.srv.io, parsed.kept_unoffered, parsed.kept_malformed);
+         if (reply.runtime == .object) try reply.runtime.object.put(r.a, "kept_tool_calls", try keptBlock(r.a, parsed));
+     }
+-    // max_tokens cut a call the stream had begun: the whole reply returns it cut too, as the stream did (#1238)
++    // max_tokens cut a call the stream had begun: the whole reply returns it cut too (#1238), but see ``withoutCut``
+     const cut = if (!r.plan.policy.single and std.mem.eql(u8, reply.finish_reason, "length")) try tool_stream.cutCalls(r.a, reply.content, tools) else null;
+     if (cut != null) reply.content = try tool_stream.cutProse(r.a, reply.content, tools);
+     const found = cut orelse parsed.calls;
+@@ -38,9 +39,10 @@ pub fn attach(r: anytype, reply: *chat.Reply) Allocator.Error!?[]Value {
+         return null;
+     };
+     if (cut != null) {
+-        const returned = try numbered(r, calls);
+-        try complete(r, reply, returned, cut_call);
+-        return returned;
++        const whole = try withoutCut(r, calls, cut_call);
++        try complete(r, reply, whole, cut_call);
++        if (whole.len == 0) return null;
++        return try numbered(r, whole);
+     }
+     reply.content = try r.plan.policy.parsedContent(r.a, parsed.content);
+     reply.finish_reason = finished(reply.finish_reason);
+@@ -55,6 +57,15 @@ pub fn finished(reason: []const u8) []const u8 {
+     return if (std.mem.eql(u8, reason, "stop")) "tool_calls" else reason;
+ }
+ 
++/// The calls less the cut (last) one when its arguments do not parse, for chat/completions' whole reply alone.
++fn withoutCut(r: anytype, calls: []Value, cut: ?*json.Object) Allocator.Error![]Value {
++    const c = cut orelse return calls;
++    // a stream keeps its calls: deltas sent, or (native formats, tool_calls_streamed false) sent at its end from here
++    if (!r.withhold_cut_call or r.plan.stream or calls.len == 0 or calls[calls.len - 1] != .object or calls[calls.len - 1].object != c) return calls;
++    const args = if (calls[calls.len - 1].get("function")) |f| f.strField("arguments") orelse "" else "";
++    return if (try std.json.validate(r.a, args)) calls else calls[0 .. calls.len - 1];
++}
++
+ /// A capped reply's complete call indices; object identity preserves the cut position after Cortheon filtering.
+ fn complete(r: anytype, reply: *chat.Reply, calls: []Value, cut: ?*json.Object) Allocator.Error!void {
+     if (reply.runtime != .object or !std.mem.eql(u8, reply.finish_reason, "length")) return;
+diff --git a/zig/src/server/recipient_cut_test.zig b/zig/src/server/recipient_cut_test.zig
+index 6b619a25a..854ac6246 100644
+--- a/zig/src/server/recipient_cut_test.zig
++++ b/zig/src/server/recipient_cut_test.zig
+@@ -13,7 +13,7 @@ const opened = path ++ "<atem:parameter name=\"content\">The history of";
+ const rest = " the bicycle</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>";
+ const args = "{\"path\":\"notes.txt\",\"content\":\"The history of";
+ 
+-/// `cut` then `rest`, max_tokens at `cut`'s end: whole and streamed replies agree at every stride (null: unchecked).
++/// `cut` then `rest`, max_tokens at `cut`'s end: the stream's `calls` and `arguments` at every stride (null: unchecked)
+ fn expectCut(cut: []const u8, calls: usize, arguments: []const u8, content: ?[]const u8, extra: []const u8) !void {
+     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+     defer arena.deinit();
+@@ -27,9 +27,14 @@ fn expectCut(cut: []const u8, calls: usize, arguments: []const u8, content: ?[]c
+     for ([_]usize{ 1, 3, 7, 4096 }) |stride| {
+         var streamed = try harness.send(.{}, try std.mem.concat(a, u8, &.{ cut, rest }), stride, try std.mem.concat(a, u8, &.{ body, ",\"stream\":true}" }));
+         defer streamed.deinit();
++        // the whole reply withholds the cut (last) call when its streamed arguments do not parse
++        const last = streamed.arguments.items[streamed.last_at..];
++        const withheld = streamed.length and streamed.calls > 0 and !try std.json.validate(a, last);
++        try std.testing.expectEqual(calls, streamed.calls);
++        try std.testing.expectEqualStrings(arguments, streamed.arguments.items);
++        try std.testing.expectEqual(calls - @intFromBool(withheld), whole.calls);
++        try std.testing.expectEqualStrings(arguments[0 .. arguments.len - if (withheld) last.len else 0], whole.arguments.items);
+         for ([_]*const harness.Shown{ &whole, &streamed }) |s| {
+-            try std.testing.expectEqual(calls, s.calls);
+-            try std.testing.expectEqualStrings(arguments, s.arguments.items);
+             if (content) |c| try std.testing.expectEqualStrings(c, s.content.items);
+             for ([_][]const u8{ "atem", "<tool_call", "<function=", "<|" }) |m|
+                 if (std.mem.indexOf(u8, s.content.items, m) != null) return error.CallMarkupInContent;
+@@ -39,7 +44,7 @@ fn expectCut(cut: []const u8, calls: usize, arguments: []const u8, content: ?[]c
+     }
+ }
+ 
+-test "recipient cut: a call max_tokens cuts is the reply's tool call, cut, whole and streamed" {
++test "recipient cut: a call max_tokens cuts is the reply's tool call, cut, streamed, and whole once its arguments parse" {
+     try expectCut(thought ++ call ++ opened, 1, args, "", "");
+     const said = "<|start|>assistant to=commentary<|message|>Writing it.<|eom|>";
+     try expectCut(thought ++ said ++ call ++ opened, 1, args, "Writing it.", "");
+diff --git a/zig/src/server/recipient_reply_test.zig b/zig/src/server/recipient_reply_test.zig
+index d08480daa..9e948f2f5 100644
+--- a/zig/src/server/recipient_reply_test.zig
++++ b/zig/src/server/recipient_reply_test.zig
+@@ -144,6 +144,7 @@ pub const Shown = struct {
+     content: std.ArrayList(u8) = .empty,
+     arguments: std.ArrayList(u8) = .empty,
+     calls: usize = 0,
++    last_at: usize = 0, // where the last call's arguments start in ``arguments``
+     status: u16 = 0,
+     length: bool = false, // finish_reason "length"
+     effort: [8]u8 = undefined,
+@@ -167,7 +168,10 @@ pub const Shown = struct {
+         const list = m.get("tool_calls") orelse return;
+         if (list != .array) return;
+         for (list.array) |call| {
+-            if (call.get("id") != null) s.calls += 1;
++            if (call.get("id") != null) {
++                s.calls += 1;
++                s.last_at = s.arguments.items.len;
++            }
+             const f = call.get("function") orelse continue;
+             if (f.strField("arguments")) |args| try s.arguments.appendSlice(g, args);
+         }
+diff --git a/zig/src/server/responses.zig b/zig/src/server/responses.zig
+index e5940a1cb..2dadfdc1a 100644
+--- a/zig/src/server/responses.zig
++++ b/zig/src/server/responses.zig
+@@ -118,7 +118,7 @@ pub fn turn(srv: *Server, a: Allocator, conn: *Conn, cx: *Cx, body: Value, t: tr
+     var out: Wire = .{ .reply = &reply };
+     cancel_ids.alias = base.get("id").?.string; // the cancel route takes the response's id too
+     defer cancel_ids.alias = null;
+-    openai.runNamed(srv, a, out.out(), .{ .conn = conn }, true, t.chat, t.format, true, false);
++    openai.runNamed(srv, a, out.out(), .{ .conn = conn }, true, t.chat, t.format, true, false, false);
+     if (out.opened or conn.broken) return .{ .streamed = reply.final };
+     const status = out.status orelse return .{ .streamed = null };
+     if (status != 200) return .{ .refused = .{ .status = status, .payload = out.payload } };
+diff --git a/zig/src/server/stream_dsml_test.zig b/zig/src/server/stream_dsml_test.zig
+index ff2c316fe..78e358cc3 100644
+--- a/zig/src/server/stream_dsml_test.zig
++++ b/zig/src/server/stream_dsml_test.zig
+@@ -270,7 +270,7 @@ test "DeepSeek-V4.1's spaced DSML call is the reply's tool call, whole and strea
+     };
+ }
+ 
+-test "a DSML call max_tokens cuts gives the same reply whole and streamed in either spelling" {
++test "a DSML call max_tokens cuts gives the stream's reply whole, less the cut call that does not parse, in either spelling" {
+     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+     defer arena.deinit();
+     const a = arena.allocator();
+@@ -285,8 +285,11 @@ test "a DSML call max_tokens cuts gives the same reply whole and streamed in eit
+             const whole = try sendWith(backend.engine(), .chat, try std.mem.concat(a, u8, &.{ body, ",\"stream\":false}" }), .{});
+             const streamed = try sendWith(backend.engine(), .chat, try std.mem.concat(a, u8, &.{ body, ",\"stream\":true}" }), .{});
+             try std.testing.expectEqual(@as(?u16, 200), whole.status);
+-            try std.testing.expectEqual(whole.calls, streamed.calls);
+-            try std.testing.expectEqualStrings(whole.arguments[0..whole.arguments_len], streamed.arguments[0..streamed.arguments_len]);
++            // the whole reply withholds the cut (last) call when its streamed arguments do not parse
++            const last = streamed.arguments[streamed.last_at..streamed.arguments_len];
++            const withheld = streamed.calls > 0 and !try std.json.validate(a, last);
++            try std.testing.expectEqual(whole.calls + @intFromBool(withheld), streamed.calls);
++            try std.testing.expectEqualStrings(whole.arguments[0..whole.arguments_len], streamed.arguments[0 .. streamed.arguments_len - if (withheld) last.len else 0]);
+             try std.testing.expectEqualStrings(whole.content(), streamed.content());
+             try std.testing.expectEqual(.length, whole.finish.?);
+             try std.testing.expectEqual(.length, streamed.finish.?);
+diff --git a/zig/src/server/stream_preflight_test.zig b/zig/src/server/stream_preflight_test.zig
+index 5a925b463..1de81f304 100644
+--- a/zig/src/server/stream_preflight_test.zig
++++ b/zig/src/server/stream_preflight_test.zig
+@@ -136,6 +136,7 @@ const Seen = struct {
+     calls: usize = 0, // the tool calls the stream started, or the whole reply's tool calls
+     arguments: [2048]u8 = undefined,
+     arguments_len: usize = 0,
++    last_at: usize = 0, // where the last call's arguments start in ``arguments``
+     finish: ?enum { stop, length, tool_calls } = null, // the reply's or the stream's last finish_reason
+     refusal: [160]u8 = undefined, // a whole reply's error message
+     refusal_len: usize = 0,
+@@ -145,7 +146,8 @@ const Seen = struct {
+         c.finish = std.meta.stringToEnum(@TypeOf(c.finish.?), f);
+     }
+ 
+-    fn keepArguments(c: *Seen, call: json.Value) void {
++    fn keepArguments(c: *Seen, call: json.Value, opens: bool) void {
++        if (opens) c.last_at = c.arguments_len;
+         const f = call.get("function") orelse return;
+         const args = f.strField("arguments") orelse return;
+         const n = @min(args.len, c.arguments.len - c.arguments_len);
+@@ -188,7 +190,7 @@ const Seen = struct {
+             if (d.get("content")) |t| c.keep(t);
+             if (d.get("tool_calls")) |t| if (t == .array) for (t.array) |call| {
+                 if (call.get("id") != null) c.calls += 1;
+-                c.keepArguments(call);
++                c.keepArguments(call, call.get("id") != null);
+             };
+         };
+         if (c.events != 1) return;
+@@ -209,7 +211,7 @@ const Seen = struct {
+             if (m.get("content")) |t| c.keep(t);
+             if (m.get("tool_calls")) |t| if (t == .array) {
+                 c.calls += t.array.len;
+-                for (t.array) |call| c.keepArguments(call);
++                for (t.array) |call| c.keepArguments(call, true);
+             };
+         };
+         const err = payload.get("error") orelse return;
+diff --git a/zig/src/server/structure_field_test.zig b/zig/src/server/structure_field_test.zig
+index 37c13f5e0..4598da446 100644
+--- a/zig/src/server/structure_field_test.zig
++++ b/zig/src/server/structure_field_test.zig
+@@ -335,7 +335,7 @@ test "structure field: the Responses translation hands the engine text.format" {
+     const r = try responses_translate.translate(&cx, body, History{});
+     var conn: Conn = .{ .fd = -1, .peer = "", .buf = &.{}, .gpa = g };
+     var wire: Wire = .{};
+-    openai.runNamed(srv, g, wire.out(), .{ .conn = &conn }, true, r.chat, r.format, true, false);
++    openai.runNamed(srv, g, wire.out(), .{ .conn = &conn }, true, r.chat, r.format, true, false, false);
+     try std.testing.expectEqual(@as(u16, 200), wire.status);
+     try std.testing.expectEqualStrings("text.format", rec.field());
+     try std.testing.expectEqualStrings("json", rec.kind);
+diff --git a/zig/src/server/tool_call_ids_test.zig b/zig/src/server/tool_call_ids_test.zig
+index 83019f383..5ea392aa3 100644
+--- a/zig/src/server/tool_call_ids_test.zig
++++ b/zig/src/server/tool_call_ids_test.zig
+@@ -384,7 +384,7 @@ test "no reply, log line or refusal carries a byte of the key file, in its text
+     try t.expect(std.mem.indexOf(u8, said.items, tool_id_key.name) != null); // the refusals were read
+ }
+ 
+-/// One way a reply's calls reach the client, the reply that takes it, and how many calls the client gets.
++/// One way a reply's calls reach the client, the reply that takes it, and how many calls the stream gets.
+ const Path = struct {
+     name: []const u8,
+     reply: []const u8 = "", // bytes as tokens; Kimi's come from its golden reply
+@@ -447,10 +447,12 @@ const Scripted = struct {
+     }
+ };
+ 
+-/// The call ids a chat client read, in order: the whole reply's, or those of the stream's deltas that open a call.
++/// The call ids a chat client read in order (whole reply's, or deltas opening a call); last arguments; cut at cap.
+ const Read = struct {
+     a: A,
+     ids: std.ArrayList([]const u8) = .empty,
++    last: std.ArrayList(u8) = .empty,
++    length: bool = false,
+     status: u16 = 0,
+ 
+     fn out(r: *Read) openai.Out {
+@@ -459,23 +461,30 @@ const Read = struct {
+     fn open(ctx: *anyopaque, _: usize) error{Closed}!void {
+         @as(*Read, @ptrCast(@alignCast(ctx))).status = 200;
+     }
+-    fn keep(r: *Read, calls: ?json.Value) error{Closed}!void {
+-        for ((calls orelse return).items() orelse return) |c| if (c.strField("id")) |id| r.ids.append(r.a, r.a.dupe(u8, id) catch return error.Closed) catch return error.Closed;
++    fn keep(r: *Read, choice: json.Value, key: []const u8) error{Closed}!void {
++        if (choice.strField("finish_reason")) |f| r.length = r.length or std.mem.eql(u8, f, "length");
++        for (((choice.get(key) orelse return).get("tool_calls") orelse return).items() orelse return) |c| {
++            if (c.strField("id")) |id| {
++                r.ids.append(r.a, r.a.dupe(u8, id) catch return error.Closed) catch return error.Closed;
++                r.last.clearRetainingCapacity();
++            }
++            if (c.get("function")) |f| if (f.strField("arguments")) |args| r.last.appendSlice(r.a, args) catch return error.Closed;
++        }
+     }
+     fn event(ctx: *anyopaque, payload: ?json.Value) error{Closed}!void {
+         const r: *Read = @ptrCast(@alignCast(ctx));
+         const choices = ((payload orelse return).get("choices") orelse return).items() orelse return;
+-        if (choices.len > 0) try r.keep((choices[0].get("delta") orelse return).get("tool_calls"));
++        if (choices.len > 0) try r.keep(choices[0], "delta");
+     }
+     fn whole(ctx: *anyopaque, status: u16, payload: json.Value) void {
+         const r: *Read = @ptrCast(@alignCast(ctx));
+         r.status = status;
+         const choices = (payload.get("choices") orelse return).items() orelse return;
+-        if (choices.len > 0) r.keep((choices[0].get("message") orelse return).get("tool_calls")) catch {};
++        if (choices.len > 0) r.keep(choices[0], "message") catch {};
+     }
+ };
+ 
+-/// ``p``'s request to one server under the shared key, whole and streamed, each twice: all four name the same calls.
++/// ``p``'s request whole and streamed, each twice: all four name the same calls, less a whole cut unparseable one.
+ fn expectPath(p: Path, batched: bool) !void {
+     var arena = std.heap.ArenaAllocator.init(t.allocator);
+     defer arena.deinit();
+@@ -500,18 +509,23 @@ fn expectPath(p: Path, batched: bool) !void {
+     if (p.kind == .cortheon) srv.cortheon = try @import("cortheon/cortheon.zig").State.initWith(t.allocator, t.io, web.web());
+     const head = try std.fmt.allocPrint(a, "{{\"model\":\"test-model\",\"max_tokens\":{d},\"messages\":[{{\"role\":\"user\",\"content\":\"x\"}}]{s}{s},\"stream\":", .{ p.max_tokens, chat_tools, p.fields });
+     var got: [4][]const []const u8 = undefined;
+-    for (&got, [_][]const u8{ "false}", "false}", "true}", "true}" }) |*ids, stream| {
++    var withheld = false;
++    for (&got, [_][]const u8{ "false}", "false}", "true}", "true}" }, 0..) |*ids, stream, i| {
+         var read: Read = .{ .a = a };
+         var conn: Conn = .{ .fd = -1, .peer = "", .buf = &.{}, .gpa = a };
+         openai.run(srv, a, read.out(), .{ .conn = &conn }, true, (try json.parse(a, try std.mem.concat(a, u8, &.{ head, stream }))).ok);
+         try t.expectEqual(@as(u16, 200), read.status);
+         ids.* = read.ids.items;
++        // a whole chat reply withholds the cut (last) call whose arguments do not parse; the stream sent it
++        if (i == 2) withheld = read.length and read.ids.items.len > 0 and !try std.json.validate(a, read.last.items);
+     }
+-    try t.expectEqual(p.calls, got[0].len);
+-    for (got[1..]) |again| try expectSame(got[0], again); // a replay, the stream and the stream's replay
++    try t.expectEqual(p.calls, got[2].len);
++    try expectSame(got[0], got[1]); // a replay
++    try expectSame(got[2], got[3]); // the stream's replay
++    try expectSame(got[0], got[2][0 .. got[2].len - @intFromBool(withheld)]); // the stream names the whole reply's calls
+     const same = shared();
+     var calls: call_ids.Calls = .{ .key = &same, .body = (try json.parse(a, try std.mem.concat(a, u8, &.{ head, "false}" }))).ok };
+-    for (got[0], 0..) |id, i| if (p.kind == .kimi) {
++    for (got[2], 0..) |id, i| if (p.kind == .kimi) {
+         try t.expect(std.mem.startsWith(u8, id, "call_") and id.len < 8); // the index Kimi wrote, not one of ours
+         for (id[5..]) |ch| try t.expect(std.ascii.isDigit(ch));
+     } else try t.expectEqualStrings(try calls.id(a, 0, i), id);
+diff --git a/zig/src/server/tool_cut_test.zig b/zig/src/server/tool_cut_test.zig
+index 11ee4c78d..0bb2eb1f7 100644
+--- a/zig/src/server/tool_cut_test.zig
++++ b/zig/src/server/tool_cut_test.zig
+@@ -1,4 +1,4 @@
+-//! A reply that max_tokens cuts inside a tool call: the whole reply gives what the stream gave (#1238).
++//! A reply max_tokens cuts inside a tool call: the whole reply gives what the stream gave (#1238), less unparseable cut
+ const std = @import("std");
+ const pre = @import("stream_preflight_test.zig");
+ const TestText = pre.TestText;
+@@ -36,9 +36,14 @@ fn expectCutBefore(after: []const u8, cut: []const u8, calls: usize, arguments:
+         const streamed = try sendWith(backend.engine(), .chat, try std.mem.concat(a, u8, &.{ body, ",\"stream\":true}" }), .{});
+         try std.testing.expectEqual(@as(?u16, 200), whole.status);
+         try std.testing.expect(streamed.opened and streamed.status == null);
++        // the whole reply withholds the cut (last) call when its streamed arguments do not parse
++        const last = streamed.arguments[streamed.last_at..streamed.arguments_len];
++        const withheld = streamed.calls > 0 and !try std.json.validate(a, last);
++        try std.testing.expectEqual(calls, streamed.calls);
++        try std.testing.expectEqual(calls - @intFromBool(withheld), whole.calls);
++        try std.testing.expectEqualStrings(arguments, streamed.arguments[0..streamed.arguments_len]);
++        try std.testing.expectEqualStrings(arguments[0 .. arguments.len - if (withheld) last.len else 0], whole.arguments[0..whole.arguments_len]);
+         for ([_]@TypeOf(whole){ whole, streamed }) |seen| {
+-            try std.testing.expectEqual(calls, seen.calls);
+-            try std.testing.expectEqualStrings(arguments, seen.arguments[0..seen.arguments_len]);
+             if (content) |c| try std.testing.expectEqualStrings(c, seen.content());
+             if (std.mem.indexOf(u8, seen.content(), "<function=") != null) return error.CallMarkupInContent;
+             try std.testing.expectEqual(.length, seen.finish.?);
+diff --git a/zig/src/server/tool_dsml_reply_test.zig b/zig/src/server/tool_dsml_reply_test.zig
+index 0fee51939..b1e1730c3 100644
+--- a/zig/src/server/tool_dsml_reply_test.zig
++++ b/zig/src/server/tool_dsml_reply_test.zig
+@@ -12,12 +12,13 @@ fn chatBody(a: Allocator, tools: []const u8, extra: []const u8) ![]const u8 {
+     return std.mem.concat(a, u8, &.{ "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"tools\":", tools, extra });
+ }
+ 
+-/// What a client saw of one reply: its calls, their joined arguments, its content (64 bytes at most) and its finish.
+-const Seen = struct { calls: usize, args: []const u8, content: []const u8, finish: []const u8 };
++/// What a client saw of one reply: its calls, joined arguments, content (64 bytes at most), finish and last arguments.
++const Seen = struct { calls: usize, args: []const u8, content: []const u8, finish: []const u8, last: []const u8 };
+ 
+ fn seenOf(a: Allocator, seen: anytype) !Seen {
+     const finish = if (seen.finish) |f| @tagName(f) else "";
+-    return .{ .calls = seen.calls, .args = try a.dupe(u8, seen.arguments[0..seen.arguments_len]), .content = try a.dupe(u8, seen.content()), .finish = finish };
++    const args = try a.dupe(u8, seen.arguments[0..seen.arguments_len]);
++    return .{ .calls = seen.calls, .args = args, .content = try a.dupe(u8, seen.content()), .finish = finish, .last = args[seen.last_at..] };
+ }
+ 
+ /// ``body`` against ``reply`` whole and streamed: what a client sees of each.
+@@ -31,17 +32,18 @@ fn both(a: Allocator, reply: []const u8, body: []const u8, batched: bool) ![2]Se
+     return .{ try seenOf(a, whole), try seenOf(a, streamed) };
+ }
+ 
+-/// ``reply``'s whole and streamed chat replies, one byte a token and batched, agree; what the whole one saw.
++/// ``reply``'s whole and streamed chat replies agree but for a cut unparseable call the whole withholds; the stream's.
+ fn agree(a: Allocator, reply: []const u8, body: []const u8) !Seen {
+     var seen: [2]Seen = undefined;
+     for ([_]bool{ false, true }) |batched| {
+         seen = try both(a, reply, body, batched);
+-        try std.testing.expectEqual(seen[0].calls, seen[1].calls);
+-        try std.testing.expectEqualStrings(seen[0].args, seen[1].args);
++        const withheld = std.mem.eql(u8, seen[1].finish, "length") and seen[1].calls > 0 and !try std.json.validate(a, seen[1].last);
++        try std.testing.expectEqual(seen[0].calls + @intFromBool(withheld), seen[1].calls);
++        try std.testing.expectEqualStrings(seen[0].args, seen[1].args[0 .. seen[1].args.len - if (withheld) seen[1].last.len else 0]);
+         try std.testing.expectEqualStrings(seen[0].content, seen[1].content);
+         try std.testing.expectEqualStrings(seen[0].finish, seen[1].finish);
+     }
+-    return seen[0];
++    return seen[1];
+ }
+ 
+ test "DSML calls agree whole and streamed in every spelling, with prose, typed values, two invokes and one call" {
+@@ -82,7 +84,7 @@ test "a DSML block that breaks before its invoke name fails as it did: no call,
+     };
+ }
+ 
+-test "a DSML call max_tokens cuts after its header returns cut whole and streamed; before it, no call as before" {
++test "a DSML call max_tokens cuts after its header streams cut and the whole reply withholds it; before it, no call as before" {
+     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+     defer arena.deinit();
+     const a = arena.allocator();
+@@ -90,7 +92,7 @@ test "a DSML call max_tokens cuts after its header returns cut whole and streame
+         const reply = try std.mem.concat(a, u8, &.{ "Writing it.\n", try t.block(a, sp, &.{try t.invoke(a, sp, "write_file", &.{ .{ "path", true, "notes.txt" }, .{ "content", true, "The history of the bicycle" } })}) });
+         const cases = [_]struct { usize, usize, []const u8 }{
+             .{ std.mem.indexOf(u8, reply, " the bicycle").?, 1, "{\"path\":\"notes.txt\",\"content\":\"The history of" },
+-            // cut inside the first parameter: its header is out, so the cut reply returns the call it began
++            // cut inside the first parameter: its header is out, so the cut stream returns the call it began
+             .{ std.mem.indexOf(u8, reply, "tes.txt").?, 1, "{\"path\":\"no" },
+             // cut inside the invoke name: no header went out, so both replies make no call
+             .{ std.mem.indexOf(u8, reply, "write_file").?, 0, "" },
+diff --git a/zig/src/server/tool_finish_test.zig b/zig/src/server/tool_finish_test.zig
+index 22b23e730..e784fa7ad 100644
+--- a/zig/src/server/tool_finish_test.zig
++++ b/zig/src/server/tool_finish_test.zig
+@@ -8,8 +8,8 @@ const head = "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"conte
+ const first = "<tool_call>\n{\"name\": \"lookup\", \"arguments\": {\"q\": \"a\"}}\n</tool_call>";
+ const second = "\n<tool_call>\n{\"name\": \"lookup\", \"arguments\": {\"q\": \"b\"}}\n</tool_call>";
+ 
+-/// Reply `text` under max_tokens `cap` (0: none), whole and streamed: by characters, at once, at strides 1, 2, 3, 256.
+-fn expectFinish(text: []const u8, cap: usize, calls: usize, finish: []const u8) !void {
++/// Reply `text` under max_tokens `cap` (0: none), whole and streamed, at strides 1, 2, 3, 256; `whole`: whole's calls.
++fn expectFinish(text: []const u8, cap: usize, calls: usize, whole: usize, finish: []const u8) !void {
+     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+     defer arena.deinit();
+     const a = arena.allocator();
+@@ -19,21 +19,21 @@ fn expectFinish(text: []const u8, cap: usize, calls: usize, finish: []const u8)
+     for ([_]usize{ 0, 1, 2, 3, 256 }) |stride| for ([_]bool{ false, true }) |batched| for ([_]bool{ false, true }) |stream| {
+         var backend: pre.CallEngine = .{ .tokens = tokens, .batched = batched, .stride = stride };
+         const seen = try pre.sendWith(backend.engine(), .chat, try std.mem.concat(a, u8, &.{ body, if (stream) ",\"stream\":true}" else ",\"stream\":false}" }), .{});
+-        try std.testing.expectEqual(calls, seen.calls);
++        try std.testing.expectEqual(if (stream) calls else whole, seen.calls);
+         try std.testing.expectEqualStrings(finish, @tagName(seen.finish.?));
+     };
+ }
+ 
+ test "tool finish: a complete call when the token cap ends the reply keeps finish_reason length" {
+-    try expectFinish(first ++ second, first.len, 1, "length");
++    try expectFinish(first ++ second, first.len, 1, 1, "length");
+ }
+ 
+-test "tool finish: a complete call then a call the cap cuts keeps finish_reason length, both returned" {
+-    try expectFinish(first ++ second, first.len + 53, 2, "length");
++test "tool finish: a complete call then a call the cap cuts keeps finish_reason length; the whole reply withholds the cut one" {
++    try expectFinish(first ++ second, first.len + 53, 2, 1, "length");
+ }
+ 
+ test "tool finish: calls in a reply that ends before the cap report tool_calls, and plain text stop" {
+-    try expectFinish(first ++ second, 0, 2, "tool_calls");
+-    try expectFinish(first ++ second, first.len + second.len + 16, 2, "tool_calls");
+-    try expectFinish("No tool is needed.", 0, 0, "stop");
++    try expectFinish(first ++ second, 0, 2, 2, "tool_calls");
++    try expectFinish(first ++ second, first.len + second.len + 16, 2, 2, "tool_calls");
++    try expectFinish("No tool is needed.", 0, 0, 0, "stop");
+ }
+diff --git a/zig/src/server/tool_glm_commit_test.zig b/zig/src/server/tool_glm_commit_test.zig
+index 0f680e501..fa32079d0 100644
+--- a/zig/src/server/tool_glm_commit_test.zig
++++ b/zig/src/server/tool_glm_commit_test.zig
+@@ -119,10 +119,14 @@ fn sameAt(a: Allocator, text: []const u8, name: []const u8, stride: usize, cap:
+     try t.expect(streamed.opened and !streamed.closed);
+     try t.expectEqualStrings(whole.content.items, streamed.content.items);
+     try t.expectEqualStrings(whole.finish, streamed.finish);
+-    if (whole.calls.items.len != streamed.calls.items.len)
++    // a whole chat reply withholds the cut (last) call whose arguments do not parse; the stream sent it
++    const n = whole.calls.items.len;
++    const withheld = std.mem.eql(u8, whole.finish, "length") and streamed.calls.items.len == n + 1 and
++        !try std.json.validate(a, streamed.calls.items[n].args.items);
++    if (n + @intFromBool(withheld) != streamed.calls.items.len)
+         std.debug.print("GLM call-count mismatch: stride={d} cap={?d} chars={d}\n", .{ stride, cap, text.len });
+-    try t.expectEqual(whole.calls.items.len, streamed.calls.items.len);
+-    for (whole.calls.items, streamed.calls.items) |expected, actual| {
++    try t.expectEqual(n + @intFromBool(withheld), streamed.calls.items.len);
++    for (whole.calls.items, streamed.calls.items[0..n]) |expected, actual| {
+         try t.expect(actual.header);
+         try t.expectEqualStrings(expected.name, actual.name);
+         try t.expectEqualStrings(expected.args.items, actual.args.items);
+diff --git a/zig/src/server/tool_glm_stream_test.zig b/zig/src/server/tool_glm_stream_test.zig
+index 73e6c3e3d..38e474796 100644
+--- a/zig/src/server/tool_glm_stream_test.zig
++++ b/zig/src/server/tool_glm_stream_test.zig
+@@ -260,7 +260,7 @@ test "a cut GLM value replays from the stream as tool_glm_cut cuts it" {
+     }
+ }
+ 
+-/// ``reply``'s whole and streamed chat replies: calls, joined arguments, content and finish agree.
++/// ``reply``'s whole and streamed chat replies agree, less a cut unparseable call the whole one withholds.
+ fn expectAgree(a: Allocator, reply: []const u8, max_tokens: usize) !void {
+     const tokens = try TestText.encode(undefined, a, reply, false);
+     const body = try std.fmt.allocPrint(a, "{s},\"max_tokens\":{d}", .{ chat_tools, max_tokens });
+@@ -270,8 +270,10 @@ fn expectAgree(a: Allocator, reply: []const u8, max_tokens: usize) !void {
+         const stream_reply = try sendWith(backend.engine(), .chat, try std.mem.concat(a, u8, &.{ body, ",\"stream\":true}" }), .{});
+         try std.testing.expectEqual(@as(?u16, 200), whole_reply.status);
+         try std.testing.expect(stream_reply.opened and stream_reply.status == null);
+-        try std.testing.expectEqual(whole_reply.calls, stream_reply.calls);
+-        try std.testing.expectEqualStrings(whole_reply.arguments[0..whole_reply.arguments_len], stream_reply.arguments[0..stream_reply.arguments_len]);
++        const last = stream_reply.arguments[stream_reply.last_at..stream_reply.arguments_len];
++        const withheld = stream_reply.finish == .length and stream_reply.calls > 0 and !try std.json.validate(a, last);
++        try std.testing.expectEqual(whole_reply.calls + @intFromBool(withheld), stream_reply.calls);
++        try std.testing.expectEqualStrings(whole_reply.arguments[0..whole_reply.arguments_len], stream_reply.arguments[0 .. stream_reply.arguments_len - if (withheld) last.len else 0]);
+         try std.testing.expectEqualStrings(whole_reply.content(), stream_reply.content());
+         try std.testing.expectEqual(whole_reply.finish, stream_reply.finish);
+         try std.testing.expectEqual(@as(i64, 0), stream_reply.preparing);
+diff --git a/zig/src/server/tool_prose_code_http_test.zig b/zig/src/server/tool_prose_code_http_test.zig
+index cd61c5b8d..0386cb19e 100644
+--- a/zig/src/server/tool_prose_code_http_test.zig
++++ b/zig/src/server/tool_prose_code_http_test.zig
+@@ -138,8 +138,12 @@ fn expectAgreesSingle(a: Allocator, single: bool, c: Case) !void {
+         try std.testing.expectEqualStrings(c.arguments, whole.arguments.items);
+         try std.testing.expectEqualStrings(c.finish, whole.reason());
+         try std.testing.expectEqualStrings(whole.content.items, streamed.content.items);
+-        try std.testing.expectEqual(whole.calls, streamed.calls);
+-        try std.testing.expectEqualStrings(whole.arguments.items, streamed.arguments.items);
++        // a whole chat reply withholds the cut (last) call whose arguments do not parse; the stream sent it
++        const withheld = std.mem.eql(u8, whole.reason(), "length") and streamed.calls == whole.calls + 1 and
++            std.mem.startsWith(u8, streamed.arguments.items, whole.arguments.items) and
++            !try std.json.validate(a, streamed.arguments.items[whole.arguments.items.len..]);
++        try std.testing.expectEqual(whole.calls + @intFromBool(withheld), streamed.calls);
++        if (!withheld) try std.testing.expectEqualStrings(whole.arguments.items, streamed.arguments.items);
+         try std.testing.expectEqualStrings(whole.reason(), streamed.reason());
+     }
+ }
+@@ -231,8 +235,8 @@ test "tool visibility HTTP: an unmatched backtick before a real call agrees whol
+         .reply = cut_reply ++ " more",
+         .cut = cut_reply.len,
+         .content = "Prose with `<tool_call>` then",
+-        .calls = 1,
+-        .arguments = "{\"q\":\"ok",
++        .calls = 0, // the stream's cut call {"q":"ok does not parse: the whole reply withholds it
++        .arguments = "",
+         .finish = "length",
+     });
+     try expectAgreesSingle(a, true, .{

@@ -1,0 +1,851 @@
+From bd219d9beed28d04915a1d4c81c912a9b0a85991 Mon Sep 17 00:00:00 2001
+From: Nilo Lemos <nilo@local>
+Date: Wed, 16 Dec 2026 13:04:15 -0300
+Subject: [PATCH 91/92] dsv41: 0091 prefill in pieces with images and content
+ keys
+
+---
+ zig/src/core/lane_rounds.zig                  |   5 +-
+ zig/src/families/deepseek_v41/draft/lanes.zig |   1 +
+ zig/src/families/deepseek_v41/kv/kv.zig       |   2 +
+ .../deepseek_v41/kv/vision_pieces.zig         | 115 ++++++++
+ .../deepseek_v41/kv/vision_pieces_test.zig    | 262 ++++++++++++++++++
+ zig/src/families/deepseek_v41/sched_host.zig  |   5 +-
+ .../families/deepseek_v41/sessions_gpu.zig    |   5 +-
+ zig/src/families/deepseek_v41/target.zig      | 213 +++++++-------
+ 8 files changed, 492 insertions(+), 116 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/kv/vision_pieces.zig
+ create mode 100644 zig/src/families/deepseek_v41/kv/vision_pieces_test.zig
+
+diff --git a/zig/src/core/lane_rounds.zig b/zig/src/core/lane_rounds.zig
+index cbfba02f..64dd2b37 100644
+--- a/zig/src/core/lane_rounds.zig
++++ b/zig/src/core/lane_rounds.zig
+@@ -33,7 +33,8 @@ pub const Rounds = struct {
+     pub const Wait = @import("wait_reason.zig").Wait;
+     pub const Verdict = union(enum) { admit, wait: Wait, skip: Wait, refuse };
+     pub const Piece = struct { key: usize, start: u64, end: u64, save: bool, run: bool = true };
+-    pub const Ask = struct { key: usize, prompt: []const u32, max_tokens: u32, submitted_s: f64 };
++    /// `images` and `cache_key`: the request's (an image prompt's session identity, as its stream's target sees it).
++    pub const Ask = struct { key: usize, prompt: []const u32, images: []const api.Image = &.{}, cache_key: []const u32 = &.{}, max_tokens: u32, submitted_s: f64 };
+ 
+     pub const VTable = struct {
+         /// An admission pass starts (a lane is free and requests wait).
+@@ -80,7 +81,7 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+         while (i < h.queued.items.len and free > 0 and !pressure.holds(h)) {
+             const job = h.queued.items[i];
+             var why: []const u8 = "";
+-            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted) }, &why);
++            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .images = job.request.images, .cache_key = job.request.cache_key, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted) }, &why);
+             switch (v) {
+                 .admit => {
+                     if (h.admitted.append(h.gpa, job)) |_| {} else |_| break;
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index 81889c3b..0b80635b 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -239,6 +239,7 @@ pub const Lanes = struct {
+         x.policy.depth.reset(slot);
+         x.target.admit(slot, s.max_new);
+         if (s.images.len > 0) try x.target.setImages(slot, s.images);
++        try x.target.setKey(slot, s.key);
+         const b = try x.target.begin(slot, s.prompt());
+         try x.streams.put(x.gpa, s, st);
+         x.by_slot[slot] = st;
+diff --git a/zig/src/families/deepseek_v41/kv/kv.zig b/zig/src/families/deepseek_v41/kv/kv.zig
+index 2961fb17..277a07e5 100644
+--- a/zig/src/families/deepseek_v41/kv/kv.zig
++++ b/zig/src/families/deepseek_v41/kv/kv.zig
+@@ -12,6 +12,7 @@ pub const sess = @import("sess.zig");
+ pub const sched = @import("sched.zig");
+ pub const progress = @import("progress.zig");
+ pub const marks = @import("marks.zig");
++pub const vision_pieces = @import("vision_pieces.zig");
+ 
+ test {
+     _ = @import("resume_host_test.zig");
+@@ -30,4 +31,5 @@ test {
+     _ = progress;
+     _ = marks;
+     _ = @import("marks_resume_test.zig");
++    _ = vision_pieces;
+ }
+diff --git a/zig/src/families/deepseek_v41/kv/vision_pieces.zig b/zig/src/families/deepseek_v41/kv/vision_pieces.zig
+new file mode 100644
+index 00000000..a2840d4b
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/kv/vision_pieces.zig
+@@ -0,0 +1,115 @@
++//! An image prompt's rows and session identity, the same in one prefill and in pieces (TF_DSV41_PREFILL_PIECES=1).
++//!
++//! The model reads an image row as `vbase + r`: row r of the prompt's one vision row table (every image's rows in
++//! prompt order), so a piece of any rows reads its image rows from that table at the same index as a whole prefill.
++//! The session store keys an image row by its picture's content (0081: the request's cache key word, moved above the
++//! text vocabulary); text rows stay their ids. Without a full-length key the store sees only the text before the
++//! first image (0076): nothing past it is looked up or saved, since the committed image ids name rows, not pictures.
++//! target.zig holds one `Plan` per slot from `begin` to `finish` or release; sessions_gpu.zig commits by `commitWord`.
++
++const std = @import("std");
++
++/// image_opts.VBASE: a model id at or above it is the image row `id - vbase` of the prompt's vision row table.
++pub const vbase: u32 = 1 << 24;
++/// A session key word of an image row (0081): above the text vocabulary and the image ids, below the sign bit.
++pub const image_word: u32 = 0x4000_0000;
++
++/// The session store's word for a request cache-key word (a picture's word has the top bit; the store's are i32).
++pub fn sessWord(w: u32) !u32 {
++    const out = if (w & 0x8000_0000 != 0) image_word | (w & 0x3fff_ffff) else w;
++    if (out > std.math.maxInt(i32)) return error.BadSessionKey;
++    return out;
++}
++
++/// The session store's key words for a request's cache key (one word a prompt row).
++pub fn sessKey(a: std.mem.Allocator, key: []const u32) ![]u32 {
++    const out = try a.alloc(u32, key.len);
++    errdefer a.free(out);
++    for (out, key) |*o, w| o.* = try sessWord(w);
++    return out;
++}
++
++/// The prompt as the model reads it: each image's placeholder rows its rows of the vision row table.
++pub fn modelIds(a: std.mem.Allocator, ids: []const u32, images: anytype) ![]u32 {
++    const out = try a.dupe(u32, ids);
++    errdefer a.free(out);
++    var row_off: u32 = 0;
++    for (images) |im| {
++        if (@as(u64, im.at) + im.tokens > out.len) return error.BadImageSpan;
++        for (0..im.tokens) |k| out[im.at + k] = vbase + row_off + @as(u32, @intCast(k));
++        row_off += im.tokens;
++    }
++    return out;
++}
++
++/// The word a slot's history keeps for prompt row `at` (Sessions.commitAt): inside its key the key word, past it the id.
++pub fn commitWord(key: []const u32, at: usize, id: u32) u32 {
++    return if (at < key.len) key[at] else id;
++}
++
++/// A prompt's rows and session identity (owned; `deinit`).
++pub const Plan = struct {
++    /// the rows the model reads (null: no image, the prompt's ids)
++    model: ?[]u32 = null,
++    /// the session key words (null: the committed ids are the key)
++    key: ?[]u32 = null,
++    /// the first image row (the prompt's length without one) and the row after the last image
++    text_end: u64 = 0,
++    img_end: u64 = 0,
++
++    pub const Options = struct {
++        /// a session store is open
++        sessions: bool = true,
++        /// own prefill with the verify tail (the served shape 0081 keys)
++        served: bool = true,
++        /// build the model ids (the round planner's lookup needs only the key)
++        model: bool = true,
++    };
++
++    pub fn init(a: std.mem.Allocator, ids: []const u32, images: anytype, request_key: []const u32, o: Options) !Plan {
++        var p: Plan = .{ .text_end = ids.len };
++        if (images.len == 0) return p;
++        errdefer p.deinit(a);
++        for (images) |im| {
++            if (@as(u64, im.at) + im.tokens > ids.len) return error.BadImageSpan;
++            p.text_end = @min(p.text_end, im.at);
++            p.img_end = @max(p.img_end, @as(u64, im.at) + im.tokens);
++        }
++        if (o.model) p.model = try modelIds(a, ids, images);
++        if (o.sessions and o.served and request_key.len == ids.len) p.key = try sessKey(a, request_key);
++        return p;
++    }
++
++    pub fn deinit(p: *Plan, a: std.mem.Allocator) void {
++        if (p.model) |m| a.free(m);
++        if (p.key) |k| a.free(k);
++        p.* = .{};
++    }
++
++    fn hasImages(p: *const Plan) bool {
++        return p.img_end > 0;
++    }
++
++    /// The ids the store looks up: the key, the text before the first image (an image prompt without one), the prompt.
++    pub fn probe(p: *const Plan, ids: []const u32) []const u32 {
++        if (p.key) |k| return k;
++        return if (p.hasImages()) ids[0..@intCast(p.text_end)] else ids;
++    }
++
++    /// Whether a snapshot of rows [0, end) may be saved: only rows the key names (an image's by its picture).
++    pub fn keeps(p: *const Plan, end: u64) bool {
++        return p.key != null or !p.hasImages() or end <= p.text_end;
++    }
++
++    /// Whether rows [start, end) read the vision row table (their embed fills image rows).
++    pub fn reads(p: *const Plan, start: u64, end: u64) bool {
++        const m = p.model orelse return false;
++        if (end <= p.text_end or start >= p.img_end) return false;
++        for (m[@intCast(start)..@intCast(@min(end, m.len))]) |id| if (id >= vbase) return true;
++        return false;
++    }
++};
++
++test {
++    _ = @import("vision_pieces_test.zig");
++}
+diff --git a/zig/src/families/deepseek_v41/kv/vision_pieces_test.zig b/zig/src/families/deepseek_v41/kv/vision_pieces_test.zig
+new file mode 100644
+index 00000000..8f218f73
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/kv/vision_pieces_test.zig
+@@ -0,0 +1,262 @@
++// Image prompts in pieces: the round planner's actual pieces read each image row from the one vision row table, and
++// the actual session store resumes the same picture across pieces but never a different one (0081 keys).
++const std = @import("std");
++const sessions = @import("sessions");
++const sched = @import("sched.zig");
++const sess = @import("sess.zig");
++const vp = @import("vision_pieces.zig");
++const t = std.testing;
++
++const Img = struct { at: u32, tokens: u32 };
++
++/// The request's cache key (0081's shape): text rows their ids, a picture's rows top-bit words of its content.
++fn requestKey(a: std.mem.Allocator, ids: []const u32, images: []const Img, pictures: []const u32) ![]u32 {
++    const out = try a.dupe(u32, ids);
++    for (images, pictures) |im, pic| for (0..im.tokens) |k| {
++        out[im.at + k] = 0x8000_0000 | (pic *% 7919 +% @as(u32, @intCast(k)));
++    };
++    return out;
++}
++
++fn textIds(a: std.mem.Allocator, n: usize, seed: u32) ![]u32 {
++    const out = try a.alloc(u32, n);
++    for (out, 0..) |*x, i| x.* = 1000 + seed + @as(u32, @intCast(i % 5000));
++    return out;
++}
++
++/// The planner's pieces of one request admitted alone (no store: nothing cached) at `rows` a round.
++fn piecesOf(a: std.mem.Allocator, n: u64, rows: u64, cached_store: ?sched.Store) !std.ArrayList(sched.Piece) {
++    var p = sched.Planner.init(a, .{ .rows = rows, .sessions = cached_store != null });
++    defer p.deinit();
++    var r = p.beginAdmit();
++    defer r.deinit(a);
++    const v = try p.admit(&r, .{ .key = 1, .n = n, .max_new = 16, .submitted = 0 }, cached_store, 0, null);
++    try t.expect(v == .admit);
++    var all: std.ArrayList(sched.Piece) = .empty;
++    var out: std.ArrayList(sched.Piece) = .empty;
++    defer out.deinit(a);
++    var finals: std.ArrayList(usize) = .empty;
++    defer finals.deinit(a);
++    while (true) {
++        try p.plan(null, &out, &finals);
++        try all.appendSlice(a, out.items);
++        if (finals.items.len > 0) break;
++        p.after(0.01, 0.01);
++    }
++    return all;
++}
++
++test "vision pieces: an early image then long text reads each image row from the one table, piece by piece" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const n: usize = 9000;
++    const ids = try textIds(a, n, 0);
++    // an early image across the first piece boundary, a later one inside a piece
++    const images = [_]Img{ .{ .at = 1000, .tokens = 1500 }, .{ .at = 5000, .tokens = 300 } };
++    const total_rows: usize = 1800;
++    var plan = try vp.Plan.init(a, ids, &images, &.{}, .{ .sessions = false });
++    defer plan.deinit(a);
++    try t.expectEqual(@as(u64, 1000), plan.text_end);
++    try t.expectEqual(@as(u64, 5300), plan.img_end);
++    for ([_]u64{ 2048, 512, 4096 }) |rows| {
++        var pieces = try piecesOf(a, n, rows, null);
++        const seen = try a.alloc(u32, total_rows);
++        @memset(seen, 0);
++        var next: u64 = 0;
++        var reading: usize = 0;
++        for (pieces.items) |q| {
++            try t.expectEqual(next, q.start); // the pieces cover the prompt in order
++            next = q.end;
++            var wants = false;
++            for (q.start..q.end) |pos| {
++                const want: u32 = if (pos >= 1000 and pos < 2500)
++                    vp.vbase + @as(u32, @intCast(pos - 1000))
++                else if (pos >= 5000 and pos < 5300)
++                    vp.vbase + 1500 + @as(u32, @intCast(pos - 5000))
++                else
++                    ids[pos];
++                try t.expectEqual(want, plan.model.?[pos]);
++                if (want >= vp.vbase) {
++                    seen[want - vp.vbase] += 1;
++                    wants = true;
++                }
++            }
++            try t.expectEqual(wants, plan.reads(q.start, q.end));
++            reading += @intFromBool(wants);
++        }
++        try t.expectEqual(@as(u64, n - 1), next); // the last token: the first decode window's
++        for (seen) |c| try t.expectEqual(@as(u32, 1), c); // every image row read once, at its table index
++        try t.expect(reading >= 2 and reading < pieces.items.len); // image pieces and text-only pieces
++        pieces.deinit(a);
++    }
++}
++
++const fams = [_]sessions.Family{.{ .name = "comp.1", .ratio = 1, .row_bytes = 4 }};
++
++const Bound = struct {
++    fn bytes(_: *anyopaque) u64 {
++        return 8;
++    }
++    fn blobs(_: *anyopaque, _: std.mem.Allocator) ![]sessions.disk.Blob {
++        return error.Unused;
++    }
++    fn release(_: *anyopaque) void {}
++    var one: u8 = 0;
++    fn bounded() sessions.store.Bounded {
++        return .{ .ptr = &one, .vtable = &.{ .nbytes = bytes, .blobs = blobs, .release = release } };
++    }
++};
++
++/// A rank's session store and one slot, as sessions_gpu.zig drives them: rows commit by `commitWord`, snapshots at
++/// the planner's save points, lookups by the plan's probe.
++const World = struct {
++    a: std.mem.Allocator,
++    pool: sessions.Pool,
++    host: sessions.HostPool,
++    store: sessions.Store,
++    /// the request the planner asks about
++    plan: *const vp.Plan = undefined,
++    ids: []const u32 = &.{},
++    const tag: u32 = 41;
++
++    fn init(w: *World, a: std.mem.Allocator) !void {
++        w.a = a;
++        w.pool = try sessions.Pool.init(a, .{ .families = &fams, .page = 16 }, 1 << 14, 1, 0);
++        w.host = try sessions.HostPool.init(a, &w.pool);
++        w.store = try sessions.Store.init(a, t.io, &w.pool, w.host.store(), null, .{});
++    }
++
++    fn deinit(w: *World) void {
++        w.store.deinit();
++        w.host.deinit();
++        w.pool.deinit();
++    }
++
++    fn find(w: *World, probe: []const u32) !?sessions.store.Hit {
++        const x = try w.a.alloc(i32, probe.len);
++        for (x, probe) |*d, s| d.* = @intCast(s);
++        const h = (try w.store.find(tag, x)) orelse return null;
++        return if (h.pos >= probe.len) null else h;
++    }
++
++    fn lookFn(ctx: *anyopaque, _: usize) anyerror!sched.Store.Look {
++        const w: *World = @ptrCast(@alignCast(ctx));
++        const h = (try w.find(w.plan.probe(w.ids))) orelse return .{ .miss = w.store.last };
++        return .{ .hit = .{ .id = h.id, .pos = h.pos, .ram = h.ram }, .miss = w.store.last };
++    }
++
++    fn poolFn(ctx: *anyopaque, _: usize, hit: ?sched.Store.Hit, keep: []const u32, extra: u32, spills: *std.ArrayList(u32)) anyerror!sess.Plan {
++        const w: *World = @ptrCast(@alignCast(ctx));
++        const h: ?sessions.store.Hit = if (hit) |x| .{ .id = x.id, .pos = x.pos, .ram = x.ram } else null;
++        return sess.admit(&w.store, h, w.ids.len, 16, 1 << 12, keep, extra, spills);
++    }
++
++    fn storeOf(w: *World) sched.Store {
++        return .{ .ctx = w, .vtable = &.{ .look = lookFn, .pool = poolFn } };
++    }
++
++    /// One request through its pieces: the rows each piece commits (key words inside the key), its snapshots where
++    /// the plan keeps them. Returns the planner's cached rows and whether any piece read the vision rows.
++    fn serve(w: *World, ids: []const u32, plan: *const vp.Plan, rows: u64) !struct { cached: u64, read: bool } {
++        w.plan = plan;
++        w.ids = ids;
++        var pieces = try piecesOf(w.a, ids.len, rows, w.storeOf());
++        defer pieces.deinit(w.a);
++        const cached = pieces.items[0].start;
++        const slot = try w.pool.newSlot(1 << 12);
++        var hist: std.ArrayList(i32) = .empty;
++        // a resume puts the entry's words (the probe's) in the history, as Sessions.resumeHit
++        for (plan.probe(ids)[0..@intCast(cached)]) |x| try hist.append(w.a, @intCast(x));
++        const key: []const u32 = plan.key orelse &.{};
++        const model = plan.model orelse ids;
++        var read = false;
++        for (pieces.items) |q| {
++            read = read or plan.reads(q.start, q.end);
++            for (q.start..q.end) |at| try hist.append(w.a, @intCast(vp.commitWord(key, at, model[at])));
++            try slot.ensure(q.end);
++            if (q.save and plan.keeps(q.end)) _ = try w.store.save(slot, Bound.bounded(), hist.items, tag, 1);
++        }
++        _ = try slot.releaseAll();
++        return .{ .cached = cached, .read = read };
++    }
++};
++
++test "vision pieces: the same picture resumes across pieces, a different one never does" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var w: World = undefined;
++    try w.init(a);
++    defer w.deinit();
++    const n: usize = 1200;
++    const turn = try textIds(a, n + 200, 0); // the next turn: the same prompt and 200 more rows
++    const ids = turn[0..n];
++    const images = [_]Img{.{ .at = 80, .tokens = 256 }};
++    // the first request: picture 1, an early image then long text, in 128-row pieces; its snapshot at row 1184
++    const p1 = try vp.Plan.init(a, ids, &images, try requestKey(a, ids, &images, &.{1}), .{});
++    const r1 = try w.serve(ids, &p1, 128);
++    try t.expectEqual(@as(u64, 0), r1.cached);
++    try t.expect(r1.read);
++    // the next turn with the same picture resumes past the image: no piece reads the vision rows again
++    const p2 = try vp.Plan.init(a, turn, &images, try requestKey(a, turn, &images, &.{1}), .{});
++    const r2 = try w.serve(turn, &p2, 128);
++    try t.expectEqual(@as(u64, sched.snapshotPoint(n)), r2.cached);
++    try t.expect(!r2.read);
++    // a different picture of the same size: the same prompt ids, but no entry of picture 1 prefixes its key
++    const p3 = try vp.Plan.init(a, turn, &images, try requestKey(a, turn, &images, &.{2}), .{});
++    try t.expect((try w.find(p3.probe(turn))) == null);
++    const r3 = try w.serve(turn, &p3, 512);
++    try t.expectEqual(@as(u64, 0), r3.cached);
++    try t.expect(r3.read);
++    // picture 2's own entry now resumes picture 2 and still not picture 1
++    const own = (try w.find(p3.probe(turn))).?;
++    const first = (try w.find(p2.probe(turn))).?;
++    try t.expectEqual(sched.snapshotPoint(turn.len), own.pos);
++    try t.expectEqual(sched.snapshotPoint(turn.len), first.pos);
++    try t.expect(own.id != first.id);
++}
++
++test "vision pieces: without the content key nothing past the first image is looked up or kept" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var w: World = undefined;
++    try w.init(a);
++    defer w.deinit();
++    const n: usize = 900;
++    const ids = try textIds(a, n, 3);
++    const images = [_]Img{.{ .at = 160, .tokens = 128 }};
++    // the old pieces path (no key: the committed image ids name table rows, the same for any picture of this size)
++    // would save [0, 880) with them; a later prompt with another picture would then resume past its image
++    const raw = try vp.Plan.init(a, ids, &images, &.{}, .{ .sessions = false });
++    const model = raw.model.?;
++    {
++        const slot = try w.pool.newSlot(1 << 12);
++        try slot.ensure(880);
++        const hist = try a.alloc(i32, 880);
++        for (hist, model[0..880]) |*h, x| h.* = @intCast(x);
++        _ = try w.store.save(slot, Bound.bounded(), hist, World.tag, 1);
++        _ = try slot.releaseAll();
++        try t.expectEqual(@as(u64, 880), (try w.find(model)).?.pos); // the false hit the key prevents
++    }
++    // with no key the plan looks up only the text before the image, and keeps nothing past it
++    const p = try vp.Plan.init(a, ids, &images, &.{}, .{});
++    try t.expect(p.key == null);
++    try t.expectEqualSlices(u32, ids[0..160], p.probe(ids));
++    try t.expect(p.keeps(160) and !p.keeps(176) and !p.keeps(880));
++    const r = try w.serve(ids, &p, 256);
++    try t.expect(r.cached <= 160);
++    // a full-length key (any picture) is the only way past the image
++    const k = try vp.Plan.init(a, ids, &images, try requestKey(a, ids, &images, &.{9}), .{});
++    try t.expect(k.keeps(880));
++    try t.expect((try w.find(k.probe(ids))) == null or (try w.find(k.probe(ids))).?.pos <= 160);
++    // a short key (not the prompt's length: a rewritten prompt) is no key
++    const s = try vp.Plan.init(a, ids, &images, ids[0..10], .{});
++    try t.expect(s.key == null);
++    // session words: a picture's word above the text and image ids, below the sign bit; text words unchanged
++    try t.expectEqual(@as(u32, 1234), try vp.sessWord(1234));
++    try t.expectEqual(vp.image_word | 5, try vp.sessWord(0x8000_0005));
++    try t.expect(try vp.sessWord(0xffff_ffff) <= std.math.maxInt(i32));
++    try t.expect(vp.image_word > vp.vbase + (1 << 24));
++}
+diff --git a/zig/src/families/deepseek_v41/sched_host.zig b/zig/src/families/deepseek_v41/sched_host.zig
+index a4bea8f8..0bee013a 100644
+--- a/zig/src/families/deepseek_v41/sched_host.zig
++++ b/zig/src/families/deepseek_v41/sched_host.zig
+@@ -148,7 +148,10 @@ pub const SchedHost = struct {
+         const h = self(ctx);
+         std.debug.assert(key == h.cur.key);
+         const ss = h.gt.sessions.?;
+-        const x = try ss.find(h.cur.prompt);
++        // an image prompt looks up as its target resumes it (target.zig `begin`): by its pictures' key, or its text
++        var vplan = try kv.vision_pieces.Plan.init(h.gpa, h.cur.prompt, h.cur.images, h.cur.cache_key, .{ .model = false });
++        defer vplan.deinit(h.gpa);
++        const x = try ss.find(vplan.probe(h.cur.prompt));
+         return .{ .hit = if (x) |y| .{ .id = y.id, .pos = y.pos, .ram = y.ram } else null, .miss = ss.store.last };
+     }
+ 
+diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
+index 0fd76016..012bd803 100644
+--- a/zig/src/families/deepseek_v41/sessions_gpu.zig
++++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
+@@ -317,10 +317,7 @@ pub const Sessions = struct {
+         const h = &s.hist[slot];
+         const base = h.items.len;
+         const key = s.keys[slot].items;
+-        for (ids, 0..) |t, i| {
+-            const at = base + i;
+-            s.hist[slot].appendAssumeCapacity(@intCast(if (at < key.len) key[at] else t));
+-        }
++        for (ids, 0..) |t, i| s.hist[slot].appendAssumeCapacity(@intCast(kv.vision_pieces.commitWord(key, base + i, t)));
+     }
+ 
+     pub fn reserveAt(s: *Sessions, slot: u32, ids: []const u32) !void {
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index 4a980086..d6dab08a 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -80,15 +80,51 @@ pub const GpuTarget = struct {
+     session_marks: bool = false,
+     /// marks saved (the extra snapshots), for the log line
+     marks_saved: u64 = 0,
+-    /// Per-slot active vision buffers across `begin`/`piece`/`finish` (TF_DSV41_PREFILL_PIECES=1; 0077).
+-    slot_vision: [16]?SlotVision = @splat(null),
+-
+-    const SlotVision = struct {
+-        vid_ids: []u32,
+-        vrows: @import("vision_cuda.zig").Rows,
+-        text_end: usize,
++    /// Per-slot prompt in pieces (`begin` to `finish`, `tail` or release): its model rows, session key and vision rows.
++    slot_media: [16]Media = @splat(.{}),
++
++    const vp = @import("kv").vision_pieces;
++    const VisualRows = @import("vision_cuda.zig").Rows;
++    comptime {
++        std.debug.assert(vp.vbase == @import("image_opts.zig").VBASE);
++    }
++
++    /// A prompt in pieces with images: the rows the model reads (an image row indexes the prompt's one vision row
++    /// table, whatever the piece), the session key (0088: an image's rows by its picture), the vision rows themselves.
++    pub const Media = struct {
++        plan: vp.Plan = .{},
++        /// the stream's images (borrowed: the stream outlives its slot's prompt)
++        images: []const lanes.stream.Image = &.{},
++        /// rank 0's vision row table: uploaded by the first piece that reads it, kept until the prompt is in
++        rows: ?VisualRows = null,
++
++        fn deinit(m: *Media, a: std.mem.Allocator) void {
++            if (m.rows) |*r| r.deinit();
++            m.plan.deinit(a);
++            m.* = .{};
++        }
+     };
+ 
++    fn clearMedia(t: *GpuTarget, slot: u32) void {
++        if (slot >= t.slot_media.len) return;
++        if (t.slot_media[slot].rows) |*r| {
++            if (t.f.vision == @as(?*anyopaque, @ptrCast(r))) t.f.vision = null;
++        }
++        t.slot_media[slot].deinit(t.f.gpa);
++    }
++
++    /// The rows the model reads for the slot's prompt (`ids` with each image's placeholders its vision rows).
++    fn modelOf(t: *const GpuTarget, slot: u32, ids: []const u32) []const u32 {
++        return if (slot < t.slot_media.len) t.slot_media[slot].plan.model orelse ids else ids;
++    }
++
++    /// The slot's vision rows on the forward for rows [start, end): uploaded when a piece first reads one.
++    fn visionFor(t: *GpuTarget, slot: u32, start: u64, end: u64) !void {
++        const m = &t.slot_media[slot];
++        if (m.rows == null and m.plan.reads(start, end)) m.rows = try VisualRows.fromImages(t.f.runner.d, t.f.runner.stream, m.images, t.f.cfg.hidden);
++        if (m.rows) |*r| t.f.vision = r;
++    }
++
+     /// A request's admission (kv/sched.zig Admission + the round's spills, with its first admission).
+     pub const Planned = struct { need: u32, hit: ?@import("kv").sessions.store.Hit, spills: []const u32 = &.{}, miss: @import("kv").sessions.store.Miss = .{} };
+ 
+@@ -110,16 +146,6 @@ pub const GpuTarget = struct {
+         return t.slot_images[slot];
+     }
+ 
+-    fn clearSlotVision(t: *GpuTarget, slot: u32) void {
+-        if (slot >= t.slot_vision.len) return;
+-        if (t.slot_vision[slot]) |*sv| {
+-            if (t.f.vision == @as(?*anyopaque, @ptrCast(&sv.vrows))) t.f.vision = null;
+-            sv.vrows.deinit();
+-            t.f.gpa.free(sv.vid_ids);
+-            t.slot_vision[slot] = null;
+-        }
+-    }
+-
+     fn setKey(p: *anyopaque, slot: u32, key: []const u32) anyerror!void {
+         const t = self_(p);
+         if (slot >= t.slot_keys.len) return error.Slots;
+@@ -149,31 +175,6 @@ pub const GpuTarget = struct {
+         return t.slot_keys[slot];
+     }
+ 
+-    /// The session store's key words: the request's prompt cache key with its image words moved
+-    /// above the text vocabulary (the store keeps one signed 32-bit word per prompt row).
+-    fn buildSessKey(a: std.mem.Allocator, key: []const u32) ![]u32 {
+-        const out = try a.dupe(u32, key);
+-        errdefer a.free(out);
+-        for (out) |*w| {
+-            if (w.* & 0x8000_0000 != 0) w.* = @as(u32, 0x4000_0000) | (w.* & 0x3fff_ffff);
+-            if (w.* > std.math.maxInt(i32)) return error.BadSessionKey;
+-        }
+-        return out;
+-    }
+-
+-    fn buildVidIds(a: std.mem.Allocator, ids: []const u32, images: []const lanes.stream.Image) ![]u32 {
+-        const out = try a.dupe(u32, ids);
+-        errdefer a.free(out);
+-        const vbase = @import("image_opts.zig").VBASE;
+-        var row_off: u32 = 0;
+-        for (images) |im| {
+-            if (@as(u64, im.at) + im.tokens > out.len) return error.BadImageSpan;
+-            for (0..im.tokens) |k| out[im.at + k] = vbase + row_off + @as(u32, @intCast(k));
+-            row_off += im.tokens;
+-        }
+-        return out;
+-    }
+-
+     fn admit(p: *anyopaque, slot: u32, max_new: u64) void {
+         const t = self_(p);
+         if (slot < t.max_new.len) t.max_new[slot] = max_new;
+@@ -259,7 +260,7 @@ pub const GpuTarget = struct {
+             }
+         }
+         const eff_ids: []const u32 = if (imgs.len > 0) blk: {
+-            vid_ids_owned = try buildVidIds(t.f.gpa, ids, imgs);
++            vid_ids_owned = try vp.modelIds(t.f.gpa, ids, imgs);
+             vrows = try @import("vision_cuda.zig").Rows.fromImages(t.f.runner.d, t.f.runner.stream, imgs, t.f.cfg.hidden);
+             t.f.vision = &vrows.?;
+             break :blk vid_ids_owned.?;
+@@ -276,7 +277,7 @@ pub const GpuTarget = struct {
+         defer if (sess_key_owned) |k| t.f.gpa.free(k);
+         const served = t.own_prefill and t.prompt_tail == .verify;
+         if (t.sessions != null and imgs.len > 0 and prompt_key.len == ids.len and served) {
+-            sess_key_owned = try buildSessKey(t.f.gpa, prompt_key);
++            sess_key_owned = try vp.sessKey(t.f.gpa, prompt_key);
+         }
+         const sess_key: ?[]const u32 = sess_key_owned;
+         if (t.sessions) |ss| try ss.setKey(sess_key);
+@@ -389,64 +390,56 @@ pub const GpuTarget = struct {
+         t.tree.clear();
+         const max_new: ?u64 = if (slot < t.max_new.len) t.max_new[slot] else null;
+         if (slot < t.max_new.len) t.max_new[slot] = null;
+-        t.clearSlotVision(slot);
+-        errdefer {
+-            t.clearSlotVision(slot);
+-            if (t.sessions != null) t.abandon(slot);
+-        }
+-        const imgs = t.takeImages(slot);
+-        var text_end: usize = ids.len;
+-        if (imgs.len > 0) {
+-            const vid_ids = try buildVidIds(t.f.gpa, ids, imgs);
+-            errdefer t.f.gpa.free(vid_ids);
+-            var vrows = try @import("vision_cuda.zig").Rows.fromImages(t.f.runner.d, t.f.runner.stream, imgs, t.f.cfg.hidden);
+-            errdefer vrows.deinit();
+-            for (imgs) |im| text_end = @min(text_end, @as(usize, im.at));
+-            t.slot_vision[slot] = .{ .vid_ids = vid_ids, .vrows = vrows, .text_end = text_end };
+-        }
++        errdefer if (t.sessions != null) t.abandon(slot);
+         pf.state(t.f).taps_rows = 0;
++        // the prompt's images and cache key (lanes.begin stages both): its model rows and session identity until
++        // `finish`, the same in every piece and in sched_host's lookup (kv/vision_pieces.zig)
++        const imgs = t.takeImages(slot);
++        const request_key = t.takeKey(slot);
++        _ = t.takeMarks(slot); // 0090's extra snapshots are the whole prefill's: pieces keep the planner's save alone
++        const media = &t.slot_media[slot];
++        t.clearMedia(slot);
++        media.* = .{ .images = imgs, .plan = try vp.Plan.init(t.f.gpa, ids, imgs, request_key, .{ .sessions = t.sessions != null }) };
++        errdefer t.clearMedia(slot);
+         const ss = t.sessions orelse return .{};
+-        try ss.setKey(null); // pieces carry no content key yet: committed ids stay the key until 0091
+-        if (imgs.len > 0) {
+-            if (text_end < ced.session_min) return .{};
+-            const probe = ids[0..text_end];
+-            const extra: u64 = @intCast(ids.len - text_end);
+-            const before = ss.stats.damaged;
+-            const r = try @import("request_admission.zig").resumeRequest(ss, probe, (max_new orelse 0) + extra);
+-            return .{ .at = @min(r.at, text_end), .damaged = ss.stats.damaged != before, .miss = r.miss };
+-        }
++        // an image's rows commit as its picture's key words on every rank (the admission carries them to the followers);
++        // no key: the committed ids are the key, and an image prompt resumes and keeps only its text before the image
++        try ss.setKey(media.plan.key);
++        const probe = media.plan.probe(ids);
+         if (planned) |a| {
+-            const r = try ss.resumePlanned(ids, a.need, a.hit, a.spills, a.miss);
+-            if (r.damaged) try @import("request_admission.zig").afterMiss(ss, ids, max_new orelse 0);
+-            return .{ .at = r.at, .damaged = r.damaged, .miss = r.miss };
++            // the planner looked up this probe (sched_host.lookFn); a hit past it (another prompt) restores nothing
++            const fits = if (a.hit) |h| h.pos < probe.len else true;
++            const r = try ss.resumePlanned(probe, a.need, if (fits) a.hit else null, a.spills, a.miss);
++            const damaged = r.damaged or !fits;
++            if (damaged) try @import("request_admission.zig").afterMiss(ss, ids, max_new orelse 0);
++            return .{ .at = r.at, .damaged = damaged, .miss = r.miss };
+         }
+         const before = ss.stats.damaged;
+-        const r = try @import("request_admission.zig").resumeRequest(ss, ids, max_new orelse 0);
++        const r = try @import("request_admission.zig").resumeRequest(ss, probe, (max_new orelse 0) + (ids.len - probe.len));
+         return .{ .at = r.at, .damaged = ss.stats.damaged != before, .miss = r.miss };
+     }
+ 
+-    fn piece(p: *anyopaque, slot: u32, ids: []const u32, start: u64, end: u64, save: bool) anyerror!void {
++    fn piece(p: *anyopaque, slot: u32, raw_ids: []const u32, start: u64, end: u64, save: bool) anyerror!void {
+         const t = self_(p);
+         try t.onSlot(slot);
+-        const sv_opt = if (slot < t.slot_vision.len) &t.slot_vision[slot] else null;
+-        const eff_ids: []const u32 = if (sv_opt) |o| if (o.*) |sv| sv.vid_ids else ids else ids;
+-        const allow_save = save and (if (sv_opt) |o| if (o.*) |sv| end <= sv.text_end else true else true);
+-        if (sv_opt) |o| if (o.*) |*sv| {
+-            t.f.vision = &sv.vrows;
+-        };
+-        defer t.f.vision = null;
+-        if (start == end and allow_save) {
++        const plan = &t.slot_media[slot].plan;
++        const ids = t.modelOf(slot, raw_ids);
++        if (start == end and save) {
+             // a leaving prompt's finished rows kept as they stand (the lane host: its client left mid-prompt)
+-            if (t.f.slot.pos != start or start < ced.session_min or end + 1 > eff_ids.len) return error.NotAChain;
+-            if (t.sessions) |ss| _ = try ss.savePrompt();
++            if (t.f.slot.pos != start or start < ced.session_min or end + 1 > ids.len) return error.NotAChain;
++            if (t.sessions) |ss| if (plan.keeps(start)) {
++                _ = try ss.savePrompt();
++            };
+             return;
+         }
+         if (start == end) return;
+-        if (t.f.slot.pos != start or start >= end or end + 1 > eff_ids.len) return error.NotAChain;
++        if (t.f.slot.pos != start or start >= end or end + 1 > ids.len) return error.NotAChain;
++        try t.visionFor(slot, start, end);
++        defer t.f.vision = null;
+         // the next round's piece of this prompt read ahead behind this one, up to the prompt's last token
+-        const last = eff_ids.len - 1;
+-        if (end < last) try t.f.prefillAhead(eff_ids[end..@min(last, end + (end - start))]);
+-        t.f.prefill(eff_ids[start..end]) catch |err| {
++        const last = ids.len - 1;
++        if (end < last) try t.f.prefillAhead(ids[end..@min(last, end + (end - start))]);
++        t.f.prefill(ids[start..end]) catch |err| {
+             if (err == error.PoolExhausted) t.abandon(slot);
+             return err;
+         };
+@@ -460,44 +453,43 @@ pub const GpuTarget = struct {
+                 try e.target.handTaps(e.slot);
+             }
+         };
+-        @import("piece_handoff.zig").finish(End{ .target = t, .slot = slot }, pf.state(t.f).mode == .full, allow_save and end >= ced.session_min) catch |err| {
++        @import("piece_handoff.zig").finish(End{ .target = t, .slot = slot }, pf.state(t.f).mode == .full, save and end >= ced.session_min and plan.keeps(end)) catch |err| {
+             if (err == error.PoolExhausted) t.abandon(slot);
+             return err;
+         };
+     }
+ 
+-    fn finish(p: *anyopaque, slot: u32, ids: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!u32 {
++    fn finish(p: *anyopaque, slot: u32, raw_ids: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!u32 {
+         const t = self_(p);
+-        defer t.clearSlotVision(slot);
+-        const eff_ids: []const u32 = if (slot < t.slot_vision.len) if (t.slot_vision[slot]) |sv| sv.vid_ids else ids else ids;
+         const bits = t.takeFirst(slot);
++        defer t.clearMedia(slot);
+         try t.onSlot(slot);
+-        if (eff_ids.len == 0 or t.f.slot.pos != eff_ids.len - 1) return error.NotAChain;
++        const ids = t.modelOf(slot, raw_ids);
++        if (ids.len == 0 or t.f.slot.pos != ids.len - 1) return error.NotAChain;
+         if (pf.state(t.f).mode == .replay and !t.takeReplayed(slot)) {
+-            // the decoder replay over the prompt's tail, its taps the drafter's context
++            // the decoder replay over the prompt's tail, its taps the drafter's context (the vision rows on, as `prefill`)
+             pf.state(t.f).taps_rows = 0;
++            if (t.slot_media[slot].rows) |*r| t.f.vision = r;
++            defer t.f.vision = null;
+             try t.f.finishPrompt();
+             try t.handTaps(slot);
+         }
+         var one: [1]u32 = undefined;
+         var out = [_][]u32{&one};
+-        try window(p, &.{.{ .slot = slot, .start = eff_ids.len - 1, .tokens = eff_ids[eff_ids.len - 1 ..], .parents = null, .draws = &.{draw}, .sampling = sampling, .masks = bits, .logprobs = if (t.prompt_row != null) t.prompt_k else null, .logrows = if (t.prompt_row) |v| @as([*]LogRow, @ptrCast(v))[0..1] else &.{} }}, &out);
++        try window(p, &.{.{ .slot = slot, .start = ids.len - 1, .tokens = ids[ids.len - 1 ..], .parents = null, .draws = &.{draw}, .sampling = sampling, .masks = bits, .logprobs = if (t.prompt_row != null) t.prompt_k else null, .logrows = if (t.prompt_row) |v| @as([*]LogRow, @ptrCast(v))[0..1] else &.{} }}, &out);
+         return one[0];
+     }
+ 
+     /// A round's pieces of several slots (TF_DSV41_PIECE_RUNS): their encoder passes in one run, then each snapshot.
+     fn pieces(p: *anyopaque, list: []const iface.Target.Piece) anyerror!void {
+         const t = self_(p);
+-        var has_vision = false;
+-        for (list) |q| if (q.slot < t.slot_vision.len and t.slot_vision[q.slot] != null) {
+-            has_vision = true;
+-            break;
+-        };
+-        if (!has_vision and list.len > 1 and list.len <= 16 and pf.state(t.f).mode == .replay and t.f.pf_switch != null) {
++        if (list.len > 1 and list.len <= 16 and pf.state(t.f).mode == .replay and t.f.pf_switch != null) {
+             var segs: [16]pf.MultiSeg = undefined;
+             for (list, segs[0..list.len]) |q, *seg| {
+-                if (q.start >= q.end or q.end + 1 > q.ids.len) return error.NotAChain;
+-                seg.* = .{ .slot = q.slot, .start = q.start, .ids = q.ids[q.start..q.end] };
++                // an image prompt's model rows: a segment with image rows is not runnable (image_opts.textOnly)
++                const ids = t.modelOf(q.slot, q.ids);
++                if (q.start >= q.end or q.end + 1 > ids.len) return error.NotAChain;
++                seg.* = .{ .slot = q.slot, .start = q.start, .ids = ids[q.start..q.end] };
+             }
+             if (try pf.runnable(t.f, segs[0..list.len])) {
+                 try t.onSlot(list[0].slot); // the slots' pending windows kept (every rank), as each `piece` does
+@@ -505,7 +497,7 @@ pub const GpuTarget = struct {
+                 t.piece_runs += 1;
+                 if (t.piece_runs == 1 or t.piece_runs % 256 == 0) std.log.scoped(.dsv41).info("piece runs: {d} (this one {d} segments in one run)", .{ t.piece_runs, list.len });
+                 // the session save after the round's prefill, a piece at a time
+-                for (list) |q| if (q.save and q.end >= ced.session_min) if (t.sessions) |ss| {
++                for (list) |q| if (q.save and q.end >= ced.session_min and t.slot_media[q.slot].plan.keeps(q.end)) if (t.sessions) |ss| {
+                     try t.onSlot(q.slot);
+                     _ = try ss.savePrompt();
+                 };
+@@ -536,11 +528,14 @@ pub const GpuTarget = struct {
+         _ = draw;
+         const t = self_(p);
+         _ = t.takeFirst(slot); // the first token comes from the round's window, its bits the lane core's
++        defer t.clearMedia(slot);
+         try t.onSlot(slot);
+         if (ids.len == 0 or t.f.slot.pos != ids.len - 1) return error.NotAChain;
+         _ = try t.keyedOf(sampling); // refused here as `finish` would, not in the round
+         if (pf.state(t.f).mode == .replay and !t.takeReplayed(slot)) {
+             pf.state(t.f).taps_rows = 0;
++            if (t.slot_media[slot].rows) |*r| t.f.vision = r;
++            defer t.f.vision = null;
+             try t.f.finishPrompt();
+             try t.handTaps(slot);
+         }
+@@ -633,12 +628,13 @@ pub const GpuTarget = struct {
+         var segs: [16]pf.MultiSeg = undefined;
+         var n: usize = 0;
+         for (list) |q| {
+-            if (q.slot < t.slot_vision.len and t.slot_vision[q.slot] != null) continue;
+-            if (q.ids.len < 2 or n == segs.len) continue;
+-            const end: u64 = q.ids.len - 1;
++            // an image prompt's model rows: a tail with image rows is not runnable (image_opts.textOnly)
++            const ids = t.modelOf(q.slot, q.ids);
++            if (ids.len < 2 or n == segs.len) continue;
++            const end: u64 = ids.len - 1;
+             const tl = ced.tailOf(end);
+             if (tl.m <= 32) continue;
+-            segs[n] = .{ .slot = q.slot, .start = tl.r0, .ids = q.ids[tl.r0..end] };
++            segs[n] = .{ .slot = q.slot, .start = tl.r0, .ids = ids[tl.r0..end] };
+             n += 1;
+         }
+         if (n < 2 or !try pf.replayRunnable(t.f, segs[0..n])) return;
+@@ -729,7 +725,6 @@ pub const GpuTarget = struct {
+     }
+ 
+     fn empty(t: *GpuTarget, slot: u32) !void {
+-        t.clearSlotVision(slot);
+         t.tree.clear();
+         if (t.rows) |b| return b.release(slot);
+         if (slot != 0) return error.Slots;
+@@ -748,6 +743,7 @@ pub const GpuTarget = struct {
+         return slot < t.releasing.len and !t.releasing[slot];
+     }
+     fn completeRelease(t: *GpuTarget, slot: u32) !void {
++        t.clearMedia(slot);
+         if (t.abandoning[slot]) try t.empty(slot) else try t.releaseNow(slot);
+         t.releasing[slot] = false;
+         t.abandoning[slot] = false;
+@@ -764,7 +760,6 @@ pub const GpuTarget = struct {
+         };
+     }
+     fn releaseNow(t: *GpuTarget, slot: u32) !void {
+-        t.clearSlotVision(slot);
+         if (t.rows) |b| {
+             if (t.sessions) |ss| if (!(t.own_prefill and t.prompt_tail == .verify)) {
+                 b.saveTurn(slot, ss) catch {
+-- 
+2.43.0
+

@@ -3,10 +3,10 @@
 Stop.sh and marker cases written for the 4-Spark recipe by SvangenStudios (MiaAI-Lab/DeepSeek-V4.1-Flash-1017-4x-DGX-Sparks-TensorFold,
 pull requests #4 and #5), adapted to this recipe's two ranks.
 
-Offline: no Spark, GPU, Docker or network. Each test copies the scripts into a temporary folder and puts fake `ssh`,
+Offline: no Spark, GPU, Docker or network. Each test copies the scripts into a temporary folder and puts fake `ssh`, `scp`,
 `docker`, `curl` and `getent` first on PATH. The fake ssh runs a worker's command locally with that worker's own HOME
 and container list (under the test's folder); the fake docker keeps each Spark's containers as lines in a file.
-Run: python3 -m unittest discover -s tests       SCRIPTS_DIR=<a repository copy> tests the scripts there instead.
+Run: python3 -IB scripts/test_scripts.py       SCRIPTS_DIR=<a repository copy> tests the scripts there instead.
 The scripts need bash 4 or later: BASH4=<path> picks one, else the first bash on PATH (or Homebrew's) that is.
 """
 import os
@@ -18,15 +18,15 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(os.environ.get("SCRIPTS_DIR") or Path(__file__).resolve().parent.parent)
-COPY = ["stop.sh", "start.sh", "scripts", "model", "zig"]
+COPY = ["stop.sh", "start.sh", "scripts", "zig"]
 
 
 def find_bash():
     for cand in [os.environ.get("BASH4"), shutil.which("bash"), "/opt/homebrew/bin/bash", "/usr/local/bin/bash"]:
         if not cand or not os.path.exists(cand):
             continue
-        out = subprocess.run([cand, "-c", "echo ${BASH_VERSINFO[0]}"], capture_output=True, text=True).stdout.strip()
-        if out.isdigit() and int(out) >= 4:
+        out = subprocess.run([cand, "-c", "echo ${BASH_VERSINFO[0]} ${BASH_VERSINFO[1]}"], capture_output=True, text=True).stdout.strip().split()
+        if len(out) == 2 and out[0].isdigit() and out[1].isdigit() and (int(out[0]), int(out[1])) >= (4, 3):
             return cand
     return None
 
@@ -40,9 +40,17 @@ while [[ "$1" == -o ]]; do shift 2; done
 host=$1; shift
 echo "$host $*" >> "$SIM/ssh.log"
 grep -qxF "$host" "$SIM/unreachable" 2>/dev/null && { echo "ssh: connect to host $host: No route to host" >&2; exit 255; }
-grep -qxF "$host" "$SIM/flaky" 2>/dev/null && [[ "$*" != true ]] && { echo "Connection to $host closed by remote host." >&2; exit 255; }
+grep -qxF "$host" "$SIM/flaky" 2>/dev/null && [[ "$*" != true && "$*" != "bash -c true" ]] && { echo "Connection to $host closed by remote host." >&2; exit 255; }
 mkdir -p "$SIM/home/$host"
 SIM_HOST=$host HOME="$SIM/home/$host" exec BASH -c "$*"
+"""
+
+FAKE_SCP = r"""#!BASH
+# Copy launcher files into the same per-worker home that fake ssh uses.
+set -eu
+[[ "$1" != -q ]] || shift
+[[ $# == 2 && "$2" == "w1:.local/state/dsv41-tensorfold/"* ]]
+cp "$1" "$SIM/home/w1/${2#w1:}"
 """
 
 FAKE_DOCKER = r"""#!BASH
@@ -60,7 +68,7 @@ case "$1" in
            [[ "$*" != *State.Running* ]] || echo true ;;
   stop) stuck "$last" && { echo "Error response from daemon: cannot stop container: $last" >&2; exit 1; }; true ;;
   rm) stuck "$last" && { echo "Error response from daemon: cannot remove container: $last" >&2; exit 1; }
-      grep -vxF "$last" "$d/containers" > "$d/c.new" || true; mv "$d/c.new" "$d/containers" ;;
+      grep -vxF "$last" "$d/containers" > "$d/c.$$.new" || true; mv "$d/c.$$.new" "$d/containers" ;;
   logs) echo "a log line" ;;
   image) [[ -e "$SIM/image" ]] || exit 1; echo image-ident ;;
   run) n=""; prev=""; for a in "$@"; do [[ "$prev" != --name ]] || n=$a; prev=$a; done; echo "$n" >> "$d/containers"; echo container-id ;;
@@ -104,7 +112,7 @@ class ScriptTest(unittest.TestCase):
         (self.sim / "hosts").mkdir(parents=True)
         bin_ = self.tmp / "bin"
         bin_.mkdir()
-        for name, body in [("ssh", FAKE_SSH), ("docker", FAKE_DOCKER), ("curl", FAKE_CURL), ("getent", FAKE_GETENT)]:
+        for name, body in [("ssh", FAKE_SSH), ("scp", FAKE_SCP), ("docker", FAKE_DOCKER), ("curl", FAKE_CURL), ("getent", FAKE_GETENT)]:
             p = bin_ / name
             p.write_text(body.replace("BASH", BASH))
             p.chmod(0o755)
@@ -115,15 +123,32 @@ class ScriptTest(unittest.TestCase):
         (bin_ / "bash").symlink_to(BASH)
         self.home = self.tmp / "home"
         self.home.mkdir()
+        self.model = self.home / "model"
+        self.model.mkdir()
+        for name in ("config.json", "model.safetensors.index.json"):
+            (self.model / name).write_text("{}")
         self.env = {
             "PATH": f"{bin_}:{os.environ.get('PATH', '/usr/bin:/bin')}",
             "HOME": str(self.home),
             "SIM": str(self.sim),
             "LANG": "C",
+            "MODEL_DIR": str(self.model),
+            "VISION": "0",  # the two rank launches are the subject of these tests
+            "IMAGES_MODE": "0",
             "CONTAINER_NAME": NAME,
+            "SPARK_ATTIC": "0",    # keep sandboxed tests isolated from host /run/spark-attic
             "MEMGUARD_GIB": "0",   # no background watchdog in a sandbox: start.sh would leave it running when the test ends
             **WORKERS,
         }
+
+    def break_model_hash(self):
+        # Fail reading the index but let the digest of stdin run. A truncated pipeline is not a valid fingerprint.
+        real = shutil.which("sha256sum")
+        self.assertIsNotNone(real)
+        fake = self.tmp / "bin" / "sha256sum"
+        fake.write_text('#!/bin/sh\ncase "$*" in *model.safetensors.index.json*) exit 1;; esac\n'
+                        f'exec "{real}" "$@"\n')
+        fake.chmod(0o755)
 
     def containers(self, host, *names):
         d = self.sim / "hosts" / host
@@ -327,21 +352,16 @@ detect_links() {
         self.assertEqual(sorted(self.launched()), ["head", "w1"], out)
         self.assertIn("is now LIVE", out)
 
-    def test_graphs_with_a_pool_off_the_4096_grid_warns(self):
-        # issues #65 and #63: a round's context bucket is capped at the pool, so a pool off the 4,096 grid gives the
-        # indexer's _index_score a tile count the kit has no captured variant for (MissingTritonVariant, then 901)
-        for context, warned in [("400000", True), ("500000", True), ("524288", False), ("262144", False)]:
-            with self.subTest(context=context):
-                code, out = self.run_script(["start.sh", "restart"], {"PREPARE": "0", "CONTEXT": context})
-                self.assertEqual(code, 0, out)
-                self.assertEqual("not a multiple of 4096" in out, warned, out)
-        code, out = self.run_script(["start.sh", "restart"], {"PREPARE": "0", "CONTEXT": "524288", "POOL": "1050000"})
+    def test_context_and_pool_are_independent(self):
+        code, out = self.run_script(["start.sh", "restart"], {
+            "PREPARE": "0", "CONTEXT": "400000", "POOL_TOKENS": "1048576", "PARALLEL": "6",
+        })
         self.assertEqual(code, 0, out)
-        self.assertIn("the pool (POOL=1050000) is not a multiple of 4096", out)
-        self.assertIn("past 1048576 positions", out)
-        code, out = self.run_script(["start.sh", "restart"], {"PREPARE": "0", "CONTEXT": "400000", "GRAPHS": "0"})
-        self.assertEqual(code, 0, out)
-        self.assertNotIn("not a multiple of 4096", out)
+        commands = [s for s in (self.sim / "docker.log").read_text().splitlines() if " docker run -d " in s]
+        self.assertEqual([s.split()[0] for s in commands], ["w1", "head"])
+        for cmd in commands:
+            self.assertIn("TF_DSV41_POOL_TOKENS=1048576", cmd.split())
+        self.assertIn("--context 400000 --parallel 6", commands[1])
 
     def test_restart_stops_when_a_rank_cannot_be_stopped(self):
         for h in ["head", "w1"]:
@@ -361,9 +381,9 @@ detect_links() {
         self.assertNotEqual(code, 0, out)
         self.assertEqual(self.launched(), [], out)
 
-    def test_template_that_cannot_be_hashed_starts_nothing(self):
+    def test_failed_model_hash_starts_nothing(self):
         # no marker yet, or an empty one: a failed hash must not read as "Ready" and start the ranks
-        (self.repo / "model" / "chat_template.jinja").unlink()
+        self.break_model_hash()
         state = self.home / ".local/state/dsv41-tensorfold"
         for marker in [None, ""]:
             with self.subTest(marker=marker):
@@ -373,7 +393,7 @@ detect_links() {
                 code, out = self.run_script(["start.sh"])
                 self.assertNotEqual(code, 0, out)
                 self.assertNotIn("Ready:", out)
-                self.assertIn("chat_template", out)
+                self.assertIn("cannot compute prepared_state", out)
                 self.assertEqual(self.launched(), [], out)
                 self.assertFalse(self.prepared(), out)
 
@@ -383,8 +403,26 @@ detect_links() {
         (state / "prepared").write_text("model=old image=old kit=old\n")
         code, out = self.run_script(["start.sh"])
         self.assertEqual(code, 0, out)
-        self.assertTrue(self.prepared(), out)
-        self.assertIn("Not ready yet", out)
+        self.assertEqual((self.sim / "events").read_text().splitlines(), ["prepared"])
+
+
+class ProgramLimit(ScriptTest):
+    """PROGRAMS_MAX reaches both ranks only when set, including zero."""
+
+    def forwarded(self, extra):
+        code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"', extra)
+        self.assertEqual(code, 0, out)
+        return [line for line in out.splitlines() if line.startswith("TF_DSV41_PROGRAMS_MAX=")]
+
+    def test_unset_is_not_forwarded(self):
+        self.assertEqual(self.forwarded({}), [])
+
+    def test_set_is_forwarded(self):
+        self.assertEqual(self.forwarded({"PROGRAMS_MAX": "0"}), ["TF_DSV41_PROGRAMS_MAX=0"])
+
+    def test_engine_variable_is_kept_and_the_recipe_variable_wins(self):
+        self.assertEqual(self.forwarded({"TF_DSV41_PROGRAMS_MAX": "64"}), ["TF_DSV41_PROGRAMS_MAX=64"])
+        self.assertEqual(self.forwarded({"TF_DSV41_PROGRAMS_MAX": "64", "PROGRAMS_MAX": "32"}), ["TF_DSV41_PROGRAMS_MAX=32"])
 
 
 class PreparedState(ScriptTest):
@@ -406,57 +444,61 @@ class PreparedState(ScriptTest):
     def test_same_settings_same_marker(self):
         self.assertEqual(self.state(), self.state())
 
-    def test_hf_cache_changes_marker(self):
-        self.assertChanges({"HF_CACHE": str(self.tmp / "other-hf")})
+    def test_model_dirs_change_marker(self):
+        for key in ("MODEL_DIR", "WORKER_MODEL_DIR"):
+            with self.subTest(key=key):
+                self.assertChanges({key: str(self.tmp / "other-model")})
 
-    def test_nfs_path_changes_marker(self):
-        self.assertChanges({"NFS_PATH": "/other"})
+    def test_engram_identity_changes_marker(self):
+        for key, value in (("ENGRAM_ID", "local/model"), ("ENGRAM_REVISION", "123456789abcdef"),
+                           ("HEAD_ENGRAM_DIR", "/a"), ("WORKER_ENGRAM_DIR", "/b")):
+            with self.subTest(key=key):
+                self.assertChanges({key: value})
 
-    def test_nfs_volume_changes_marker(self):
-        self.assertChanges({"NFS_VOLUME": "other-volume"})
+    def test_pool_and_slots_change_marker(self):
+        for key, value in (("CONTEXT", "32768"), ("POOL_TOKENS", "1048576"), ("KV_SPLIT", "1"), ("PARALLEL", "6")):
+            with self.subTest(key=key):
+                self.assertChanges({key: value})
 
-    def test_each_nfs_server_changes_marker(self):
-        for var in ["NFS_SERVER", "NFS_SERVER2"]:
-            with self.subTest(var=var):
-                self.assertChanges({var: "10.9.9.9"})
+    def test_missing_checkpoint_metadata_changes_marker(self):
+        for name in ("config.json", "model.safetensors.index.json"):
+            with self.subTest(name=name):
+                path = self.model / name
+                self.assertChanges(edit=path.unlink)
+                self.assertIn("@missing", self.state())
+                path.write_text("{}")
 
-    def test_chat_template_changes_marker(self):
-        tpl = self.repo / "model" / "chat_template.jinja"
-        self.assertChanges(edit=lambda: tpl.write_text(tpl.read_text() + "\n{# changed #}\n"))
+    def test_config_change_changes_marker(self):
+        self.assertChanges(edit=lambda: (self.model / "config.json").write_text('{"width":128}'))
 
-    def test_same_length_template_change_changes_marker(self):
-        tpl = self.repo / "model" / "chat_template.jinja"
-        def edit():
-            t = tpl.read_text()
-            i = next(k for k, ch in enumerate(t) if ch.isalpha())
-            tpl.write_text(t[:i] + ("X" if t[i] != "X" else "Y") + t[i + 1:])
-        self.assertChanges(edit=edit)
+    def test_same_length_index_change_changes_marker(self):
+        path = self.model / "model.safetensors.index.json"
+        path.write_text('{"shard":1}')
+        self.assertChanges(edit=lambda: path.write_text('{"shard":2}'))
 
     def test_spaces_in_paths_count(self):
-        a = self.state({"HF_CACHE": "/data/hf cache"})
-        b = self.state({"HF_CACHE": "/data/hfcache"})
+        a = self.state({"ASSETS_DIR": "/data/my assets"})
+        b = self.state({"ASSETS_DIR": "/data/myassets"})
         self.assertNotEqual(a, b)
 
     def test_no_two_settings_give_the_same_marker(self):
         # a field's value holding the next field's text must not shift it into that field
-        pairs = [
-            ({"HF_CACHE": "/a nfs=vol:/b", "NFS_PATH": "/c", "NFS_VOLUME": "vol"},
-             {"HF_CACHE": "/a", "NFS_PATH": "/b nfs=vol:/c", "NFS_VOLUME": "vol"}),
-            ({"HF_CACHE": "/a nfs_path=/b", "NFS_PATH": "/c"}, {"HF_CACHE": "/a", "NFS_PATH": "/b nfs_path=/c"}),
-        ]
-        for a, b in pairs:
-            with self.subTest(a=a, b=b):
-                self.assertNotEqual(self.state(a), self.state(b))
+        a = {"HEAD_ENGRAM_DIR": "/a wengram=/b", "WORKER_ENGRAM_DIR": "/c"}
+        b = {"HEAD_ENGRAM_DIR": "/a", "WORKER_ENGRAM_DIR": "/b wengram=/c"}
+        self.assertNotEqual(self.state(a), self.state(b))
 
-    def test_template_that_cannot_be_hashed_fails(self):
-        (self.repo / "model" / "chat_template.jinja").unlink()
-        code, out = self.bash(self.BODY)
-        self.assertNotEqual(code, 0, out)
-        self.assertIn("chat_template", out)
+    def test_model_hash_failure_rejects_marker(self):
+        self.break_model_hash()
+        for setting in ("set -o pipefail", "set +o pipefail"):
+            with self.subTest(setting=setting):
+                code, out = self.bash(setting + "\n" + self.BODY)
+                self.assertNotEqual(code, 0, out)
+                self.assertNotIn("model=", out)
 
     def test_marker_does_not_depend_on_the_locale(self):
-        a = self.state({"HF_CACHE": "/data/\u00e5", "LC_ALL": "C"})
-        b = self.state({"HF_CACHE": "/data/\u00e5", "LC_ALL": "en_US.UTF-8"})
+        a = self.state({"ASSETS_DIR": "/data/\u00e5", "LC_ALL": "C"})
+        utf8 = "en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8"
+        b = self.state({"ASSETS_DIR": "/data/\u00e5", "LC_ALL": utf8})
         self.assertEqual(a, b)
 
     def test_writing_the_marker(self):
@@ -470,7 +512,7 @@ class PreparedState(ScriptTest):
         marker = self.home / ".local/state/dsv41-tensorfold/prepared"
         marker.parent.mkdir(parents=True)
         marker.write_text("model=valid-before\n")
-        (self.repo / "model" / "chat_template.jinja").unlink()
+        self.break_model_hash()
         code, out = self.bash('image_ident() { echo image-ident; }\nwrite_prepared_marker')
         self.assertNotEqual(code, 0, out)
         self.assertEqual(marker.read_text(), "model=valid-before\n")
@@ -488,7 +530,7 @@ class PreparedState(ScriptTest):
         self.assertEqual(marker.read_text(), "model=valid-before\n")
 
     def test_existing_fields_still_change_marker(self):
-        for var, value in [("ABLIT", "1"), ("WORKER_ENGRAM_DIR", "/other/engram"), ("WORKER_CACHE_DIR", "/other/cache"), ("WORKER2", "w9")]:
+        for var, value in [("DRAFTS", "0"), ("ASSETS_DIR", "/other/assets"), ("WORKER", "w9"), ("TF_REF", "1234")]:
             with self.subTest(var=var):
                 self.assertChanges({var: value})
 

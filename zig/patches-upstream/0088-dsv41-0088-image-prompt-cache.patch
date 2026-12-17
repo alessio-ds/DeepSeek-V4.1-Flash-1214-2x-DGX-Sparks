@@ -1,0 +1,332 @@
+From 5da7585b67c682add51ff6f801531af3335a8569 Mon Sep 17 00:00:00 2001
+From: Nilo Lemos <nilo@local>
+Date: Wed, 16 Dec 2026 13:02:37 -0300
+Subject: [PATCH 88/92] dsv41: 0088 content-key image rows in prompt cache (PR
+ #189)
+
+---
+ zig/src/families/deepseek_v41/draft/iface.zig |  7 +++
+ zig/src/families/deepseek_v41/draft/lanes.zig |  1 +
+ .../families/deepseek_v41/forward_follow.zig  |  7 ++-
+ .../families/deepseek_v41/phases_timed.zig    |  6 +-
+ .../families/deepseek_v41/sessions_gpu.zig    | 57 ++++++++++++++++---
+ zig/src/families/deepseek_v41/target.zig      | 55 +++++++++++++++---
+ 6 files changed, 115 insertions(+), 18 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/draft/iface.zig b/zig/src/families/deepseek_v41/draft/iface.zig
+index af6c5bcf..502d1852 100644
+--- a/zig/src/families/deepseek_v41/draft/iface.zig
++++ b/zig/src/families/deepseek_v41/draft/iface.zig
+@@ -67,6 +67,8 @@ pub const Target = struct {
+         warm: ?*const fn (ptr: *anyopaque, asks: []const Warm) void = null,
+         /// Before `prefill`: the slot's prompt images (their rows replace placeholder ids); borrowed until it returns.
+         images: ?*const fn (ptr: *anyopaque, slot: u32, images: []const lanes.stream.Image) anyerror!void = null,
++        /// Before `prefill`: the request's prompt cache key (one word per prompt row; an image's rows keyed by content).
++        key: ?*const fn (ptr: *anyopaque, slot: u32, key: []const u32) anyerror!void = null,
+         /// Before prompt completion: the first token's allowed bits; empty means no grammar.
+         first_mask: ?*const fn (ptr: *anyopaque, slot: u32, bits: []const u32) void = null,
+         /// After `prefill`: the prompt rows the slot took from kept state (its first row computed is this one).
+@@ -91,6 +93,11 @@ pub const Target = struct {
+         return (t.vtable.images orelse return error.NoImages)(t.ptr, slot, images);
+     }
+ 
++    /// The request's prompt cache key for its next `prefill` (a target with no key hook ignores it).
++    pub fn setKey(t: Target, slot: u32, key: []const u32) !void {
++        if (t.vtable.key) |f| return f(t.ptr, slot, key);
++    }
++
+     /// The prompt rows the slot's last `prefill` took from kept state (0: none, or a target that keeps none).
+     pub fn resumedRows(t: Target, slot: u32) u64 {
+         return if (t.vtable.resumed) |f| f(t.ptr, slot) else 0;
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index 822bc624..905ac2ec 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -200,6 +200,7 @@ pub const Lanes = struct {
+         const ids = s.prompt();
+         x.target.admit(slot, s.max_new);
+         if (s.images.len > 0) try x.target.setImages(slot, s.images);
++        try x.target.setKey(slot, s.key);
+         try x.target.firstMask(slot, try first_mask.take(x, st, s));
+         st.first = if (s.logprobs) |k| try x.target.scoredPrompt(slot, ids, s.sampling, ids.len, k, &st.first_row, false) else try x.target.prefill(slot, ids, s.sampling, ids.len);
+         s.cached = @intCast(x.target.resumedRows(slot));
+diff --git a/zig/src/families/deepseek_v41/forward_follow.zig b/zig/src/families/deepseek_v41/forward_follow.zig
+index 3f75be5e..aa9ae9a5 100644
+--- a/zig/src/families/deepseek_v41/forward_follow.zig
++++ b/zig/src/families/deepseek_v41/forward_follow.zig
+@@ -176,12 +176,13 @@ pub fn sendSess(f: *Forward, op: enum { save, prompt }, id: u32) !void {
+     }, id });
+ }
+ 
+-/// Rank 0: a request's admission to the followers (before running it): its pages and the entries to evict first.
+-pub fn sendSessAdmit(f: *Forward, need: u32, spills: []const u32) !void {
++/// Rank 0: a request's admission to the followers (before running it): its key words, its pages and the entries to evict first.
++pub fn sendSessAdmit(f: *Forward, need: u32, spills: []const u32, key: []const u32) !void {
+     if (!f.leads()) return;
+     var msg: std.ArrayList(i64) = .empty;
+     defer msg.deinit(f.gpa);
+-    try msg.appendSlice(f.gpa, &.{ op_sess_admit, need, @intCast(spills.len) });
++    try msg.appendSlice(f.gpa, &.{ op_sess_admit, need, @intCast(spills.len), @intCast(key.len) });
++    for (key) |k| try msg.append(f.gpa, k);
+     for (spills) |id| try msg.append(f.gpa, id);
+     try f.link.?.send(msg.items);
+ }
+diff --git a/zig/src/families/deepseek_v41/phases_timed.zig b/zig/src/families/deepseek_v41/phases_timed.zig
+index ac1f9a0d..d501bb2d 100644
+--- a/zig/src/families/deepseek_v41/phases_timed.zig
++++ b/zig/src/families/deepseek_v41/phases_timed.zig
+@@ -17,12 +17,16 @@ pub const TimedTarget = struct {
+         return .{ .ptr = t, .vtable = if (t.inner.vtable.scored_prompt != null) &scored_vtable else &vtable };
+     }
+ 
+-    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .images = images, .resumed = resumed, .first_mask = firstMask };
++    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .images = images, .key = key, .resumed = resumed, .first_mask = firstMask };
+ 
+     fn images(p: *anyopaque, slot: u32, list: []const lanes.stream.Image) anyerror!void {
+         return self(p).inner.setImages(slot, list);
+     }
+ 
++    fn key(p: *anyopaque, slot: u32, words: []const u32) anyerror!void {
++        return self(p).inner.setKey(slot, words);
++    }
++
+     fn firstMask(p: *anyopaque, slot: u32, bits: []const u32) void {
+         const inner = self(p).inner;
+         if (inner.vtable.first_mask) |f| f(inner.ptr, slot, bits);
+diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
+index ad900117..0fd76016 100644
+--- a/zig/src/families/deepseek_v41/sessions_gpu.zig
++++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
+@@ -94,6 +94,9 @@ pub const Sessions = struct {
+     bounded_bytes: u64,
+     /// each slot's committed ids (prefill and kept windows append): a saved entry's ids
+     hist: []std.ArrayList(i32),
++    /// each slot's prompt key words (empty: the committed ids are the key; an image prompt's
++    /// rows are keyed by the pictures' content so two different pictures never share a state)
++    keys: []std.ArrayList(u32),
+     /// each slot's drafter context start (0 after a reset, pos - n after restoring n rows), for the measure
+     ds_valid: []u64,
+     measure: kv.sess.Measure,
+@@ -115,11 +118,13 @@ pub const Sessions = struct {
+         if (kx.slots.len != shape.slots) return error.SlotRange;
+         const s = try gpa.create(Sessions);
+         errdefer gpa.destroy(s);
+-        s.* = .{ .gpa = gpa, .io = io, .f = f, .kx = kx, .store = undefined, .pieces = &.{}, .bounded_bytes = 0, .hist = &.{}, .ds_valid = &.{}, .measure = undefined, .names = std.heap.ArenaAllocator.init(gpa) };
++        s.* = .{ .gpa = gpa, .io = io, .f = f, .kx = kx, .store = undefined, .pieces = &.{}, .bounded_bytes = 0, .hist = &.{}, .keys = &.{}, .ds_valid = &.{}, .measure = undefined, .names = std.heap.ArenaAllocator.init(gpa) };
+         errdefer s.names.deinit();
+         const na = s.names.allocator();
+         s.hist = try na.alloc(std.ArrayList(i32), shape.slots);
+         @memset(s.hist, .empty);
++        s.keys = try na.alloc(std.ArrayList(u32), shape.slots);
++        @memset(s.keys, .empty);
+         s.ds_valid = try na.alloc(u64, shape.slots);
+         @memset(s.ds_valid, 0);
+         // the bounded roles in a fixed order (both ranks); in row mode a slot's bytes are the plan's / S
+@@ -233,15 +238,21 @@ pub const Sessions = struct {
+         _ = try s.restoreAs(id, want, if (ids.len > 0) p else null);
+     }
+ 
+-    /// A follower: the leader's admission (forward.zig op_sess_admit: [op, need, n, spilled ids...]).
++    /// A follower: the leader's admission (forward.zig op_sess_admit: [op, need, n, key_len, key..., spilled ids...]).
+     fn admitFn(ptr: *anyopaque, msg: []const i64) anyerror!void {
+         const s: *Sessions = @ptrCast(@alignCast(ptr));
+-        if (msg.len < 3) return error.BadPlan;
++        if (msg.len < 4 or msg[1] < 0 or msg[2] < 0 or msg[3] < 0) return error.BadPlan;
+         const n: usize = @intCast(msg[2]);
+-        if (msg.len != 3 + n) return error.BadPlan;
++        const kn: usize = @intCast(msg[3]);
++        if (kn > msg.len or n > msg.len or msg.len != 4 + kn + n) return error.BadPlan;
++        if (msg[1] > std.math.maxInt(u32)) return error.BadPlan;
++        try s.setKeyMsg(msg[4 .. 4 + kn]);
+         var ids: std.ArrayList(u32) = .empty;
+         defer ids.deinit(s.gpa);
+-        for (msg[3..]) |x| try ids.append(s.gpa, @intCast(x));
++        for (msg[4 + kn ..]) |x| {
++            if (x < 0 or x > std.math.maxInt(u32)) return error.BadPlan;
++            try ids.append(s.gpa, @intCast(x));
++        }
+         try s.applyAdmit(@intCast(msg[1]), ids.items);
+     }
+ 
+@@ -260,6 +271,7 @@ pub const Sessions = struct {
+         s.store.deinit();
+         if (s.disk) |d| d.close();
+         for (s.hist) |*h| h.deinit(s.gpa);
++        for (s.keys) |*k| k.deinit(s.gpa);
+         s.names.deinit();
+         s.gpa.destroy(s);
+     }
+@@ -275,10 +287,40 @@ pub const Sessions = struct {
+         if (ss.active != s.cur()) return error.SlotNotActive;
+     }
+ 
++    /// The active slot's prompt key words (empty: the committed ids are the key). One copy per slot.
++    pub fn setKey(s: *Sessions, key: ?[]const u32) !void {
++        const k = &s.keys[s.cur()];
++        k.clearRetainingCapacity();
++        const src = key orelse return;
++        try k.ensureUnusedCapacity(s.gpa, src.len);
++        for (src) |w| {
++            if (w > std.math.maxInt(i32)) return error.BadToken;
++            k.appendAssumeCapacity(@intCast(w));
++        }
++    }
++
++    /// A follower's key words from the leader's admission message.
++    fn setKeyMsg(s: *Sessions, words: []const i64) !void {
++        const k = &s.keys[s.cur()];
++        k.clearRetainingCapacity();
++        try k.ensureUnusedCapacity(s.gpa, words.len);
++        for (words) |x| {
++            if (x < 0 or x > std.math.maxInt(i32)) return error.BadToken;
++            k.appendAssumeCapacity(@intCast(x));
++        }
++    }
++
+     /// Slot `slot` committed `ids` (prefill segments and kept windows on the active slot; row windows by slot).
++    /// Rows inside the active prompt key commit as its key words; rows past it as their ids.
+     pub fn commitAt(s: *Sessions, slot: u32, ids: []const u32) !void {
+         try s.reserveAt(slot, ids);
+-        for (ids) |t| s.hist[slot].appendAssumeCapacity(@intCast(t));
++        const h = &s.hist[slot];
++        const base = h.items.len;
++        const key = s.keys[slot].items;
++        for (ids, 0..) |t, i| {
++            const at = base + i;
++            s.hist[slot].appendAssumeCapacity(@intCast(if (at < key.len) key[at] else t));
++        }
+     }
+ 
+     pub fn reserveAt(s: *Sessions, slot: u32, ids: []const u32) !void {
+@@ -415,6 +457,7 @@ pub const Sessions = struct {
+         try s.kx.release();
+         s.f.slot = .{};
+         s.hist[s.cur()].clearRetainingCapacity();
++        s.keys[s.cur()].clearRetainingCapacity();
+         s.ds_valid[s.cur()] = 0;
+     }
+ 
+@@ -444,7 +487,7 @@ pub const Sessions = struct {
+     pub fn resumePlanned(s: *Sessions, prompt: []const u32, need: u32, hit: ?sessions.store.Hit, spills: []const u32, miss: sessions.store.Miss) !Resumed {
+         if (s.f.slot.pos != 0 or s.kx.slot.len != 0) return error.SlotNotEmpty;
+         s.stats.admits += 1;
+-        try s.f.sendSessAdmit(need, spills);
++        try s.f.sendSessAdmit(need, spills, s.keys[s.cur()].items);
+         try s.applyAdmit(need, spills);
+         s.ds_valid[s.cur()] = 0;
+         var r = try s.resumeHit(prompt, hit);
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index e1f758c4..7196bd41 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -71,6 +71,8 @@ pub const GpuTarget = struct {
+     replay_runs: u64 = 0,
+     /// Per-slot images staged by `setImages` for the next prompt (borrowed until prefill finishes; 0074).
+     slot_images: [16][]const lanes.stream.Image = @splat(&.{}),
++    /// Per-slot prompt cache key staged by `setKey` for the next prompt (borrowed until prefill starts).
++    slot_keys: [16][]const u32 = @splat(&.{}),
+     /// Per-slot active vision buffers across `begin`/`piece`/`finish` (TF_DSV41_PREFILL_PIECES=1; 0077).
+     slot_vision: [16]?SlotVision = @splat(null),
+ 
+@@ -87,7 +89,7 @@ pub const GpuTarget = struct {
+         return .{ .ptr = t, .vtable = &vtable };
+     }
+ 
+-    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt, .images = setImages };
++    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt, .images = setImages, .key = setKey };
+ 
+     fn setImages(p: *anyopaque, slot: u32, images: []const lanes.stream.Image) anyerror!void {
+         const t = self_(p);
+@@ -111,6 +113,30 @@ pub const GpuTarget = struct {
+         }
+     }
+ 
++    fn setKey(p: *anyopaque, slot: u32, key: []const u32) anyerror!void {
++        const t = self_(p);
++        if (slot >= t.slot_keys.len) return error.Slots;
++        t.slot_keys[slot] = key;
++    }
++
++    fn takeKey(t: *GpuTarget, slot: u32) []const u32 {
++        if (slot >= t.slot_keys.len) return &.{};
++        defer t.slot_keys[slot] = &.{};
++        return t.slot_keys[slot];
++    }
++
++    /// The session store's key words: the request's prompt cache key with its image words moved
++    /// above the text vocabulary (the store keeps one signed 32-bit word per prompt row).
++    fn buildSessKey(a: std.mem.Allocator, key: []const u32) ![]u32 {
++        const out = try a.dupe(u32, key);
++        errdefer a.free(out);
++        for (out) |*w| {
++            if (w.* & 0x8000_0000 != 0) w.* = @as(u32, 0x4000_0000) | (w.* & 0x3fff_ffff);
++            if (w.* > std.math.maxInt(i32)) return error.BadSessionKey;
++        }
++        return out;
++    }
++
+     fn buildVidIds(a: std.mem.Allocator, ids: []const u32, images: []const lanes.stream.Image) ![]u32 {
+         const out = try a.dupe(u32, ids);
+         errdefer a.free(out);
+@@ -197,6 +223,7 @@ pub const GpuTarget = struct {
+         // a failed prompt leaves the slot empty on every rank, its pages and reservation back
+         errdefer if (t.sessions != null) t.abandon(slot);
+         const imgs = t.takeImages(slot);
++        const prompt_key = t.takeKey(slot);
+         var vid_ids_owned: ?[]u32 = null;
+         defer if (vid_ids_owned) |b| t.f.gpa.free(b);
+         var vrows: ?@import("vision_cuda.zig").Rows = null;
+@@ -217,12 +244,25 @@ pub const GpuTarget = struct {
+             for (imgs) |im| m = @min(m, @as(usize, im.at));
+             break :blk m;
+         } else eff_ids.len;
+-        const at: usize = if (t.sessions != null and (imgs.len == 0 or text_end >= ced.session_min)) blk: {
+-            const probe = eff_ids[0..text_end];
+-            const extra: u64 = @intCast(eff_ids.len - text_end);
++        // Image prompts keep pictures apart by their content key: only a prompt whose key names the same
++        // pictures at the same rows may resume. Without a full-length key, fall back to the pure-text
++        // prefix strictly before the first image (0076).
++        var sess_key_owned: ?[]u32 = null;
++        defer if (sess_key_owned) |k| t.f.gpa.free(k);
++        const served = t.own_prefill and t.prompt_tail == .verify;
++        if (t.sessions != null and imgs.len > 0 and prompt_key.len == ids.len and served) {
++            sess_key_owned = try buildSessKey(t.f.gpa, prompt_key);
++        }
++        const sess_key: ?[]const u32 = sess_key_owned;
++        if (t.sessions) |ss| try ss.setKey(sess_key);
++        const text_fallback = imgs.len > 0 and sess_key == null;
++        const can_sess = t.sessions != null and (!text_fallback or text_end >= ced.session_min);
++        const at: usize = if (can_sess) blk: {
++            const probe: []const u32 = if (sess_key) |k| k else if (text_fallback) eff_ids[0..text_end] else eff_ids;
++            const extra: u64 = if (text_fallback) @intCast(eff_ids.len - text_end) else 0;
+             const r = try @import("request_admission.zig").resumeRequest(t.sessions.?, probe, (max_new orelse 0) + extra);
+             if (slot < t.last_miss.len) t.last_miss[slot] = r.miss;
+-            break :blk @intCast(@min(r.at, text_end));
++            break :blk @intCast(if (text_fallback) @min(r.at, text_end) else r.at);
+         } else 0;
+         if (slot < t.last_resumed.len) t.last_resumed[slot] = at;
+         const rest = eff_ids[at..];
+@@ -231,10 +271,10 @@ pub const GpuTarget = struct {
+             const sp = pk.promptSplit(rest.len, .verify);
+             pf.state(t.f).taps_rows = 0; // a one-token prompt prefills nothing: no stale taps handed over
+             // sessions: the prompt's snapshot at its replay point: its rows prefilled, an entry, then the rest
+-            const save_at: ?u64 = if (t.sessions == null) null else if (imgs.len == 0) ced.savePoint(eff_ids.len, at) else blk: {
++            const save_at: ?u64 = if (t.sessions == null) null else if (text_fallback) blk: {
+                 const s_at = ced.savePoint(text_end + 1, at) orelse break :blk null;
+                 break :blk if (s_at <= at + sp.prefill) s_at else null;
+-            };
++            } else ced.savePoint(eff_ids.len, at);
+             if (save_at) |s_at| {
+                 const cut: usize = @intCast(s_at);
+                 try t.f.prefill(eff_ids[at..cut]);
+@@ -325,6 +365,7 @@ pub const GpuTarget = struct {
+         }
+         pf.state(t.f).taps_rows = 0;
+         const ss = t.sessions orelse return .{};
++        try ss.setKey(null); // pieces carry no content key yet: committed ids stay the key until 0091
+         if (imgs.len > 0) {
+             if (text_end < ced.session_min) return .{};
+             const probe = ids[0..text_end];
+-- 
+2.43.0
+

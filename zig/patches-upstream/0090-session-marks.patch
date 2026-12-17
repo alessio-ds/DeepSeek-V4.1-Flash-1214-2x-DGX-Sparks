@@ -1,0 +1,750 @@
+From 329c3803ef38b3212779ae2359f437c3097b466c Mon Sep 17 00:00:00 2001
+From: Nilo Lemos <nilo@local>
+Date: Wed, 16 Dec 2026 13:02:49 -0300
+Subject: [PATCH 90/92] dsv41: 0090 session marks (TF_DSV41_SESSION_MARKS)
+
+---
+ docs/environment-names.md                     |   1 +
+ docs/environment.md                           |   1 +
+ zig/src/families/deepseek_v41/cuda_model.zig  |   4 +
+ zig/src/families/deepseek_v41/draft/iface.zig |  11 +
+ zig/src/families/deepseek_v41/draft/lanes.zig |   1 +
+ zig/src/families/deepseek_v41/kv/kv.zig       |   3 +
+ zig/src/families/deepseek_v41/kv/marks.zig    | 163 ++++++++++++++
+ .../deepseek_v41/kv/marks_resume_test.zig     | 202 ++++++++++++++++++
+ zig/src/families/deepseek_v41/target.zig      |  51 ++++-
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ zig/src/server/deepseek_starts.zig            |  48 +++++
+ zig/src/server/hf_text.zig                    |   4 +-
+ zig/src/server/model_text.zig                 |   2 +
+ zig/src/server/prompt.zig                     |   6 +-
+ zig/src/server/root.zig                       |   1 +
+ 15 files changed, 492 insertions(+), 7 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/kv/marks.zig
+ create mode 100644 zig/src/families/deepseek_v41/kv/marks_resume_test.zig
+ create mode 100644 zig/src/server/deepseek_starts.zig
+
+diff --git a/docs/environment-names.md b/docs/environment-names.md
+index 0ac8b422..97d6966d 100644
+--- a/docs/environment-names.md
++++ b/docs/environment-names.md
+@@ -552,6 +552,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
+ | `TF_DSV41_SESSION_DISK` | tool, test | writes-content |
+ | `TF_DSV41_SESSION_DISK_GIB` | tool, test | other |
+ | `TF_DSV41_SESSION_DISK_MIN` | tool, test | other |
++| `TF_DSV41_SESSION_MARKS` | release, tool, test | other |
+ | `TF_DSV41_SESSION_RAM_MIB` | tool, test | other |
+ | `TF_DSV41_SESSION_RESIDENT` | tool, test | other |
+ | `TF_DSV41_SESSION_RESIDENT_GIB` | tool, test | other |
+diff --git a/docs/environment.md b/docs/environment.md
+index 725fb477..1a5e3aa8 100644
+--- a/docs/environment.md
++++ b/docs/environment.md
+@@ -638,6 +638,7 @@ Tool controls for decode-TP gates, KV checks and the session-slots CLI stay loca
+ | `TF_DSV41_SESSION_RESIDENT_GIB` | a finite nonnegative idle-resident byte budget in GiB up to 17179869183 (unset: unlimited; 0: none idle; blank refused) |
+ | `TF_SESSIONS_DISK_URING` | 0 or 1 (0 keeps the sequential chunk preads; unset or blank: batched reads on one io_uring) |
+ | `TF_DSV41_ENGRAM_WARM` | 0 or 1 |
++| `TF_DSV41_SESSION_MARKS` | 0 or 1 (1 keeps up to two more prompt snapshots: the system block's cuts and a rewind point near the end; unset or blank: 0) |
+ | `TF_DSV41_STALL_EXIT_S` | whole watchdog seconds from 0 to 18446744073 (unset: no stall watchdog; blank refused) |
+ | `TF_DSV41_GM_GU2` | 0 or 1 |
+ | `TF_DSV41_PF_4K` | 0 or 1 |
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index 6813558b..d1d7c534 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -439,6 +439,10 @@ pub const Model = struct {
+         m.gt = .{ .f = &m.f, .prefill_rows = o.prefill_rows, .max_rows = nb, .own_prefill = o.own_prefill, .sessions = m.sessions };
+         // TF_DSV41_PROMPT_TAIL: the prompt's last token as the first decode row
+         m.gt.prompt_tail = try @import("serve_knobs.zig").promptTail(&@import("serve_knobs.zig").env);
++        // TF_DSV41_SESSION_MARKS=1: extra prompt snapshots at the system block's cuts and a rewind point (0090)
++        m.gt.session_marks = try @import("target.zig").GpuTarget.sessionMarksEnv();
++        if (m.gt.session_marks and m.sessions != null and !quiet and m.f.comm.rank() == 0)
++            std.log.scoped(.dsv41).info("sessions: marks on (up to 2 more snapshots a prompt: system block, rewind point)", .{});
+         // TF_DSV41_PREFILL=replay (ced.zig): own prefill over [0, n - 1), decoder replay, last token as verify row
+         if (pf.state(&m.f).mode == .replay and (!o.own_prefill or m.gt.prompt_tail != .verify)) {
+             std.log.scoped(.dsv41).err("TF_DSV41_PREFILL=replay needs TF_DSV41_OWN_PREFILL=1 and TF_DSV41_PROMPT_TAIL=verify, as Python's server (own prefill {}, prompt tail {t})", .{ o.own_prefill, m.gt.prompt_tail });
+diff --git a/zig/src/families/deepseek_v41/draft/iface.zig b/zig/src/families/deepseek_v41/draft/iface.zig
+index 502d1852..3eb1d42f 100644
+--- a/zig/src/families/deepseek_v41/draft/iface.zig
++++ b/zig/src/families/deepseek_v41/draft/iface.zig
+@@ -33,6 +33,9 @@ pub const Segment = struct {
+ /// A slot's last rows' taps (bf16 [rows, 3 x hidden] at `address`); `map`: tree window row -> taps row (branches.zig).
+ pub const Taps = struct { address: u64, rows: u32, stride: u32, map: ?[]const u32 = null };
+ 
++/// A request's prompt cut hints (lanes Stream `message_starts`, `shared_prefixes`), in prompt rows.
++pub const Marks = struct { starts: []const u32 = &.{}, shared: []const u32 = &.{} };
++
+ pub const Target = struct {
+     ptr: *anyopaque,
+     vtable: *const VTable,
+@@ -69,6 +72,9 @@ pub const Target = struct {
+         images: ?*const fn (ptr: *anyopaque, slot: u32, images: []const lanes.stream.Image) anyerror!void = null,
+         /// Before `prefill`: the request's prompt cache key (one word per prompt row; an image's rows keyed by content).
+         key: ?*const fn (ptr: *anyopaque, slot: u32, key: []const u32) anyerror!void = null,
++        /// Before `prefill`: the request's message starts and shared prefixes, where a target may keep more snapshots
++        /// (TF_DSV41_SESSION_MARKS); borrowed until `prefill` returns. null: the target takes none.
++        marks: ?*const fn (ptr: *anyopaque, slot: u32, marks: Marks) anyerror!void = null,
+         /// Before prompt completion: the first token's allowed bits; empty means no grammar.
+         first_mask: ?*const fn (ptr: *anyopaque, slot: u32, bits: []const u32) void = null,
+         /// After `prefill`: the prompt rows the slot took from kept state (its first row computed is this one).
+@@ -98,6 +104,11 @@ pub const Target = struct {
+         if (t.vtable.key) |f| return f(t.ptr, slot, key);
+     }
+ 
++    /// The request's cut hints for its next `prefill` (a target with no marks hook ignores them).
++    pub fn setMarks(t: Target, slot: u32, m: Marks) !void {
++        if (t.vtable.marks) |f| return f(t.ptr, slot, m);
++    }
++
+     /// The prompt rows the slot's last `prefill` took from kept state (0: none, or a target that keeps none).
+     pub fn resumedRows(t: Target, slot: u32) u64 {
+         return if (t.vtable.resumed) |f| f(t.ptr, slot) else 0;
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index 905ac2ec..81889c3b 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -201,6 +201,7 @@ pub const Lanes = struct {
+         x.target.admit(slot, s.max_new);
+         if (s.images.len > 0) try x.target.setImages(slot, s.images);
+         try x.target.setKey(slot, s.key);
++        try x.target.setMarks(slot, .{ .starts = s.message_starts, .shared = s.shared_prefixes });
+         try x.target.firstMask(slot, try first_mask.take(x, st, s));
+         st.first = if (s.logprobs) |k| try x.target.scoredPrompt(slot, ids, s.sampling, ids.len, k, &st.first_row, false) else try x.target.prefill(slot, ids, s.sampling, ids.len);
+         s.cached = @intCast(x.target.resumedRows(slot));
+diff --git a/zig/src/families/deepseek_v41/kv/kv.zig b/zig/src/families/deepseek_v41/kv/kv.zig
+index 582ea302..2961fb17 100644
+--- a/zig/src/families/deepseek_v41/kv/kv.zig
++++ b/zig/src/families/deepseek_v41/kv/kv.zig
+@@ -11,6 +11,7 @@ pub const placement = @import("placement.zig");
+ pub const sess = @import("sess.zig");
+ pub const sched = @import("sched.zig");
+ pub const progress = @import("progress.zig");
++pub const marks = @import("marks.zig");
+ 
+ test {
+     _ = @import("resume_host_test.zig");
+@@ -27,4 +28,6 @@ test {
+     _ = @import("resend_test.zig");
+     _ = sched;
+     _ = progress;
++    _ = marks;
++    _ = @import("marks_resume_test.zig");
+ }
+diff --git a/zig/src/families/deepseek_v41/kv/marks.zig b/zig/src/families/deepseek_v41/kv/marks.zig
+new file mode 100644
+index 00000000..2c5f1d5d
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/kv/marks.zig
+@@ -0,0 +1,163 @@
++//! Session marks (TF_DSV41_SESSION_MARKS=1): extra prompt snapshots at the request's message cuts.
++//!
++//! Without marks a prompt keeps one snapshot, at its last grid point (ced.savePoint). Two misses follow:
++//! - a new conversation with the same system prompt and tools re-prefills that whole block (the stored path parts
++//!   inside the conversation's own system text, past any entry), #177;
++//! - a prompt whose last message changes resumes no deeper than the previous turn's entry, or nowhere, #168.
++//! A mark is one more `savePrompt` while the prompt prefills, so a later prompt finds a deeper entry. The store's
++//! lookup is unchanged: it already takes the longest entry that strictly prefixes the prompt. An entry is keyed
++//! by the exact ids (or the 0081 content-keyed words) it holds, so a mark can only help, never resume wrongly.
++//!
++//! The cuts, in priority order, at most `Rules.max` of them:
++//! 1. the start of the last system message inside the leading system block (an OpenCode-style second system
++//!    message: the first one with the tools is shared by every project, the second one is not);
++//! 2. the end of the system block (`system_len`, the largest of the server's `shared_prefixes`);
++//! 3. the rewind point near the end: the later of the last message start and `end - tail` (prompts >= rewind_min).
++//! Each is floored to the 16-row grid and kept only with `gap` rows from `at`, from the final save, from the
++//! others, and at least `min` (ced.session_min).
++
++const std = @import("std");
++
++/// The request's cut hints, as the server computed them (positions in prompt rows).
++pub const Hints = struct {
++    /// where each templated message begins (api.Request.message_starts; ascending; may be empty)
++    starts: []const u32 = &.{},
++    /// the server's shared prefixes (system_len - 2048, system_len - 512, system_len; may be empty)
++    shared: []const u32 = &.{},
++};
++
++pub const Rules = struct {
++    /// extra snapshots a request may take besides its final one
++    max: u32 = 2,
++    /// the fewest rows between two kept states (a mark this close to another buys too little for its snapshot)
++    gap: u64 = 512,
++    /// the rewind point's distance back from the final save when no later message start serves
++    tail: u64 = 1024,
++    /// a rewind mark only for prompts at least this long (a shorter tail re-prefills in about a second)
++    rewind_min: u64 = 4096,
++    /// snapshot alignment (ced.grid) and the smallest snapshot (ced.session_min)
++    grid: u64 = 16,
++    min: u64 = 64,
++};
++
++/// The final save plus `Rules.max` marks at most.
++pub const max_cuts: usize = 1 + 4;
++
++/// Where the system block ends: the largest shared prefix (0: unknown).
++pub fn systemLen(h: Hints) u64 {
++    var s: u64 = 0;
++    for (h.shared) |x| s = @max(s, x);
++    return s;
++}
++
++/// The snapshot cuts of a prompt of `n` rows resumed at `at`: ascending, the final save (if any) last.
++/// `limit`: the last row a snapshot may stand at (the prefilled part's end, or the text before a first image).
++/// `final`: the existing save point (ced.savePoint), null when the prompt takes none.
++pub fn plan(n: u64, at: u64, limit: u64, final: ?u64, h: Hints, r: Rules, out: *[max_cuts]u64) []const u64 {
++    var k: usize = 0;
++    const end: u64 = final orelse (@min(limit, n) / r.grid * r.grid);
++    var cand: [3]?u64 = .{ null, null, null };
++    const sys = systemLen(h);
++    if (sys > 0) {
++        // the last message start strictly inside the system block: its last system message's own start
++        var last_in: ?u64 = null;
++        for (h.starts) |s| if (s < sys and s > 0) {
++            last_in = s;
++        };
++        cand[0] = last_in;
++        cand[1] = sys;
++    }
++    if (n >= r.rewind_min and end > r.gap) {
++        var rewind: ?u64 = if (end >= r.tail) end - r.tail else null;
++        for (h.starts) |s| if (s + r.gap <= end) {
++            rewind = if (rewind) |x| @max(x, s) else s;
++        };
++        cand[2] = rewind;
++    }
++    var marks: [4]u64 = undefined;
++    var m: usize = 0;
++    for (cand) |c_| {
++        if (m >= r.max or m >= marks.len) break;
++        const c0 = c_ orelse continue;
++        const c = c0 / r.grid * r.grid;
++        if (c < r.min or c < at + r.gap or c > limit or c + r.gap > end) continue;
++        const near = for (marks[0..m]) |x| {
++            if (absDiff(x, c) < r.gap) break true;
++        } else false;
++        if (near) continue;
++        marks[m] = c;
++        m += 1;
++    }
++    std.mem.sort(u64, marks[0..m], {}, std.sort.asc(u64));
++    for (marks[0..m]) |x| {
++        out[k] = x;
++        k += 1;
++    }
++    if (final) |f| {
++        out[k] = f;
++        k += 1;
++    }
++    return out[0..k];
++}
++
++fn absDiff(a: u64, b: u64) u64 {
++    return if (a > b) a - b else b - a;
++}
++
++const t = std.testing;
++
++test "no hints, short prompt: the final save alone, as without marks" {
++    var buf: [max_cuts]u64 = undefined;
++    try t.expectEqualSlices(u64, &.{4080}, plan(4090, 0, 4089, 4080, .{}, .{}, &buf));
++    try t.expectEqualSlices(u64, &.{}, plan(4090, 4085, 4089, null, .{}, .{}, &buf));
++    // max = 0 is the switch off: identical to the single save
++    try t.expectEqualSlices(u64, &.{17408}, plan(17415, 0, 17414, 17408, .{ .starts = &.{ 1, 13900, 14420 }, .shared = &.{ 12372, 13884, 14396 } }, .{ .max = 0 }, &buf));
++}
++
++test "a new OpenCode session: the second system message's start and a rewind point" {
++    var buf: [max_cuts]u64 = undefined;
++    // [BOS SYSTEM effort][system 1 + tools: 13,904][SYSTEM system 2: 492][USER ...] 17,415 rows
++    const h: Hints = .{ .starts = &.{ 1, 13904, 14396, 17413 }, .shared = &.{ 12348, 13884, 14396 } };
++    const cuts = plan(17415, 0, 17414, 17408, h, .{}, &buf);
++    // 13,904: the block every project shares; system_len (14,384 on the grid) is closer than `gap` to it, so the
++    // second mark is the rewind point end - tail
++    try t.expectEqualSlices(u64, &.{ 13904, 16384, 17408 }, cuts);
++    // a longer second system message: both system marks, the cap leaves the rewind out
++    const long: Hints = .{ .starts = &.{ 1, 13904, 16000, 19413 }, .shared = &.{ 13952, 15488, 16000 } };
++    try t.expectEqualSlices(u64, &.{ 13904, 16000, 19408 }, plan(19415, 0, 19414, 19408, long, .{}, &buf));
++}
++
++test "a later turn: the system marks are behind the resume, the rewind at the last message start" {
++    var buf: [max_cuts]u64 = undefined;
++    const h: Hints = .{ .starts = &.{ 1, 13904, 14396, 17413, 18000, 30000 }, .shared = &.{ 12348, 13884, 14396 } };
++    // resumed at 29,000 (last turn's entry); last message starts at 30,000; final at 30,592
++    try t.expectEqualSlices(u64, &.{ 30000 - 30000 % 16, 30592 }, plan(30600, 29000, 30599, 30592, h, .{}, &buf));
++    // a long last message: end - tail is later than its start
++    try t.expectEqualSlices(u64, &.{ 39568, 40592 }, plan(40600, 29000, 40599, 40592, h, .{}, &buf));
++    // a last message shorter than `gap`: the start before it, or end - tail if later
++    const short: Hints = .{ .starts = &.{ 1, 20000, 40300 }, .shared = &.{} };
++    try t.expectEqualSlices(u64, &.{ 39568, 40592 }, plan(40600, 0, 40599, 40592, short, .{}, &buf));
++}
++
++test "no message starts (image prompts, an unproven template): system_len and end - tail" {
++    var buf: [max_cuts]u64 = undefined;
++    const h: Hints = .{ .shared = &.{ 6000, 7536, 8048 } };
++    try t.expectEqualSlices(u64, &.{ 8048, 19984, 21008 }, plan(21010, 0, 21009, 21008, h, .{}, &buf));
++    // a short prompt: no rewind
++    try t.expectEqualSlices(u64, &.{ 2048, 3200 }, plan(3201, 0, 3200, 3200, .{ .shared = &.{2048} }, .{}, &buf));
++}
++
++test "marks stay inside the snapshotable part, past the resume, apart from each other" {
++    var buf: [max_cuts]u64 = undefined;
++    const h: Hints = .{ .starts = &.{ 1, 5000, 9000 }, .shared = &.{9000} };
++    // a text-only fallback before an image at 7,000: limit 7,000, final 6,992; system_len 9,000 is past it
++    try t.expectEqualSlices(u64, &.{ 4992, 5968, 6992 }, plan(20000, 0, 7000, 6992, h, .{}, &buf));
++    // resumed at 4,800: 5,000 is closer than `gap`
++    try t.expectEqualSlices(u64, &.{ 8992, 18960, 19984 }, plan(20000, 4800, 19999, 19984, h, .{}, &buf));
++    // two candidates closer than `gap`: the first kept
++    const close: Hints = .{ .starts = &.{ 1, 14000 }, .shared = &.{14200} };
++    const cuts = plan(30000, 0, 29999, 29984, close, .{}, &buf);
++    try t.expectEqualSlices(u64, &.{ 14000, 28960, 29984 }, cuts);
++    // never below session_min, never at or past the final save
++    try t.expectEqualSlices(u64, &.{3984}, plan(4000, 0, 3999, 3984, .{ .starts = &.{ 1, 40, 3990 }, .shared = &.{40} }, .{}, &buf));
++}
+diff --git a/zig/src/families/deepseek_v41/kv/marks_resume_test.zig b/zig/src/families/deepseek_v41/kv/marks_resume_test.zig
+new file mode 100644
+index 00000000..b9a13586
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/kv/marks_resume_test.zig
+@@ -0,0 +1,202 @@
++// Session marks over the actual store (RAM entries on a host page pool): where a later prompt resumes.
++// The target's prefill loop is replayed as target.zig runs it: resume, then a save at each cut of marks.plan.
++const std = @import("std");
++const sessions = @import("sessions");
++const marks = @import("marks.zig");
++const sess = @import("sess.zig");
++const t = std.testing;
++
++const fams = [_]sessions.Family{
++    .{ .name = "comp.4", .ratio = 4, .row_bytes = 2 },
++    .{ .name = "comp.1", .ratio = 1, .row_bytes = 2 },
++};
++/// ced.tag (the replay CED field): the tag the target's entries carry
++const tag: u32 = 1 << 8 | 1 << 4;
++const page: u32 = 256;
++
++const Bound = struct {
++    released: bool = false,
++    fn bytes(_: *anyopaque) u64 {
++        return 8 << 20; // a DeepSeek snapshot's order of size (kv/sess.zig Measure)
++    }
++    fn blobs(_: *anyopaque, _: std.mem.Allocator) ![]sessions.disk.Blob {
++        return error.Unused;
++    }
++    fn release(ptr: *anyopaque) void {
++        @as(*Bound, @ptrCast(@alignCast(ptr))).released = true;
++    }
++};
++
++const Rig = struct {
++    pool: sessions.Pool,
++    host: sessions.HostPool,
++    store: sessions.Store,
++    slot: *sessions.Slot,
++    bounds: std.ArrayList(*Bound) = .empty,
++    saved: std.ArrayList(u64) = .empty,
++
++    fn init(r: *Rig) !void {
++        const a = t.allocator;
++        r.pool = try sessions.Pool.init(a, .{ .families = &fams, .page = page }, 512 * page, 1, 0);
++        r.host = try sessions.HostPool.init(a, &r.pool);
++        r.store = try sessions.Store.init(a, t.io, &r.pool, r.host.store(), null, .{ .ram_bytes = 1 << 30 });
++        r.slot = try r.pool.newSlot(200 * page);
++        r.bounds = .empty;
++        r.saved = .empty;
++    }
++
++    fn deinit(r: *Rig) void {
++        const a = t.allocator;
++        r.store.deinit();
++        r.host.deinit();
++        r.pool.deinit();
++        for (r.bounds.items) |b| a.destroy(b);
++        r.bounds.deinit(a);
++        r.saved.deinit(a);
++    }
++
++    /// One request: the deepest entry prefixing `words`, then the prompt's snapshots at the plan's cuts.
++    /// `limit`: the last row a snapshot may stand at (n - 1, or the text before an image). Returns the resume row.
++    fn request(r: *Rig, words: []const i32, limit: u64, hints: marks.Hints, on: bool) !u64 {
++        const a = t.allocator;
++        const n: u64 = words.len;
++        const hit = try r.store.find(tag, words);
++        const at: u64 = if (hit) |h| (if (h.pos < n) h.pos else 0) else 0;
++        const final = sess.savePoint(@min(n, limit + 1), at);
++        var buf: [marks.max_cuts]u64 = undefined;
++        const cuts = marks.plan(n, at, limit, final, hints, if (on) .{} else .{ .max = 0 }, &buf);
++        r.saved.clearRetainingCapacity();
++        for (cuts) |c| {
++            try r.slot.ensure(c);
++            const b = try a.create(Bound);
++            b.* = .{};
++            try r.bounds.append(a, b);
++            const bounded: sessions.store.Bounded = .{ .ptr = b, .vtable = &.{ .nbytes = Bound.bytes, .blobs = Bound.blobs, .release = Bound.release } };
++            _ = try r.store.save(r.slot, bounded, words[0..@intCast(c)], tag, 1);
++            try r.saved.append(a, c);
++        }
++        _ = try r.slot.releaseAll();
++        return at;
++    }
++};
++
++/// Prompt words: `base` rows of a seeded sequence; the same seed spells the same rows.
++fn spell(out: []i32, seed: u32) void {
++    var x: u32 = seed *% 2654435761 +% 1;
++    for (out) |*w| {
++        x = x *% 1103515245 +% 12345;
++        w.* = @intCast(10 + (x >> 8) % 120000);
++    }
++}
++
++test "two sessions share a 14k system block: the second resumes at the block's mark" {
++    for ([_]bool{ false, true }) |on| {
++        var r: Rig = undefined;
++        try r.init();
++        defer r.deinit();
++        const a = t.allocator;
++        // [system 1 + tools: 13,904][system 2: 1,100, by project][user: 2,411]
++        const n = 17415;
++        const p1 = try a.alloc(i32, n);
++        defer a.free(p1);
++        const p2 = try a.alloc(i32, n + 40);
++        defer a.free(p2);
++        spell(p1[0..13904], 1);
++        @memcpy(p2[0..13904], p1[0..13904]);
++        spell(p1[13904..], 2);
++        spell(p2[13904..], 3);
++        const h1: marks.Hints = .{ .starts = &.{ 1, 13904, 15004 }, .shared = &.{ 12956, 14492, 15004 } };
++        const h2: marks.Hints = .{ .starts = &.{ 1, 13904, 15044 }, .shared = &.{ 12996, 14532, 15044 } };
++        try t.expectEqual(@as(u64, 0), try r.request(p1, n - 1, h1, on));
++        if (on) try t.expectEqualSlices(u64, &.{ 13904, 14992, 17408 }, r.saved.items) else try t.expectEqualSlices(u64, &.{17408}, r.saved.items);
++        const at = try r.request(p2, n + 40 - 1, h2, on);
++        // off: the stored path parts at 13,904, past no entry (`prompt_changed`), the whole block again
++        try t.expectEqual(@as(u64, if (on) 13904 else 0), at);
++        if (!on) try t.expectEqual(sessions.store.Reason.prompt_changed, r.store.last.reason);
++        // the store sees the shared 13,824+ rows (54 pages of 256): production's `at=13824 cached=0`
++        if (!on) try t.expect(r.store.last.shared >= 13824 and r.store.last.shared <= 13904);
++    }
++}
++
++test "the last message changes: the prompt resumes at the mark before it, not at the previous turn" {
++    for ([_]bool{ false, true }) |on| {
++        var r: Rig = undefined;
++        try r.init();
++        defer r.deinit();
++        const a = t.allocator;
++        // turn 1: 20,000 rows; turn 2 adds a reply and a last message of 900 rows (ends at 23,000)
++        const n1 = 20000;
++        const n2 = 23000;
++        const p = try a.alloc(i32, n2);
++        defer a.free(p);
++        spell(p, 7);
++        const q = try a.alloc(i32, n2 + 64);
++        defer a.free(q);
++        @memcpy(q[0..22100], p[0..22100]);
++        spell(q[22100..], 8); // the last message's text differs from its start on (an edited or re-rendered turn)
++        const sh: []const u32 = &.{ 1488, 3024, 3536 };
++        try t.expectEqual(@as(u64, 0), try r.request(p[0..n1], n1 - 1, .{ .starts = &.{ 1, 3536, 19000 }, .shared = sh }, on));
++        const at2 = try r.request(p, n2 - 1, .{ .starts = &.{ 1, 3536, 19000, 20000, 22100 }, .shared = sh }, on);
++        try t.expectEqual(@as(u64, 19984), at2); // turn 1's final save
++        if (on) try t.expectEqualSlices(u64, &.{ 22096, 22992 }, r.saved.items);
++        const at3 = try r.request(q, n2 + 64 - 1, .{ .starts = &.{ 1, 3536, 19000, 20000, 22100 }, .shared = sh }, on);
++        // off: back to turn 1's entry (2,116 rows again); on: the rewind mark at the last message's start
++        try t.expectEqual(@as(u64, if (on) 22096 else 19984), at3);
++    }
++}
++
++test "a tail edit without message starts: the rewind point end - tail" {
++    var r: Rig = undefined;
++    try r.init();
++    defer r.deinit();
++    const a = t.allocator;
++    const n = 40000;
++    const p = try a.alloc(i32, n);
++    defer a.free(p);
++    spell(p, 11);
++    const q = try a.alloc(i32, n);
++    defer a.free(q);
++    @memcpy(q, p);
++    spell(q[n - 300 ..], 12); // the last 300 rows differ (#168: a reminder or a timestamp at the end)
++    _ = try r.request(p, n - 1, .{}, true);
++    try t.expectEqualSlices(u64, &.{ 38960, 39984 }, r.saved.items);
++    try t.expectEqual(@as(u64, 38960), try r.request(q, n - 1, .{}, true));
++}
++
++test "image-keyed prompts: a mark past the image holds content words, a different picture resumes before it" {
++    var r: Rig = undefined;
++    try r.init();
++    defer r.deinit();
++    const a = t.allocator;
++    // [system 9,000][user text 1,000][image 2,000 rows at 10,000][text 3,000]: 15,000 rows
++    const n = 15000;
++    const img_at = 10000;
++    const img_rows = 2000;
++    const text = try a.alloc(i32, n);
++    defer a.free(text);
++    spell(text, 21);
++    // the session key (target.zig buildSessKey): the image rows' content words above the text vocabulary
++    const key1 = try a.dupe(i32, text);
++    defer a.free(key1);
++    const key2 = try a.dupe(i32, text);
++    defer a.free(key2);
++    for (0..img_rows) |k| {
++        key1[img_at + k] = @intCast(@as(u32, 0x4000_0000) | @as(u32, @intCast(k)) | 0x10_0000);
++        key2[img_at + k] = @intCast(@as(u32, 0x4000_0000) | @as(u32, @intCast(k)) | 0x20_0000);
++    }
++    const h: marks.Hints = .{ .shared = &.{ 6952, 8488, 9000 } };
++    _ = try r.request(key1, n - 1, h, true);
++    try t.expectEqualSlices(u64, &.{ 9000 - 9000 % 16, 13968, 14992 }, r.saved.items);
++    // the same picture: past the image, at the deepest entry
++    try t.expectEqual(@as(u64, 14992), try r.request(key1, n - 1, h, true));
++    // another picture with the same text around it: never past the image's first row; the system mark serves
++    const at = try r.request(key2, n - 1, h, true);
++    try t.expect(at <= img_at);
++    try t.expectEqual(@as(u64, 8992), at);
++    // the text-only fallback (no full key): every cut at or before the text in front of the image
++    var r2: Rig = undefined;
++    try r2.init();
++    defer r2.deinit();
++    _ = try r2.request(text[0..img_at], img_at, h, true);
++    for (r2.saved.items) |c| try t.expect(c <= img_at);
++}
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index 7196bd41..4a980086 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -11,6 +11,7 @@ const samp = @import("sampling_gpu.zig");
+ const branches = @import("draft/branches.zig");
+ const pk = @import("serve_knobs.zig");
+ const ced = @import("ced.zig");
++const marks = @import("kv").marks;
+ const pf = @import("forward_prefill.zig");
+ const gg = @import("grammar_gpu.zig");
+ const lp = @import("logprob_gpu.zig");
+@@ -73,6 +74,12 @@ pub const GpuTarget = struct {
+     slot_images: [16][]const lanes.stream.Image = @splat(&.{}),
+     /// Per-slot prompt cache key staged by `setKey` for the next prompt (borrowed until prefill starts).
+     slot_keys: [16][]const u32 = @splat(&.{}),
++    /// Per-slot cut hints staged by `setMarks` for the next prompt (borrowed until prefill returns; 0090).
++    slot_marks: [16]iface.Marks = @splat(.{}),
++    /// TF_DSV41_SESSION_MARKS=1: extra prompt snapshots at the request's message cuts (kv/marks.zig); off: one, as before
++    session_marks: bool = false,
++    /// marks saved (the extra snapshots), for the log line
++    marks_saved: u64 = 0,
+     /// Per-slot active vision buffers across `begin`/`piece`/`finish` (TF_DSV41_PREFILL_PIECES=1; 0077).
+     slot_vision: [16]?SlotVision = @splat(null),
+ 
+@@ -89,7 +96,7 @@ pub const GpuTarget = struct {
+         return .{ .ptr = t, .vtable = &vtable };
+     }
+ 
+-    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt, .images = setImages, .key = setKey };
++    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt, .images = setImages, .key = setKey, .marks = setMarks };
+ 
+     fn setImages(p: *anyopaque, slot: u32, images: []const lanes.stream.Image) anyerror!void {
+         const t = self_(p);
+@@ -119,6 +126,23 @@ pub const GpuTarget = struct {
+         t.slot_keys[slot] = key;
+     }
+ 
++    fn setMarks(p: *anyopaque, slot: u32, m: iface.Marks) anyerror!void {
++        const t = self_(p);
++        if (slot >= t.slot_marks.len) return error.Slots;
++        t.slot_marks[slot] = m;
++    }
++
++    fn takeMarks(t: *GpuTarget, slot: u32) iface.Marks {
++        if (slot >= t.slot_marks.len) return .{};
++        defer t.slot_marks[slot] = .{};
++        return t.slot_marks[slot];
++    }
++
++    /// TF_DSV41_SESSION_MARKS: 0 (default) | 1.
++    pub fn sessionMarksEnv() !bool {
++        return @import("sys").environment.read(bool, "TF_DSV41_SESSION_MARKS", false);
++    }
++
+     fn takeKey(t: *GpuTarget, slot: u32) []const u32 {
+         if (slot >= t.slot_keys.len) return &.{};
+         defer t.slot_keys[slot] = &.{};
+@@ -224,6 +248,7 @@ pub const GpuTarget = struct {
+         errdefer if (t.sessions != null) t.abandon(slot);
+         const imgs = t.takeImages(slot);
+         const prompt_key = t.takeKey(slot);
++        const hints = t.takeMarks(slot);
+         var vid_ids_owned: ?[]u32 = null;
+         defer if (vid_ids_owned) |b| t.f.gpa.free(b);
+         var vrows: ?@import("vision_cuda.zig").Rows = null;
+@@ -275,14 +300,30 @@ pub const GpuTarget = struct {
+                 const s_at = ced.savePoint(text_end + 1, at) orelse break :blk null;
+                 break :blk if (s_at <= at + sp.prefill) s_at else null;
+             } else ced.savePoint(eff_ids.len, at);
+-            if (save_at) |s_at| {
++            // TF_DSV41_SESSION_MARKS: up to two more snapshots before it, at the system block's cuts and a rewind
++            // point (kv/marks.zig); off, or no sessions: the save point alone, the calls as before
++            var cut_buf: [marks.max_cuts]u64 = undefined;
++            const cuts: []const u64 = if (t.sessions != null and t.session_marks) blk: {
++                const limit: u64 = if (text_fallback) @min(text_end, at + sp.prefill) else at + sp.prefill;
++                break :blk marks.plan(eff_ids.len, at, limit, save_at, .{ .starts = hints.starts, .shared = hints.shared }, .{}, &cut_buf);
++            } else if (save_at) |s_at| blk: {
++                cut_buf[0] = s_at;
++                break :blk cut_buf[0..1];
++            } else &.{};
++            var from: usize = at;
++            for (cuts) |s_at| {
+                 const cut: usize = @intCast(s_at);
+-                try t.f.prefill(eff_ids[at..cut]);
++                if (cut < from or cut > at + sp.prefill) return error.BadMark;
++                try t.f.prefill(eff_ids[from..cut]);
+                 // full mode: the piece's last rows to the drafter first, so the snapshot's drafter rings hold them
+                 if (pf.state(t.f).mode == .full) try t.handTaps(slot);
+                 _ = try t.sessions.?.savePrompt();
+-                try t.f.prefill(eff_ids[cut .. at + sp.prefill]);
+-            } else try t.f.prefill(rest[0..sp.prefill]);
++                from = cut;
++            }
++            try t.f.prefill(eff_ids[from .. at + sp.prefill]);
++            const marked = cuts.len - @intFromBool(save_at != null);
++            t.marks_saved += marked;
++            if (!quiet and marked > 0) std.log.scoped(.dsv41).info("sessions: slot {d} prompt {d} resumed {d}, snapshots at {any} ({d} marks so far)", .{ slot, eff_ids.len, at, cuts, t.marks_saved });
+             // the decoder replay over the prompt's tail (full mode: nothing)
+             try t.f.finishPrompt();
+             if (vrows != null) t.f.vision = null;
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 64e91438..4ce27447 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -91,6 +91,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_KV_SKIP_CLEAN_SYNC", .scope = .dsv41, .kind = .flag, .trim = " \t", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_FLOAT_LINEAR", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_ROUTER_GROUP_ROT", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_SESSION_MARKS", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1 (1 keeps up to two more prompt snapshots: the system block's cuts and a rewind point near the end; unset or blank: 0)" },
+     .{ .name = "TF_DSV41_SCHEMA_PROMPT", .scope = .dsv41, .kind = .flag, .trim = " \t\r\n", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_TOOL_GRAMMAR", .scope = .dsv41, .kind = .flag, .trim = " ", .alias_of = "TENSORFOLD_TOOL_GRAMMAR", .forms = "0 or 1 (ignored while TENSORFOLD_TOOL_GRAMMAR is set)" },
+     .{ .name = "TF_DSV41_PIECE_RUNS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+diff --git a/zig/src/server/deepseek_starts.zig b/zig/src/server/deepseek_starts.zig
+new file mode 100644
+index 00000000..f02dbdf9
+--- /dev/null
++++ b/zig/src/server/deepseek_starts.zig
+@@ -0,0 +1,48 @@
++//! The native DeepSeek encoder's message starts (TF_DSV41_SESSION_MARKS=1, 0090): where its role tokens stand.
++//!
++//! The encoder (families/deepseek_v41/serve/template.zig) opens every message after the first with a role token
++//! (<｜System｜>, <｜User｜>, <｜Assistant｜>, <｜latest_reminder｜>), and it reports no byte offsets, so the byte
++//! proof of message_starts.zig has nothing to prove. One scan of the ids finds the same rows. The rows are hints
++//! for the engine's session marks (where to keep more prompt snapshots) and for the reply's cache account; an
++//! entry is keyed by its exact ids, so a role token a message's own text spells can only add a useless mark.
++const std = @import("std");
++const model_text = @import("model_text.zig");
++const dsv41_chat = @import("dsv41_chat");
++const dsv41 = if (@hasDecl(dsv41_chat, "template")) dsv41_chat.template else dsv41_chat;
++
++pub const roles = [_][]const u8{ dsv41.SYSTEM, dsv41.USER, dsv41.ASSISTANT, dsv41.REMINDER };
++
++/// The rows of `ids` (past the first) holding a role token, ascending; the generation prefix's own
++/// <｜Assistant｜> (in the last two rows) is not a message. Empty when the vocabulary holds none of them.
++pub fn scan(t: model_text.Text, a: std.mem.Allocator, ids: []const u32) std.mem.Allocator.Error![]const u32 {
++    var role_ids: [roles.len]u32 = undefined;
++    var k: usize = 0;
++    for (roles) |r| if (t.tokenId(r)) |id| {
++        role_ids[k] = id;
++        k += 1;
++    };
++    return scanIds(a, ids, role_ids[0..k]);
++}
++
++pub fn scanIds(a: std.mem.Allocator, ids: []const u32, role_ids: []const u32) std.mem.Allocator.Error![]const u32 {
++    if (role_ids.len == 0 or ids.len < 3) return &.{};
++    var out: std.ArrayList(u32) = .empty;
++    for (ids[1 .. ids.len - 2], 1..) |id, i| {
++        if (std.mem.indexOfScalar(u32, role_ids, id) != null) try out.append(a, @intCast(i));
++    }
++    return out.items;
++}
++
++test "role rows past the first, the generation prefix left out" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    // [BOS][SYSTEM] effort, system 1, tools [SYSTEM] system 2 [USER] u [ASSISTANT][</think>] r [EOS][USER] u [ASSISTANT][<think>]
++    const S: u32 = 9;
++    const U: u32 = 10;
++    const A: u32 = 11;
++    const ids = [_]u32{ 0, S, 50, 51, 52, S, 53, 54, U, 55, A, 7, 56, 1, U, 57, A, 8 };
++    try std.testing.expectEqualSlices(u32, &.{ 1, 5, 8, 10, 14 }, try scanIds(a, &ids, &.{ S, U, A }));
++    try std.testing.expectEqual(@as(usize, 0), (try scanIds(a, &ids, &.{})).len);
++    try std.testing.expectEqual(@as(usize, 0), (try scanIds(a, ids[0..2], &.{ S, U, A })).len);
++}
+diff --git a/zig/src/server/hf_text.zig b/zig/src/server/hf_text.zig
+index 7306d5c3..5eb5d468 100644
+--- a/zig/src/server/hf_text.zig
++++ b/zig/src/server/hf_text.zig
+@@ -57,6 +57,7 @@ pub const HfText = struct {
+     native_deepseek: bool = false,
+     native_inkling2: bool = false,
+     schema_prompt: bool = true, // TF_DSV41_SCHEMA_PROMPT: response_format's schema as the encoder's ``## Response Format``
++    session_marks: bool = false, // TF_DSV41_SESSION_MARKS: message starts from the role tokens, for the engine's marks
+     overridden: bool = false, // the chat template is --chat-template's file
+     unread_template: bool = false, // a native DeepSeek checkpoint's own Jinja, which its encoder replaces
+     clear_thinking: ?bool = null, // GLM-5.3's, given to its template on every render (``glmClearThinking``)
+@@ -162,6 +163,7 @@ pub const HfText = struct {
+             t.source = "";
+             t.tool_source = "";
+             t.schema_prompt = try schemaPrompt(@import("sys").environment.rawText("TF_DSV41_SCHEMA_PROMPT"));
++            t.session_marks = try @import("sys").environment.read(bool, "TF_DSV41_SESSION_MARKS", false);
+         }
+         t.specials = try specialsOf(a, config);
+         t.eos = t.eosIds(a, model_config, generation, config, t.tok.id_to_token.tokens.items.len) catch |e| {
+@@ -253,7 +255,7 @@ pub const HfText = struct {
+ 
+     pub fn text(t: *HfText) model_text.Text {
+         if (t.native_kimi) |kimi| return kimi.text();
+-        return .{ .native_deepseek = t.native_deepseek and t.compiled == null, .native_inkling2 = t.native_inkling2, .native_ernie = @import("hf_marks.zig").ernieActive(&t.tok), .deferred_native = @import("deferred_tools.zig").native(if (t.tool_source.len > 0) t.tool_source else t.source), .ctx = t, .vtable = &.{
++        return .{ .native_deepseek = t.native_deepseek and t.compiled == null, .role_marks = t.native_deepseek and t.compiled == null and t.session_marks, .native_inkling2 = t.native_inkling2, .native_ernie = @import("hf_marks.zig").ernieActive(&t.tok), .deferred_native = @import("deferred_tools.zig").native(if (t.tool_source.len > 0) t.tool_source else t.source), .ctx = t, .vtable = &.{
+             .encode = encodeFn,
+             .decode = decodeFn,
+             .token_id = tokenIdFn,
+diff --git a/zig/src/server/model_text.zig b/zig/src/server/model_text.zig
+index 25c9c993..a09bc5f1 100644
+--- a/zig/src/server/model_text.zig
++++ b/zig/src/server/model_text.zig
+@@ -149,6 +149,8 @@ pub const Text = struct {
+     /// The release Inkling 2 reply controls; set only from config.json's model_type.
+     native_inkling2: bool = false,
+     native_deepseek: bool = false,
++    /// The native DeepSeek encoder's message starts read from its role tokens (TF_DSV41_SESSION_MARKS=1; 0090).
++    role_marks: bool = false,
+     /// ERNIE 5.5's tool-call markup is read as calls; set only from a tokenizer that holds its marker tokens.
+     native_ernie: bool = false,
+     /// The chat template renders ``defer_loading`` and ``tool_reference`` itself (deferred_tools.zig).
+diff --git a/zig/src/server/prompt.zig b/zig/src/server/prompt.zig
+index fa002dc9..3306e1fb 100644
+--- a/zig/src/server/prompt.zig
++++ b/zig/src/server/prompt.zig
+@@ -159,7 +159,11 @@ fn render(srv: *Server, a: std.mem.Allocator, messages: Value, options_: model_t
+         bytes = &.{}; // the replacement moves the bytes: no message starts
+     };
+     const ids = try rendered.encode(srv.text, a, problem);
+-    if (starts) |out| out.* = try @import("message_starts.zig").tokens(srv.text, a, rendered, ids, bytes);
++    if (starts) |out| {
++        out.* = try @import("message_starts.zig").tokens(srv.text, a, rendered, ids, bytes);
++        // the native DeepSeek encoder says no bytes; its role tokens start every message (TF_DSV41_SESSION_MARKS)
++        if (out.*.len == 0 and srv.text.role_marks) out.* = try @import("deepseek_starts.zig").scan(srv.text, a, ids);
++    }
+     return .{ .ids = ids, .closed = templateClosed(rendered, srv.markers.close) };
+ }
+ 
+diff --git a/zig/src/server/root.zig b/zig/src/server/root.zig
+index 2f8f2adb..0e5ac470 100644
+--- a/zig/src/server/root.zig
++++ b/zig/src/server/root.zig
+@@ -346,6 +346,7 @@ test {
+     _ = @import("responses_background.zig");
+     _ = @import("responses_background_test.zig");
+     _ = @import("message_starts_test.zig");
++    _ = @import("deepseek_starts.zig");
+     _ = @import("message_starts_proof_test.zig");
+     _ = @import("message_starts_resume_test.zig");
+     _ = @import("message_marks_test.zig");
+-- 
+2.43.0
+

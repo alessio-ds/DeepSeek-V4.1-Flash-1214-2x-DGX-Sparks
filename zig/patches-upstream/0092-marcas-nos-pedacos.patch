@@ -1,0 +1,1148 @@
+From 71cb55994eb0bce0e41ae812940dcd9ffcea1453 Mon Sep 17 00:00:00 2001
+From: Nilo Lemos <nilo@local>
+Date: Wed, 16 Dec 2026 13:04:29 -0300
+Subject: [PATCH 92/92] dsv41: 0092 session marks in prefill pieces
+
+---
+ zig/src/families/deepseek_v41/draft/lanes.zig |   1 +
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ zig/src/families/deepseek_v41/kv/sched.zig    |  32 +-
+ .../deepseek_v41/kv/vision_pieces.zig         | 157 +++++++-
+ .../deepseek_v41/kv/vision_pieces_test.zig    | 356 +++++++++++++++++-
+ .../families/deepseek_v41/phases_timed.zig    |   6 +-
+ .../deepseek_v41/request_admission.zig        |   5 +-
+ .../deepseek_v41/request_admission_test.zig   |  16 +-
+ .../deepseek_v41/review_session_test.zig      |   3 +
+ zig/src/families/deepseek_v41/sched_host.zig  |   4 +-
+ .../families/deepseek_v41/sessions_gpu.zig    |   9 +-
+ zig/src/families/deepseek_v41/target.zig      | 125 +++++-
+ 12 files changed, 659 insertions(+), 57 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index 0b80635b..83b4aba4 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -240,6 +240,7 @@ pub const Lanes = struct {
+         x.target.admit(slot, s.max_new);
+         if (s.images.len > 0) try x.target.setImages(slot, s.images);
+         try x.target.setKey(slot, s.key);
++        try x.target.setMarks(slot, .{ .starts = s.message_starts, .shared = s.shared_prefixes });
+         const b = try x.target.begin(slot, s.prompt());
+         try x.streams.put(x.gpa, s, st);
+         x.by_slot[slot] = st;
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 46046562..a77d1371 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 123, 74, 45, 54 }, counts);
++    try t.expectEqual([4]usize{ 124, 74, 45, 54 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kv/sched.zig b/zig/src/families/deepseek_v41/kv/sched.zig
+index a184ce1e..b1460311 100644
+--- a/zig/src/families/deepseek_v41/kv/sched.zig
++++ b/zig/src/families/deepseek_v41/kv/sched.zig
+@@ -169,7 +169,7 @@ pub const Floor = struct {
+ 
+ pub const Settings = struct {
+     rows: u64 = 2048, // TF_DSV41_PREFILL_ROWS: rows of prompt a round (the forward's segment)
+-    decode_rows: u64 = 512, // TF_DSV41_PREFILL_DECODE_ROWS: cap rows/round while decoders are active (0: uncapped)
++    decode_rows: u64 = 0, // TF_DSV41_PREFILL_DECODE_ROWS: cap rows/round while decoders are active, and yield a decode round between admissions (0: off, the reference batcher)
+     short: u64 = 512, // TF_DSV41_BATCH_SHORT: prompts with at most this many tokens left go every round
+     share: f64 = 0.5, // TF_DSV41_PREFILL_SHARE
+     long_prompt: u64 = 32768, // TF_DSV41_LONG_PROMPT / TF_DSV41_PREFILL_CONCURRENT (0: no limit)
+@@ -276,8 +276,25 @@ pub const Seq = struct {
+     price: ?Price = null,
+     /// its NVMe entry failed to restore: this round's plan stands, its pieces do not run, it starts over after it
+     damaged: bool = false,
++    /// TF_DSV41_SESSION_MARKS: the target's mark rows (ascending, `setCuts`); a piece ends at the next one, so its
++    /// snapshot closes the sequence's turn in the round and the budget left goes to the others
++    cuts: [max_cuts]u64 = undefined,
++    n_cuts: usize = 0,
++
++    /// The row the next piece runs toward: the next mark, else the save point, else the prompt's last row.
++    fn target(x: *const Seq) u64 {
++        var to = if (x.save_at) |s| (if (x.done < s) s else x.n - 1) else x.n - 1;
++        for (x.cuts[0..x.n_cuts]) |c| if (c > x.done) {
++            to = @min(to, c);
++            break;
++        };
++        return to;
++    }
+ };
+ 
++/// The most mark rows a sequence carries (kv/marks.zig max_cuts).
++pub const max_cuts: usize = 8;
++
+ /// Rows [start, end) of `key`'s prompt; `save`: snapshot after; `run`: false for a damaged entry's planned piece.
+ pub const Piece = struct { key: usize, start: u64, end: u64, save: bool, run: bool = true };
+ 
+@@ -450,6 +467,14 @@ pub const Planner = struct {
+         return null;
+     }
+ 
++    /// The target's mark rows for an admitted request (target.zig `begin`, after its resume): its pieces end at each.
++    pub fn setCuts(p: *Planner, key: usize, cuts: []const u64) void {
++        const x = p.find(key) orelse return;
++        const k = @min(cuts.len, max_cuts);
++        @memcpy(x.cuts[0..k], cuts[0..k]);
++        x.n_cuts = k;
++    }
++
+     /// The admitted request's entry failed to restore: the plan stands, its pieces do not run, then it prefills from 0.
+     pub fn damaged(p: *Planner, key: usize) void {
+         if (p.find(key)) |x| x.damaged = true;
+@@ -477,10 +502,9 @@ pub const Planner = struct {
+         for (waiting.items) |x| {
+             const left = x.n - 1 - x.done;
+             if (budget == 0) break;
+-            if (decoding and p.fair.rounds == 0) continue;
++            if (decoding and p.s.decode_rows > 0 and p.fair.rounds == 0) continue;
+             if (left > p.s.short and !allow) continue;
+-            const target = if (x.save_at) |s| (if (x.done < s) s else x.n - 1) else x.n - 1;
+-            const end = pieceEnd(x.done, target, budget, grid);
++            const end = pieceEnd(x.done, x.target(), budget, grid);
+             const save = x.save_at != null and end == x.save_at.?;
+             try out.append(p.gpa, .{ .key = x.key, .start = x.done, .end = end, .save = save, .run = !x.damaged });
+             // a piece is at least one grid step and may overrun the budget: saturating to 0 ends the round
+diff --git a/zig/src/families/deepseek_v41/kv/vision_pieces.zig b/zig/src/families/deepseek_v41/kv/vision_pieces.zig
+index a2840d4b..b38e01ce 100644
+--- a/zig/src/families/deepseek_v41/kv/vision_pieces.zig
++++ b/zig/src/families/deepseek_v41/kv/vision_pieces.zig
+@@ -8,6 +8,8 @@
+ //! target.zig holds one `Plan` per slot from `begin` to `finish` or release; sessions_gpu.zig commits by `commitWord`.
+ 
+ const std = @import("std");
++const sessions = @import("sessions");
++const marks = @import("marks.zig");
+ 
+ /// image_opts.VBASE: a model id at or above it is the image row `id - vbase` of the prompt's vision row table.
+ pub const vbase: u32 = 1 << 24;
+@@ -47,6 +49,57 @@ pub fn commitWord(key: []const u32, at: usize, id: u32) u32 {
+     return if (at < key.len) key[at] else id;
+ }
+ 
++/// Each image's rows [at, at + tokens), in prompt order (owned), checked against a prompt of `n` rows.
++pub fn spansOf(a: std.mem.Allocator, images: anytype, n: usize) ![][2]u64 {
++    const out = try a.alloc([2]u64, images.len);
++    errdefer a.free(out);
++    for (images, out) |im, *sp| {
++        if (@as(u64, im.at) + im.tokens > n) return error.BadImageSpan;
++        sp.* = .{ im.at, @as(u64, im.at) + im.tokens };
++    }
++    return out;
++}
++
++/// The first row of the image in `spans` whose rows hold `end` strictly inside (start < end < its end), or null.
++/// An entry cut there would hold that image's first rows only: a row's key word keeps ~30 bits of its picture
++/// (sessWord), so two pictures can share it, and a later prompt with another picture would resume the first one's
++/// rows (the store compares words, never the whole picture). A cut at an image's end holds all its rows.
++pub fn insideOf(spans: []const [2]u64, end: u64) ?u64 {
++    for (spans) |sp| if (sp[0] < end and end < sp[1]) return sp[0];
++    return null;
++}
++
++/// A cut moved out of any image it falls inside: to the `grid` row at or before that image's start (again, if
++/// that lands in an earlier image). Outside every image: the cut itself.
++pub fn backOf(spans: []const [2]u64, cut: u64, grid: u64) u64 {
++    var c = cut;
++    while (insideOf(spans, c)) |s| c = s / grid * grid;
++    return c;
++}
++
++/// The longest stored entry of `tag` that strictly prefixes `ids` and ends outside every image of `spans` (the
++/// current prompt's), null: none. The store matches words only, so an entry ending strictly inside an image
++/// (`insideOf`) may hold another picture's first rows whoever wrote it (the whole prefill, an older build): it is
++/// passed over for the longest entry ending at or before that image's start. The miss account keeps the full
++/// lookup's `shared`, its `resumed` the hit returned.
++pub fn findOutside(store: *sessions.Store, tag: u32, ids: []const i32, spans: []const [2]u64) !?sessions.store.Hit {
++    var len = ids.len;
++    var first: ?sessions.store.Miss = null;
++    const hit: ?sessions.store.Hit = while (true) {
++        const h = (try store.find(tag, ids[0..len])) orelse break null;
++        if (h.pos >= len) break null;
++        const start = insideOf(spans, h.pos) orelse break h;
++        if (first == null) first = store.last;
++        len = @intCast(start + 1); // entries ending at the image's start or before it
++    };
++    if (first) |m| store.last = .{
++        .reason = if (m.reason == .none) .between_marks else m.reason,
++        .shared = m.shared,
++        .resumed = if (hit) |h| @intCast(h.pos) else 0,
++    };
++    return hit;
++}
++
+ /// A prompt's rows and session identity (owned; `deinit`).
+ pub const Plan = struct {
+     /// the rows the model reads (null: no image, the prompt's ids)
+@@ -56,6 +109,12 @@ pub const Plan = struct {
+     /// the first image row (the prompt's length without one) and the row after the last image
+     text_end: u64 = 0,
+     img_end: u64 = 0,
++    /// each image's rows [at, at + tokens), in prompt order (owned)
++    spans: []const [2]u64 = &.{},
++    /// TF_DSV41_SESSION_MARKS (0090) in pieces: the extra snapshot rows, ascending; the planner's own save apart, or
++    /// in its place when that falls inside an image (`setMarks`)
++    cuts: [marks.max_cuts]u64 = undefined,
++    n_cuts: usize = 0,
+ 
+     pub const Options = struct {
+         /// a session store is open
+@@ -70,10 +129,10 @@ pub const Plan = struct {
+         var p: Plan = .{ .text_end = ids.len };
+         if (images.len == 0) return p;
+         errdefer p.deinit(a);
+-        for (images) |im| {
+-            if (@as(u64, im.at) + im.tokens > ids.len) return error.BadImageSpan;
+-            p.text_end = @min(p.text_end, im.at);
+-            p.img_end = @max(p.img_end, @as(u64, im.at) + im.tokens);
++        p.spans = try spansOf(a, images, ids.len);
++        for (p.spans) |sp| {
++            p.text_end = @min(p.text_end, sp[0]);
++            p.img_end = @max(p.img_end, sp[1]);
+         }
+         if (o.model) p.model = try modelIds(a, ids, images);
+         if (o.sessions and o.served and request_key.len == ids.len) p.key = try sessKey(a, request_key);
+@@ -83,6 +142,7 @@ pub const Plan = struct {
+     pub fn deinit(p: *Plan, a: std.mem.Allocator) void {
+         if (p.model) |m| a.free(m);
+         if (p.key) |k| a.free(k);
++        if (p.spans.len > 0) a.free(p.spans);
+         p.* = .{};
+     }
+ 
+@@ -96,11 +156,98 @@ pub const Plan = struct {
+         return if (p.hasImages()) ids[0..@intCast(p.text_end)] else ids;
+     }
+ 
+-    /// Whether a snapshot of rows [0, end) may be saved: only rows the key names (an image's by its picture).
++    /// Whether a snapshot of rows [0, end) may be saved: only rows the key names (an image's by its picture), and
++    /// never part of an image. Every snapshot in pieces asks it (marks, the planner's save, a leaving prompt's rows).
+     pub fn keeps(p: *const Plan, end: u64) bool {
++        if (p.inside(end) != null) return false;
+         return p.key != null or !p.hasImages() or end <= p.text_end;
+     }
+ 
++    /// The first row of the image whose rows hold `end` strictly inside, or null (`insideOf`).
++    pub fn inside(p: *const Plan, end: u64) ?u64 {
++        return insideOf(p.spans, end);
++    }
++
++    /// A cut moved out of any image it falls inside (`backOf`).
++    pub fn back(p: *const Plan, cut: u64, grid: u64) u64 {
++        return backOf(p.spans, cut, grid);
++    }
++
++    /// The planner's save point as kept: `final` where `keeps` allows it, else moved before its image when that
++    /// is past `at`, at least `min` and kept; null: no save.
++    fn keptFinal(p: *const Plan, at: u64, final: ?u64, r: marks.Rules) ?u64 {
++        const f = final orelse return null;
++        if (p.keeps(f)) return f;
++        const m = p.back(f, r.grid);
++        return if (m > at and m >= r.min and p.keeps(m)) m else null;
++    }
++
++    /// TF_DSV41_SESSION_MARKS=0 in pieces: no marks, but a final save inside an image (vetoed by `keeps`) becomes
++    /// the one cut, moved before its image as `setMarks` moves it.
++    pub fn setFinal(p: *Plan, at: u64, final: ?u64, r: marks.Rules) void {
++        p.n_cuts = 0;
++        const fin = p.keptFinal(at, final, r) orelse return;
++        if (fin == final.?) return;
++        p.cuts[0] = fin;
++        p.n_cuts = 1;
++    }
++
++    /// 0090's marks for a prompt of `n` rows resumed at `at`, as the whole prefill plans them (target.zig `prefill`):
++    /// up to the prefilled part (the last row is the verify tail's), and without a key only the text before the first
++    /// image (`keeps`). `final`: the planner's save point (ced.savePoint), kept out of `cuts` (the planner saves it).
++    /// A cut inside an image moves back before it (`back`) and is dropped when that is not past `at` + `gap`, or
++    /// within `gap` of a kept one; a final save inside an image (`keeps` vetoes the planner's) becomes a cut at its
++    /// moved row, past `at` and at least `min`.
++    pub fn setMarks(p: *Plan, n: u64, at: u64, final: ?u64, h: marks.Hints, r: marks.Rules) void {
++        p.n_cuts = 0;
++        if (n < 2) return;
++        const prefilled = n - 1;
++        const limit = if (p.key == null and p.hasImages()) @min(p.text_end, prefilled) else prefilled;
++        // the final save as it stands, or moved out of its image (then a cut of ours, the planner's vetoed)
++        const fin = p.keptFinal(at, final, r);
++        const moved = fin != null and fin.? != final.?;
++        var buf: [marks.max_cuts]u64 = undefined;
++        const all = marks.plan(n, at, limit, fin, h, r, &buf);
++        for (all[0 .. all.len - @intFromBool(fin != null)]) |c0| {
++            const c = p.back(c0, r.grid);
++            if (!p.keeps(c) or c < r.min or c < at + r.gap) continue;
++            if (fin) |f| if (c + r.gap > f) continue;
++            const near = for (p.cuts[0..p.n_cuts]) |x| {
++                if (@max(x, c) - @min(x, c) < r.gap) break true;
++            } else false;
++            if (near) continue;
++            p.cuts[p.n_cuts] = c;
++            p.n_cuts += 1;
++        }
++        if (moved) {
++            p.cuts[p.n_cuts] = fin.?;
++            p.n_cuts += 1;
++        }
++        std.mem.sort(u64, p.cuts[0..p.n_cuts], {}, std.sort.asc(u64));
++    }
++
++    /// The marks a piece over rows [start, end) passes: start < cut <= end.
++    pub fn cutsIn(p: *const Plan, start: u64, end: u64) []const u64 {
++        var lo: usize = 0;
++        while (lo < p.n_cuts and p.cuts[lo] <= start) lo += 1;
++        var hi = lo;
++        while (hi < p.n_cuts and p.cuts[hi] <= end) hi += 1;
++        return p.cuts[lo..hi];
++    }
++
++    /// Whether a mark lies strictly inside rows [start, end) (the piece must stop there; the planner ends pieces at
++    /// marks, `Planner.setCuts`).
++    pub fn crosses(p: *const Plan, start: u64, end: u64) bool {
++        const c = p.cutsIn(start, end);
++        return c.len > 0 and c[0] < end;
++    }
++
++    /// Whether a mark stands at row `end` (a piece ending there snapshots).
++    pub fn markAt(p: *const Plan, end: u64) bool {
++        for (p.cuts[0..p.n_cuts]) |c| if (c == end) return true;
++        return false;
++    }
++
+     /// Whether rows [start, end) read the vision row table (their embed fills image rows).
+     pub fn reads(p: *const Plan, start: u64, end: u64) bool {
+         const m = p.model orelse return false;
+diff --git a/zig/src/families/deepseek_v41/kv/vision_pieces_test.zig b/zig/src/families/deepseek_v41/kv/vision_pieces_test.zig
+index 8f218f73..24cb2c9e 100644
+--- a/zig/src/families/deepseek_v41/kv/vision_pieces_test.zig
++++ b/zig/src/families/deepseek_v41/kv/vision_pieces_test.zig
+@@ -5,6 +5,7 @@ const sessions = @import("sessions");
+ const sched = @import("sched.zig");
+ const sess = @import("sess.zig");
+ const vp = @import("vision_pieces.zig");
++const marks = @import("marks.zig");
+ const t = std.testing;
+ 
+ const Img = struct { at: u32, tokens: u32 };
+@@ -26,12 +27,25 @@ fn textIds(a: std.mem.Allocator, n: usize, seed: u32) ![]u32 {
+ 
+ /// The planner's pieces of one request admitted alone (no store: nothing cached) at `rows` a round.
+ fn piecesOf(a: std.mem.Allocator, n: u64, rows: u64, cached_store: ?sched.Store) !std.ArrayList(sched.Piece) {
++    return piecesMarked(a, n, rows, cached_store, null);
++}
++
++/// The target's marks of an admitted request: planned after its resume and handed to the planner (target.zig
++/// `markPieces`, sched_host.zig `began`). `hints` null: TF_DSV41_SESSION_MARKS=0 (`Plan.setFinal`).
++const Marking = struct { plan: *vp.Plan, hints: ?marks.Hints };
++
++fn piecesMarked(a: std.mem.Allocator, n: u64, rows: u64, cached_store: ?sched.Store, mark: ?Marking) !std.ArrayList(sched.Piece) {
+     var p = sched.Planner.init(a, .{ .rows = rows, .sessions = cached_store != null });
+     defer p.deinit();
+     var r = p.beginAdmit();
+     defer r.deinit(a);
+     const v = try p.admit(&r, .{ .key = 1, .n = n, .max_new = 16, .submitted = 0 }, cached_store, 0, null);
+     try t.expect(v == .admit);
++    if (mark) |m| {
++        const cached = p.seq(1).?.done;
++        if (m.hints) |h| m.plan.setMarks(n, cached, savePoint(n, cached), h, .{}) else m.plan.setFinal(cached, savePoint(n, cached), .{});
++        p.setCuts(1, m.plan.cuts[0..m.plan.n_cuts]);
++    }
+     var all: std.ArrayList(sched.Piece) = .empty;
+     var out: std.ArrayList(sched.Piece) = .empty;
+     defer out.deinit(a);
+@@ -122,7 +136,7 @@ const World = struct {
+ 
+     fn init(w: *World, a: std.mem.Allocator) !void {
+         w.a = a;
+-        w.pool = try sessions.Pool.init(a, .{ .families = &fams, .page = 16 }, 1 << 14, 1, 0);
++        w.pool = try sessions.Pool.init(a, .{ .families = &fams, .page = 16 }, 1 << 17, 1, 0);
+         w.host = try sessions.HostPool.init(a, &w.pool);
+         w.store = try sessions.Store.init(a, t.io, &w.pool, w.host.store(), null, .{});
+     }
+@@ -133,23 +147,28 @@ const World = struct {
+         w.pool.deinit();
+     }
+ 
+-    fn find(w: *World, probe: []const u32) !?sessions.store.Hit {
++    /// Sessions.find: the longest entry ending outside the prompt's images (`spans`).
++    fn findIn(w: *World, probe: []const u32, spans: []const [2]u64) !?sessions.store.Hit {
+         const x = try w.a.alloc(i32, probe.len);
+         for (x, probe) |*d, s| d.* = @intCast(s);
+-        const h = (try w.store.find(tag, x)) orelse return null;
++        const h = (try vp.findOutside(&w.store, tag, x, spans)) orelse return null;
+         return if (h.pos >= probe.len) null else h;
+     }
+ 
++    fn find(w: *World, probe: []const u32) !?sessions.store.Hit {
++        return w.findIn(probe, &.{});
++    }
++
+     fn lookFn(ctx: *anyopaque, _: usize) anyerror!sched.Store.Look {
+         const w: *World = @ptrCast(@alignCast(ctx));
+-        const h = (try w.find(w.plan.probe(w.ids))) orelse return .{ .miss = w.store.last };
++        const h = (try w.findIn(w.plan.probe(w.ids), w.plan.spans)) orelse return .{ .miss = w.store.last };
+         return .{ .hit = .{ .id = h.id, .pos = h.pos, .ram = h.ram }, .miss = w.store.last };
+     }
+ 
+     fn poolFn(ctx: *anyopaque, _: usize, hit: ?sched.Store.Hit, keep: []const u32, extra: u32, spills: *std.ArrayList(u32)) anyerror!sess.Plan {
+         const w: *World = @ptrCast(@alignCast(ctx));
+         const h: ?sessions.store.Hit = if (hit) |x| .{ .id = x.id, .pos = x.pos, .ram = x.ram } else null;
+-        return sess.admit(&w.store, h, w.ids.len, 16, 1 << 12, keep, extra, spills);
++        return sess.admit(&w.store, h, w.ids.len, 16, 1 << 15, keep, extra, spills);
+     }
+ 
+     fn storeOf(w: *World) sched.Store {
+@@ -158,13 +177,25 @@ const World = struct {
+ 
+     /// One request through its pieces: the rows each piece commits (key words inside the key), its snapshots where
+     /// the plan keeps them. Returns the planner's cached rows and whether any piece read the vision rows.
+-    fn serve(w: *World, ids: []const u32, plan: *const vp.Plan, rows: u64) !struct { cached: u64, read: bool } {
+-        w.plan = plan;
++    const Served = struct { cached: u64, read: bool, cuts: []const u64 = &.{} };
++
++    /// TF_DSV41_SESSION_MARKS=0: the planner's save alone, moved before an image it falls inside (`Plan.setFinal`).
++    fn serve(w: *World, ids: []const u32, plan: *const vp.Plan, rows: u64) !Served {
++        return w.serveMarked(ids, plan, rows, null);
++    }
++
++    /// `serve` with TF_DSV41_SESSION_MARKS (`hints` not null): the plan's marks from the request's hints (target.zig
++    /// `markPieces`), a snapshot at each as the piece passes it (target.zig `piece`).
++    fn serveMarked(w: *World, ids: []const u32, plan_in: *const vp.Plan, rows: u64, hints: ?marks.Hints) !Served {
++        w.plan = plan_in;
+         w.ids = ids;
+-        var pieces = try piecesOf(w.a, ids.len, rows, w.storeOf());
++        var marked = plan_in.*;
++        marked.n_cuts = 0;
++        var pieces = try piecesMarked(w.a, ids.len, rows, w.storeOf(), .{ .plan = &marked, .hints = hints });
+         defer pieces.deinit(w.a);
+         const cached = pieces.items[0].start;
+-        const slot = try w.pool.newSlot(1 << 12);
++        const plan = &marked;
++        const slot = try w.pool.newSlot(1 << 15);
+         var hist: std.ArrayList(i32) = .empty;
+         // a resume puts the entry's words (the probe's) in the history, as Sessions.resumeHit
+         for (plan.probe(ids)[0..@intCast(cached)]) |x| try hist.append(w.a, @intCast(x));
+@@ -173,15 +204,318 @@ const World = struct {
+         var read = false;
+         for (pieces.items) |q| {
+             read = read or plan.reads(q.start, q.end);
+-            for (q.start..q.end) |at| try hist.append(w.a, @intCast(vp.commitWord(key, at, model[at])));
++            // the planner ends a piece at each mark: none runs through one (its snapshot returns to the scheduler)
++            try t.expect(!plan.crosses(q.start, q.end));
++            var from = q.start;
++            for (plan.cutsIn(q.start, q.end)) |c| {
++                for (from..c) |at| try hist.append(w.a, @intCast(vp.commitWord(key, at, model[at])));
++                try slot.ensure(c);
++                if (c != q.end or !q.save) _ = try w.store.save(slot, Bound.bounded(), hist.items, tag, 1);
++                from = c;
++            }
++            for (from..q.end) |at| try hist.append(w.a, @intCast(vp.commitWord(key, at, model[at])));
+             try slot.ensure(q.end);
+             if (q.save and plan.keeps(q.end)) _ = try w.store.save(slot, Bound.bounded(), hist.items, tag, 1);
+         }
+         _ = try slot.releaseAll();
+-        return .{ .cached = cached, .read = read };
++        return .{ .cached = cached, .read = read, .cuts = try w.a.dupe(u64, plan.cuts[0..plan.n_cuts]) };
+     }
+ };
+ 
++/// ced.savePoint: the planner's save of a prompt of `n` rows resumed at `at`.
++fn savePoint(n: u64, at: u64) ?u64 {
++    const s = sched.snapshotPoint(n);
++    return if (s > at and s >= 64) s else null;
++}
++
++/// [system: sys rows][user: 10 text rows, an image of `img` rows, text][assistant][user: question], n rows; the
++/// question's last `q` rows (before the 2-row generation suffix) vary with `seed`.
++fn chat(a: std.mem.Allocator, sys: usize, img: u32, n: usize, q: usize, seed: u32) !struct { ids: []u32, images: [1]Img } {
++    const ids = try textIds(a, n, 0);
++    for (ids[n - 2 - q .. n - 2], 0..) |*x, i| x.* = 90_000 + seed * 100 + @as(u32, @intCast(i));
++    return .{ .ids = ids, .images = .{.{ .at = @intCast(sys + 10), .tokens = img }} };
++}
++
++test "vision pieces: marks: the next question resumes at the system block, never past another picture" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    // the GPU case: a 19.5k system block, an image of 704 rows, the question's 8 rows end 2 rows before the prompt's
++    // end; the planner's one save (snapshotPoint(n), 2 rows from the end) lies inside the question
++    const sys: usize = 19_524;
++    const n: usize = 20_290;
++    const q1 = try chat(a, sys, 704, n, 8, 1);
++    const q2 = try chat(a, sys, 704, n, 8, 2);
++    const first_diff = n - 2 - 8;
++    try t.expect(sched.snapshotPoint(n) > first_diff);
++    const hints: marks.Hints = .{ .shared = &.{ sys - 2048, sys - 512, sys } }; // chat.zig shared_prefixes; no starts
++    {
++        // today (pieces, no marks): the next question finds nothing, image or not in the prompt
++        var w: World = undefined;
++        try w.init(a);
++        defer w.deinit();
++        const p1 = try vp.Plan.init(a, q1.ids, &q1.images, try requestKey(a, q1.ids, &q1.images, &.{1}), .{});
++        _ = try w.serve(q1.ids, &p1, 2048);
++        const p2 = try vp.Plan.init(a, q2.ids, &q2.images, try requestKey(a, q2.ids, &q2.images, &.{1}), .{});
++        try t.expectEqual(@as(u64, 0), (try w.serve(q2.ids, &p2, 2048)).cached);
++        // the same request again resumes at its own save
++        const p1b = try vp.Plan.init(a, q1.ids, &q1.images, try requestKey(a, q1.ids, &q1.images, &.{1}), .{});
++        try t.expectEqual(sched.snapshotPoint(n), (try w.serve(q1.ids, &p1b, 2048)).cached);
++    }
++    {
++        // marks in pieces: the system block's end (19,520 on the grid) is kept; the rewind point is within `gap` of it
++        var w: World = undefined;
++        try w.init(a);
++        defer w.deinit();
++        const p1 = try vp.Plan.init(a, q1.ids, &q1.images, try requestKey(a, q1.ids, &q1.images, &.{1}), .{});
++        _ = try w.serveMarked(q1.ids, &p1, 2048, hints);
++        const p2 = try vp.Plan.init(a, q2.ids, &q2.images, try requestKey(a, q2.ids, &q2.images, &.{1}), .{});
++        const r2 = try w.serveMarked(q2.ids, &p2, 2048, hints);
++        try t.expectEqual(@as(u64, sys / 16 * 16), r2.cached);
++        try t.expect(r2.read); // resumed before the image: its rows read again
++        // another picture with the same ids and text: at most the text before its image
++        const p3 = try vp.Plan.init(a, q2.ids, &q2.images, try requestKey(a, q2.ids, &q2.images, &.{2}), .{});
++        const r3 = try w.serveMarked(q2.ids, &p3, 2048, hints);
++        try t.expect(r3.cached <= q2.images[0].at);
++        // without a key the marks stop at the first image
++        var nk = try vp.Plan.init(a, q2.ids, &q2.images, &.{}, .{});
++        nk.setMarks(n, 0, savePoint(n, 0), hints, .{});
++        for (nk.cuts[0..nk.n_cuts]) |c| try t.expect(c <= nk.text_end);
++    }
++}
++
++test "vision pieces: marks: text after the image, the question changed: the rewind point past the same picture only" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var w: World = undefined;
++    try w.init(a);
++    defer w.deinit();
++    // an image at row 20, then 16k of text, then the question: no system block, the rewind mark end - 1,024
++    const n: usize = 16_850;
++    const q1 = try chat(a, 10, 700, n, 8, 1);
++    const q2 = try chat(a, 10, 700, n, 8, 2);
++    try t.expect(sched.snapshotPoint(n) > n - 10);
++    const p1 = try vp.Plan.init(a, q1.ids, &q1.images, try requestKey(a, q1.ids, &q1.images, &.{1}), .{});
++    _ = try w.serveMarked(q1.ids, &p1, 2048, .{});
++    const p2 = try vp.Plan.init(a, q2.ids, &q2.images, try requestKey(a, q2.ids, &q2.images, &.{1}), .{});
++    const r2 = try w.serveMarked(q2.ids, &p2, 2048, .{});
++    try t.expectEqual(@as(u64, sched.snapshotPoint(n) - 1024), r2.cached);
++    try t.expect(!r2.read);
++    // the same rows with another picture: never past its image (here nothing: the text before it is 20 rows)
++    const p3 = try vp.Plan.init(a, q2.ids, &q2.images, try requestKey(a, q2.ids, &q2.images, &.{2}), .{});
++    try t.expect((try w.find(p3.probe(q2.ids))) == null);
++    try t.expectEqual(@as(u64, 0), (try w.serveMarked(q2.ids, &p3, 2048, .{})).cached);
++}
++
++/// server/image_key.zig `row`: image row `j`'s request cache-key word for a picture of identity `hash`.
++fn imageRow(hash: u64, j: usize) u32 {
++    return 0x8000_0000 | @as(u32, @truncate(std.hash.Wyhash.hash(hash, std.mem.asBytes(&j)) & 0x7fff_ffff));
++}
++
++/// The request's cache key with each image's rows as the server words them (image_key.row).
++fn servedKey(a: std.mem.Allocator, ids: []const u32, images: []const Img, hashes: []const u64) ![]u32 {
++    const out = try a.dupe(u32, ids);
++    for (images, hashes) |im, h| for (0..im.tokens) |k| {
++        out[im.at + k] = imageRow(h, k);
++    };
++    return out;
++}
++
++// The review's B1: two pictures whose first row words agree after sessWord (30 bits), a mark inside the image
++test "vision pieces: marks: a cut inside an image moves before it; another picture never resumes past its start" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const pic_a: u64 = 29362;
++    const pic_b: u64 = 50013;
++    try t.expectEqual(try vp.sessWord(imageRow(pic_a, 0)), try vp.sessWord(imageRow(pic_b, 0)));
++    try t.expect(imageRow(pic_a, 0) != imageRow(pic_b, 0));
++    try t.expect(imageRow(pic_a, 1) != imageRow(pic_b, 1));
++    const n: usize = 5122;
++    const ids = try textIds(a, n, 0);
++    const images = [_]Img{.{ .at = 4095, .tokens = 704 }};
++    // no system hints, pieces of 2,048: the final save 5,120, the rewind end - 1,024 = 4,096 inside the image
++    try t.expectEqual(@as(u64, 5120), sched.snapshotPoint(n));
++    var w: World = undefined;
++    try w.init(a);
++    defer w.deinit();
++    const pa = try vp.Plan.init(a, ids, &images, try servedKey(a, ids, &images, &.{pic_a}), .{});
++    try t.expectEqual(@as(?u64, 4095), pa.inside(4096));
++    try t.expectEqual(@as(u64, 4080), pa.back(4096, 16));
++    try t.expect(!pa.keeps(4096) and pa.keeps(4080) and pa.keeps(4799) and pa.keeps(5120));
++    const ra = try w.serveMarked(ids, &pa, 2048, .{});
++    try t.expectEqual(@as(u64, 0), ra.cached);
++    try t.expectEqualSlices(u64, &.{4080}, ra.cuts); // moved back to the grid before the image; 5,120 the planner's
++    // the same picture again: the whole saved prefix
++    const pa2 = try vp.Plan.init(a, ids, &images, try servedKey(a, ids, &images, &.{pic_a}), .{});
++    try t.expectEqual(@as(u64, 5120), (try w.serveMarked(ids, &pa2, 2048, .{})).cached);
++    // the other picture, its first row word the same: the text before the image only
++    const pb = try vp.Plan.init(a, ids, &images, try servedKey(a, ids, &images, &.{pic_b}), .{});
++    const rb = try w.serveMarked(ids, &pb, 2048, .{});
++    try t.expect(rb.cached <= 4095);
++    try t.expectEqual(@as(u64, 4080), rb.cached);
++    try t.expect(rb.read); // its image rows run again
++}
++
++test "vision pieces: marks: a cut after a whole image stays; the same picture with another question resumes there" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const n: usize = 6000;
++    const images = [_]Img{.{ .at = 4095, .tokens = 704 }};
++    const q1 = try textIds(a, n, 0);
++    const q2 = try a.dupe(u32, q1);
++    for (q2[n - 26 .. n - 2], 0..) |*x, i| x.* = 90_000 + @as(u32, @intCast(i)); // the question: over the final save
++    var w: World = undefined;
++    try w.init(a);
++    defer w.deinit();
++    const p1 = try vp.Plan.init(a, q1, &images, try servedKey(a, q1, &images, &.{29362}), .{});
++    const r1 = try w.serveMarked(q1, &p1, 2048, .{});
++    // the rewind point end - 1,024 = 4,960 is past the image's end (4,799): kept where it stands
++    try t.expectEqualSlices(u64, &.{sched.snapshotPoint(n) - 1024}, r1.cuts);
++    const p2 = try vp.Plan.init(a, q2, &images, try servedKey(a, q2, &images, &.{29362}), .{});
++    const r2 = try w.serveMarked(q2, &p2, 2048, .{});
++    try t.expectEqual(@as(u64, sched.snapshotPoint(n) - 1024), r2.cached);
++    try t.expect(!r2.read);
++    // another picture: never past its image's start
++    const p3 = try vp.Plan.init(a, q2, &images, try servedKey(a, q2, &images, &.{50013}), .{});
++    try t.expect((try w.serveMarked(q2, &p3, 2048, .{})).cached <= 4095);
++}
++
++test "vision pieces: marks: a final save inside an image moves before it, the planner's vetoed; abandon inside too" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    // an image to the prompt's end: snapshotPoint(5,000) = 4,992 falls inside [4,001, 4,996)
++    const n: usize = 5000;
++    const ids = try textIds(a, n, 0);
++    const images = [_]Img{.{ .at = 4001, .tokens = 995 }};
++    var w: World = undefined;
++    try w.init(a);
++    defer w.deinit();
++    const p1 = try vp.Plan.init(a, ids, &images, try servedKey(a, ids, &images, &.{29362}), .{});
++    try t.expect(!p1.keeps(sched.snapshotPoint(n))); // the planner's save and a leaving prompt's rows there: vetoed
++    try t.expect(!p1.keeps(4048));
++    const r1 = try w.serveMarked(ids, &p1, 2048, .{});
++    // the final save moved to 4,000 (a cut of ours), the rewind point 1,024 before it
++    try t.expectEqualSlices(u64, &.{ 2976, 4000 }, r1.cuts);
++    const p2 = try vp.Plan.init(a, ids, &images, try servedKey(a, ids, &images, &.{29362}), .{});
++    try t.expectEqual(@as(u64, 4000), (try w.serveMarked(ids, &p2, 2048, .{})).cached);
++    const p3 = try vp.Plan.init(a, ids, &images, try servedKey(a, ids, &images, &.{50013}), .{});
++    try t.expectEqual(@as(u64, 4000), (try w.serveMarked(ids, &p3, 2048, .{})).cached);
++    // two images back to back: a cut in the second moves before the first as well
++    const two = [_]Img{ .{ .at = 1000, .tokens = 20 }, .{ .at = 1020, .tokens = 40 } };
++    const pt = try vp.Plan.init(a, ids, &two, try servedKey(a, ids, &two, &.{ 1, 2 }), .{});
++    try t.expectEqual(@as(u64, 992), pt.back(1030, 16));
++    try t.expectEqual(@as(u64, 1020), pt.back(1020, 16)); // the first image whole: stays
++}
++
++// The second review's B1: an entry ending inside an image, written by a plan without the image intervals (the
++// whole prefill, an older build): the lookup passes it over for the longest entry ending before the image
++test "vision pieces: a stored entry ending inside an image never resumes, whoever wrote it" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const n: usize = 5122;
++    const ids = try textIds(a, n, 0);
++    const images = [_]Img{.{ .at = 4095, .tokens = 704 }};
++    var w: World = undefined;
++    try w.init(a);
++    defer w.deinit();
++    // A without intervals: its marks at the system hint 2,048 and the rewind point 4,096, one row into the image
++    var legacy = try vp.Plan.init(a, ids, &images, try servedKey(a, ids, &images, &.{29362}), .{});
++    legacy.spans = &.{};
++    try t.expect(legacy.keeps(4096));
++    const hints: marks.Hints = .{ .shared = &.{2048} };
++    const ra = try w.serveMarked(ids, &legacy, 2048, hints);
++    try t.expectEqualSlices(u64, &.{ 2048, 4096 }, ra.cuts);
++    // B's first row word is A's: the words alone resume 4,096
++    const pb = try vp.Plan.init(a, ids, &images, try servedKey(a, ids, &images, &.{50013}), .{});
++    try t.expectEqual(@as(u64, 4096), (try w.find(pb.probe(ids))).?.pos);
++    // with B's intervals: the entry at 2,048, the miss account the full lookup's shared rows
++    try t.expectEqual(@as(u64, 2048), (try w.findIn(pb.probe(ids), pb.spans)).?.pos);
++    try t.expectEqual(@as(u32, 2048), w.store.last.resumed);
++    try t.expect(w.store.last.shared >= 4096);
++    const rb = try w.serveMarked(ids, &pb, 2048, hints);
++    try t.expect(rb.cached <= 4095);
++    try t.expectEqual(@as(u64, 2048), rb.cached);
++    try t.expect(rb.read);
++    // A again with its intervals: its save after the image (5,120) still resumes
++    const pa = try vp.Plan.init(a, ids, &images, try servedKey(a, ids, &images, &.{29362}), .{});
++    try t.expectEqual(@as(u64, 5120), (try w.serveMarked(ids, &pa, 2048, hints)).cached);
++    // only the inside entry stored: a miss
++    var w2: World = undefined;
++    try w2.init(a);
++    defer w2.deinit();
++    _ = try w2.serveMarked(ids, &legacy, 2048, .{});
++    try t.expect((try w2.findIn(pb.probe(ids), pb.spans)) == null);
++    try t.expectEqual(@as(u64, 0), (try w2.serveMarked(ids, &pb, 2048, .{})).cached);
++}
++
++// The second review's SESSION_MARKS=0 regression: the final save inside an image still moves before it
++test "vision pieces: no marks: a final save inside an image moves before it; safe finals unchanged" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const n: usize = 5000;
++    const ids = try textIds(a, n, 0);
++    const images = [_]Img{.{ .at = 4001, .tokens = 995 }};
++    var w: World = undefined;
++    try w.init(a);
++    defer w.deinit();
++    const p1 = try vp.Plan.init(a, ids, &images, try servedKey(a, ids, &images, &.{29362}), .{});
++    const r1 = try w.serve(ids, &p1, 2048);
++    try t.expectEqual(@as(u64, 0), r1.cached);
++    try t.expectEqualSlices(u64, &.{4000}, r1.cuts); // 4,992 vetoed, moved to 4,000; no rewind mark
++    var p2 = try vp.Plan.init(a, ids, &images, try servedKey(a, ids, &images, &.{29362}), .{});
++    try t.expectEqual(@as(u64, 4000), (try w.serve(ids, &p2, 2048)).cached);
++    // a final save outside every image: no cut
++    var q = try vp.Plan.init(a, ids, &[_]Img{.{ .at = 1000, .tokens = 100 }}, try servedKey(a, ids, &[_]Img{.{ .at = 1000, .tokens = 100 }}, &.{1}), .{});
++    q.setFinal(0, savePoint(n, 0), .{});
++    try t.expectEqual(@as(usize, 0), q.n_cuts);
++    // moved to the resume point or below: no cut
++    p2.setFinal(4000, savePoint(n, 4000), .{});
++    try t.expectEqual(@as(usize, 0), p2.n_cuts);
++}
++
++test "vision pieces: marks: the planner ends a piece at a mark, the round's budget to the others" {
++    var p = sched.Planner.init(t.allocator, .{ .rows = 2048, .sessions = true });
++    defer p.deinit();
++    try p.seqs.append(t.allocator, .{ .key = 1, .n = 6147, .submitted = 0, .done = 4096, .save_at = sched.snapshotPoint(6147) });
++    try p.seqs.append(t.allocator, .{ .key = 2, .n = 33, .submitted = 1, .done = 0, .save_at = null });
++    p.setCuts(1, &.{ 4608, 5120 });
++    var out: std.ArrayList(sched.Piece) = .empty;
++    defer out.deinit(t.allocator);
++    var finals: std.ArrayList(usize) = .empty;
++    defer finals.deinit(t.allocator);
++    try p.plan(null, &out, &finals);
++    try t.expectEqual(@as(usize, 2), out.items.len);
++    try t.expectEqual(sched.Piece{ .key = 2, .start = 0, .end = 32, .save = false }, out.items[0]);
++    try t.expectEqual(sched.Piece{ .key = 1, .start = 4096, .end = 4608, .save = false }, out.items[1]);
++    try p.plan(null, &out, &finals);
++    try t.expectEqual(sched.Piece{ .key = 1, .start = 4608, .end = 5120, .save = false }, out.items[0]);
++    try p.plan(null, &out, &finals);
++    try t.expectEqual(sched.Piece{ .key = 1, .start = 5120, .end = 6144, .save = true }, out.items[0]);
++}
++
++test "vision pieces: marks: a piece passes its marks in order, its own end once" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const ids = try textIds(a, 20_000, 0);
++    var p = try vp.Plan.init(a, ids, &[_]Img{}, &.{}, .{});
++    p.setMarks(20_000, 0, savePoint(20_000, 0), .{ .shared = &.{ 6000, 7536, 8048 } }, .{});
++    try t.expectEqualSlices(u64, &.{ 8048, 18_960 }, p.cuts[0..p.n_cuts]);
++    try t.expectEqualSlices(u64, &.{8048}, p.cutsIn(6144, 8192));
++    try t.expectEqualSlices(u64, &.{8048}, p.cutsIn(6000, 8048));
++    try t.expectEqualSlices(u64, &.{}, p.cutsIn(8048, 10_240));
++    try t.expectEqualSlices(u64, &.{ 8048, 18_960 }, p.cutsIn(0, 19_984));
++    // resumed past a mark: only the later one
++    p.setMarks(20_000, 12_000, savePoint(20_000, 12_000), .{ .shared = &.{ 6000, 7536, 8048 } }, .{});
++    try t.expectEqualSlices(u64, &.{18_960}, p.cuts[0..p.n_cuts]);
++}
++
+ test "vision pieces: the same picture resumes across pieces, a different one never does" {
+     var arena = std.heap.ArenaAllocator.init(t.allocator);
+     defer arena.deinit();
+diff --git a/zig/src/families/deepseek_v41/phases_timed.zig b/zig/src/families/deepseek_v41/phases_timed.zig
+index d501bb2d..e4c4acc1 100644
+--- a/zig/src/families/deepseek_v41/phases_timed.zig
++++ b/zig/src/families/deepseek_v41/phases_timed.zig
+@@ -17,7 +17,7 @@ pub const TimedTarget = struct {
+         return .{ .ptr = t, .vtable = if (t.inner.vtable.scored_prompt != null) &scored_vtable else &vtable };
+     }
+ 
+-    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .images = images, .key = key, .resumed = resumed, .first_mask = firstMask };
++    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .images = images, .key = key, .marks = marks, .resumed = resumed, .first_mask = firstMask };
+ 
+     fn images(p: *anyopaque, slot: u32, list: []const lanes.stream.Image) anyerror!void {
+         return self(p).inner.setImages(slot, list);
+@@ -27,6 +27,10 @@ pub const TimedTarget = struct {
+         return self(p).inner.setKey(slot, words);
+     }
+ 
++    fn marks(p: *anyopaque, slot: u32, m: iface.Marks) anyerror!void {
++        return self(p).inner.setMarks(slot, m);
++    }
++
+     fn firstMask(p: *anyopaque, slot: u32, bits: []const u32) void {
+         const inner = self(p).inner;
+         if (inner.vtable.first_mask) |f| f(inner.ptr, slot, bits);
+diff --git a/zig/src/families/deepseek_v41/request_admission.zig b/zig/src/families/deepseek_v41/request_admission.zig
+index d4783215..5126e240 100644
+--- a/zig/src/families/deepseek_v41/request_admission.zig
++++ b/zig/src/families/deepseek_v41/request_admission.zig
+@@ -5,8 +5,9 @@ const std = @import("std");
+ pub const Resumed = struct { at: u64 = 0, damaged: bool = false, miss: @import("kv").sessions.store.Miss = .{} };
+ 
+ /// A failed cache restore loses its shared-page credit; re-price the empty slot before any prompt row runs.
+-pub fn resumeRequest(s: anytype, prompt: []const u32, max_new: u64) !Resumed {
+-    const hit = try s.find(prompt);
++/// `spans`: the prompt's image rows; no entry ending strictly inside one resumes (kv/vision_pieces.zig `findOutside`).
++pub fn resumeRequest(s: anytype, prompt: []const u32, spans: []const [2]u64, max_new: u64) !Resumed {
++    const hit = try s.find(prompt, spans);
+     const r = try apply(s, prompt, max_new, hit);
+     if (r.damaged) {
+         try afterMiss(s, prompt, max_new);
+diff --git a/zig/src/families/deepseek_v41/request_admission_test.zig b/zig/src/families/deepseek_v41/request_admission_test.zig
+index a3430143..151d28c6 100644
+--- a/zig/src/families/deepseek_v41/request_admission_test.zig
++++ b/zig/src/families/deepseek_v41/request_admission_test.zig
+@@ -32,7 +32,7 @@ const Host = struct {
+     damage: bool = false,
+     fail: ?anyerror = null,
+ 
+-    pub fn find(h: *Host, prompt: []const u32) !?sessions.store.Hit {
++    pub fn find(h: *Host, prompt: []const u32, _: []const [2]u64) !?sessions.store.Hit {
+         const ids = try h.gpa.alloc(i32, prompt.len);
+         defer h.gpa.free(ids);
+         for (prompt, ids) |id, *out| out.* = @intCast(id);
+@@ -88,12 +88,12 @@ fn stockGrowth(world: u32, rank: u32) !void {
+     @memset(prompt, 9);
+     var h: Host = .{ .gpa = a, .store = &store, .kx = .{ .slot = active } };
+     try t.expect(pool.available() > 0 and @as(u64, pool.available()) * pool.page < prompt.len);
+-    _ = try admission.resumeRequest(&h, prompt, 256);
++    _ = try admission.resumeRequest(&h, prompt, &.{}, 256);
+     try t.expect(h.spills > 0 and bound.released);
+     try t.expect(active.quota.? >= (prompt.len + 256 + kv.sess.slack + 511) / 512);
+     // A concurrent request cannot consume the active request's unmapped reservation.
+     var h2: Host = .{ .gpa = a, .store = &store, .kx = .{ .slot = next } };
+-    _ = try admission.resumeRequest(&h2, prompt, 256);
++    _ = try admission.resumeRequest(&h2, prompt, &.{}, 256);
+     try active.ensure(65536);
+     try next.ensure(65536);
+     try active.ensure(prompt.len + 256);
+@@ -121,12 +121,12 @@ test "pool growth: active reservations refuse without mutation, partial prefill
+     const next = try pool.newSlot(512);
+     var h: Host = .{ .gpa = a, .store = &store, .kx = .{ .slot = active } };
+     const prompt: [300]u32 = @splat(4);
+-    _ = try admission.resumeRequest(&h, &prompt, 64);
++    _ = try admission.resumeRequest(&h, &prompt, &.{}, 64);
+     try active.ensure(128);
+     const free = pool.freePages();
+     const available = pool.available();
+     var h2: Host = .{ .gpa = a, .store = &store, .kx = .{ .slot = next } };
+-    try t.expectError(error.LaneMemory, admission.resumeRequest(&h2, &prompt, 64));
++    try t.expectError(error.LaneMemory, admission.resumeRequest(&h2, &prompt, &.{}, 64));
+     try t.expectEqual(@as(usize, 0), h2.sent);
+     try t.expectEqual(free, pool.freePages());
+     try t.expectEqual(available, pool.available());
+@@ -136,7 +136,7 @@ test "pool growth: active reservations refuse without mutation, partial prefill
+     try t.expectError(error.PoolExhausted, next.ensure(512));
+     try t.expectEqual(@as(u32, 8), active.len);
+     _ = try active.releaseAll();
+-    _ = try admission.resumeRequest(&h2, &prompt, 64);
++    _ = try admission.resumeRequest(&h2, &prompt, &.{}, 64);
+     try next.ensure(prompt.len + 64);
+     _ = try next.releaseAll();
+     try t.expectEqual(pool.npages, pool.available());
+@@ -157,13 +157,13 @@ test "pool growth: a damaged RAM hit re-prices its lost shared credit, device an
+     _ = try save(&store, idle, &ids, &bound);
+     const prompt: [300]u32 = @splat(7);
+     var h: Host = .{ .gpa = a, .store = &store, .kx = .{ .slot = active }, .damage = true };
+-    const r = try admission.resumeRequest(&h, &prompt, 64);
++    const r = try admission.resumeRequest(&h, &prompt, &.{}, 64);
+     try t.expect(r.damaged and r.at == 0 and h.sent == 2);
+     try active.ensure(prompt.len + 64);
+     _ = try active.releaseAll();
+     for ([_]anyerror{ error.CudaFailed, error.PeerFailed }) |err| {
+         h.fail = err;
+-        try t.expectError(err, admission.resumeRequest(&h, &prompt, 64));
++        try t.expectError(err, admission.resumeRequest(&h, &prompt, &.{}, 64));
+         try t.expectEqual(@as(u32, 0), active.len);
+     }
+ }
+diff --git a/zig/src/families/deepseek_v41/review_session_test.zig b/zig/src/families/deepseek_v41/review_session_test.zig
+index b53a7d9e..25520ee7 100644
+--- a/zig/src/families/deepseek_v41/review_session_test.zig
++++ b/zig/src/families/deepseek_v41/review_session_test.zig
+@@ -51,9 +51,12 @@ test "Completion ownership: physical snapshot policy counts its complete payload
+ fn historyFail(a: std.mem.Allocator) !void {
+     var s: sg.Sessions = undefined;
+     var histories = [_]std.ArrayList(i32){.empty};
++    var keys = [_]std.ArrayList(u32){.empty};
+     s.gpa = a;
+     s.hist = &histories;
++    s.keys = &keys;
+     defer histories[0].deinit(a);
++    defer keys[0].deinit(a);
+     var ids: [128]u32 = @splat(7);
+     s.commitAt(0, &ids) catch |e| {
+         try t.expectEqual(@as(usize, 0), histories[0].items.len);
+diff --git a/zig/src/families/deepseek_v41/sched_host.zig b/zig/src/families/deepseek_v41/sched_host.zig
+index 0bee013a..ba3afaca 100644
+--- a/zig/src/families/deepseek_v41/sched_host.zig
++++ b/zig/src/families/deepseek_v41/sched_host.zig
+@@ -151,7 +151,8 @@ pub const SchedHost = struct {
+         // an image prompt looks up as its target resumes it (target.zig `begin`): by its pictures' key, or its text
+         var vplan = try kv.vision_pieces.Plan.init(h.gpa, h.cur.prompt, h.cur.images, h.cur.cache_key, .{ .model = false });
+         defer vplan.deinit(h.gpa);
+-        const x = try ss.find(vplan.probe(h.cur.prompt));
++        // an entry ending strictly inside one of this prompt's images is passed over (vision_pieces.findOutside)
++        const x = try ss.find(vplan.probe(h.cur.prompt), vplan.spans);
+         return .{ .hit = if (x) |y| .{ .id = y.id, .pos = y.pos, .ram = y.ram } else null, .miss = ss.store.last };
+     }
+ 
+@@ -182,6 +183,7 @@ pub const SchedHost = struct {
+     fn began(ctx: *anyopaque, key: usize, damaged: bool) void {
+         const h = self(ctx);
+         _ = h.admits.remove(key);
++        h.p.setCuts(key, h.gt.takeBegunCuts());
+         if (damaged) h.p.damaged(key);
+     }
+ 
+diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
+index 012bd803..05c8ec5a 100644
+--- a/zig/src/families/deepseek_v41/sessions_gpu.zig
++++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
+@@ -461,15 +461,16 @@ pub const Sessions = struct {
+     /// Admits the request, then restores the longest entry strictly prefixing `prompt`; its position (0: none).
+     pub fn resume_(s: *Sessions, prompt: []const u32, max_new: ?u64) !u64 {
+         if (s.f.slot.pos != 0 or s.kx.slot.len != 0) return error.SlotNotEmpty;
+-        return (try @import("request_admission.zig").resumeRequest(s, prompt, max_new orelse 0)).at;
++        return (try @import("request_admission.zig").resumeRequest(s, prompt, &.{}, max_new orelse 0)).at;
+     }
+ 
+-    /// The longest saved entry that strictly prefixes `prompt` (a row must remain to prefill), null: none.
+-    pub fn find(s: *Sessions, prompt: []const u32) !?sessions.store.Hit {
++    /// The longest saved entry that strictly prefixes `prompt` (a row must remain to prefill) and ends outside every
++    /// image of `spans` (the prompt's, kv/vision_pieces.zig `findOutside`), null: none.
++    pub fn find(s: *Sessions, prompt: []const u32, spans: []const [2]u64) !?sessions.store.Hit {
+         const ids = try s.gpa.alloc(i32, prompt.len);
+         defer s.gpa.free(ids);
+         for (ids, prompt) |*d, t| d.* = @intCast(t);
+-        const h = (try s.store.find(s.tag(), ids)) orelse return null;
++        const h = (try kv.vision_pieces.findOutside(&s.store, s.tag(), ids, spans)) orelse return null;
+         return if (h.pos >= prompt.len) null else h;
+     }
+ 
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index d6dab08a..8eed0bd1 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -82,6 +82,8 @@ pub const GpuTarget = struct {
+     marks_saved: u64 = 0,
+     /// Per-slot prompt in pieces (`begin` to `finish`, `tail` or release): its model rows, session key and vision rows.
+     slot_media: [16]Media = @splat(.{}),
++    /// the slot `begin` last planned marks for (sched_host.zig `began` hands them to the round planner)
++    begun: ?u32 = null,
+ 
+     const vp = @import("kv").vision_pieces;
+     const VisualRows = @import("vision_cuda.zig").Rows;
+@@ -282,11 +284,14 @@ pub const GpuTarget = struct {
+         const sess_key: ?[]const u32 = sess_key_owned;
+         if (t.sessions) |ss| try ss.setKey(sess_key);
+         const text_fallback = imgs.len > 0 and sess_key == null;
++        // the images' rows: no resume and no snapshot ends strictly inside one (kv/vision_pieces.zig `insideOf`)
++        const spans = try vp.spansOf(t.f.gpa, imgs, ids.len);
++        defer t.f.gpa.free(spans);
+         const can_sess = t.sessions != null and (!text_fallback or text_end >= ced.session_min);
+         const at: usize = if (can_sess) blk: {
+             const probe: []const u32 = if (sess_key) |k| k else if (text_fallback) eff_ids[0..text_end] else eff_ids;
+             const extra: u64 = if (text_fallback) @intCast(eff_ids.len - text_end) else 0;
+-            const r = try @import("request_admission.zig").resumeRequest(t.sessions.?, probe, (max_new orelse 0) + extra);
++            const r = try @import("request_admission.zig").resumeRequest(t.sessions.?, probe, spans, (max_new orelse 0) + extra);
+             if (slot < t.last_miss.len) t.last_miss[slot] = r.miss;
+             break :blk @intCast(if (text_fallback) @min(r.at, text_end) else r.at);
+         } else 0;
+@@ -311,8 +316,21 @@ pub const GpuTarget = struct {
+                 cut_buf[0] = s_at;
+                 break :blk cut_buf[0..1];
+             } else &.{};
++            // a cut inside an image moves to the grid row before it (as `Plan.setMarks` in pieces); none at or
++            // before the resume point or a kept one, none under the smallest snapshot
++            var kept: usize = 0;
++            var last_cut: u64 = at;
++            for (cuts) |c0| {
++                const c = vp.backOf(spans, c0, ced.grid);
++                if (c <= last_cut or c < ced.session_min) continue;
++                cut_buf[kept] = c;
++                kept += 1;
++                last_cut = c;
++            }
++            const saved_final = save_at != null and kept > 0 and cut_buf[kept - 1] == vp.backOf(spans, save_at.?, ced.grid);
++            const moved_cuts = cut_buf[0..kept];
+             var from: usize = at;
+-            for (cuts) |s_at| {
++            for (moved_cuts) |s_at| {
+                 const cut: usize = @intCast(s_at);
+                 if (cut < from or cut > at + sp.prefill) return error.BadMark;
+                 try t.f.prefill(eff_ids[from..cut]);
+@@ -322,9 +340,9 @@ pub const GpuTarget = struct {
+                 from = cut;
+             }
+             try t.f.prefill(eff_ids[from .. at + sp.prefill]);
+-            const marked = cuts.len - @intFromBool(save_at != null);
++            const marked = moved_cuts.len - @intFromBool(saved_final);
+             t.marks_saved += marked;
+-            if (!quiet and marked > 0) std.log.scoped(.dsv41).info("sessions: slot {d} prompt {d} resumed {d}, snapshots at {any} ({d} marks so far)", .{ slot, eff_ids.len, at, cuts, t.marks_saved });
++            if (!quiet and marked > 0) std.log.scoped(.dsv41).info("sessions: slot {d} prompt {d} resumed {d}, snapshots at {any} ({d} marks so far)", .{ slot, eff_ids.len, at, moved_cuts, t.marks_saved });
+             // the decoder replay over the prompt's tail (full mode: nothing)
+             try t.f.finishPrompt();
+             if (vrows != null) t.f.vision = null;
+@@ -386,6 +404,7 @@ pub const GpuTarget = struct {
+         _ = t.takeReplayed(slot); // a batched replay of a request that never finished is not this one's
+         const planned = t.admission;
+         t.admission = null;
++        t.begun = null;
+         try t.onSlot(slot);
+         t.tree.clear();
+         const max_new: ?u64 = if (slot < t.max_new.len) t.max_new[slot] else null;
+@@ -396,7 +415,7 @@ pub const GpuTarget = struct {
+         // `finish`, the same in every piece and in sched_host's lookup (kv/vision_pieces.zig)
+         const imgs = t.takeImages(slot);
+         const request_key = t.takeKey(slot);
+-        _ = t.takeMarks(slot); // 0090's extra snapshots are the whole prefill's: pieces keep the planner's save alone
++        const hints = t.takeMarks(slot);
+         const media = &t.slot_media[slot];
+         t.clearMedia(slot);
+         media.* = .{ .images = imgs, .plan = try vp.Plan.init(t.f.gpa, ids, imgs, request_key, .{ .sessions = t.sessions != null }) };
+@@ -407,16 +426,42 @@ pub const GpuTarget = struct {
+         try ss.setKey(media.plan.key);
+         const probe = media.plan.probe(ids);
+         if (planned) |a| {
+-            // the planner looked up this probe (sched_host.lookFn); a hit past it (another prompt) restores nothing
+-            const fits = if (a.hit) |h| h.pos < probe.len else true;
++            // the planner looked up this probe (sched_host.lookFn); a hit past it (another prompt) or ending strictly
++            // inside one of this prompt's images (vision_pieces.findOutside) restores nothing
++            const fits = if (a.hit) |h| h.pos < probe.len and media.plan.inside(h.pos) == null else true;
+             const r = try ss.resumePlanned(probe, a.need, if (fits) a.hit else null, a.spills, a.miss);
+             const damaged = r.damaged or !fits;
+             if (damaged) try @import("request_admission.zig").afterMiss(ss, ids, max_new orelse 0);
++            t.markPieces(slot, ids.len, if (damaged) 0 else r.at, hints);
+             return .{ .at = r.at, .damaged = damaged, .miss = r.miss };
+         }
+         const before = ss.stats.damaged;
+-        const r = try @import("request_admission.zig").resumeRequest(ss, probe, (max_new orelse 0) + (ids.len - probe.len));
+-        return .{ .at = r.at, .damaged = ss.stats.damaged != before, .miss = r.miss };
++        const r = try @import("request_admission.zig").resumeRequest(ss, probe, media.plan.spans, (max_new orelse 0) + (ids.len - probe.len));
++        const damaged = ss.stats.damaged != before;
++        t.markPieces(slot, ids.len, if (damaged) 0 else r.at, hints);
++        return .{ .at = r.at, .damaged = damaged, .miss = r.miss };
++    }
++
++    /// TF_DSV41_SESSION_MARKS in pieces: the prompt's mark rows (0090's cuts; `piece` snapshots there). Off: only
++    /// the planner's save moved before an image it falls inside (`Plan.setFinal`), else none.
++    fn markPieces(t: *GpuTarget, slot: u32, n: usize, at: u64, hints: iface.Marks) void {
++        const plan = &t.slot_media[slot].plan;
++        plan.n_cuts = 0;
++        if (t.sessions == null) return;
++        if (t.session_marks)
++            plan.setMarks(n, at, ced.savePoint(n, at), .{ .starts = hints.starts, .shared = hints.shared }, .{})
++        else
++            plan.setFinal(at, ced.savePoint(n, at), .{});
++        t.begun = slot;
++    }
++
++    /// The mark rows of the prompt `begin` just planned (once; none without marks): the round planner ends its
++    /// pieces at them (kv/sched.zig `setCuts`), so a marked piece returns to the scheduler after its snapshot.
++    pub fn takeBegunCuts(t: *GpuTarget) []const u64 {
++        const slot = t.begun orelse return &.{};
++        t.begun = null;
++        const plan = &t.slot_media[slot].plan;
++        return plan.cuts[0..plan.n_cuts];
+     }
+ 
+     fn piece(p: *anyopaque, slot: u32, raw_ids: []const u32, start: u64, end: u64, save: bool) anyerror!void {
+@@ -436,13 +481,6 @@ pub const GpuTarget = struct {
+         if (t.f.slot.pos != start or start >= end or end + 1 > ids.len) return error.NotAChain;
+         try t.visionFor(slot, start, end);
+         defer t.f.vision = null;
+-        // the next round's piece of this prompt read ahead behind this one, up to the prompt's last token
+-        const last = ids.len - 1;
+-        if (end < last) try t.f.prefillAhead(ids[end..@min(last, end + (end - start))]);
+-        t.f.prefill(ids[start..end]) catch |err| {
+-            if (err == error.PoolExhausted) t.abandon(slot);
+-            return err;
+-        };
+         const End = struct {
+             target: *GpuTarget,
+             slot: u32,
+@@ -453,10 +491,46 @@ pub const GpuTarget = struct {
+                 try e.target.handTaps(e.slot);
+             }
+         };
+-        @import("piece_handoff.zig").finish(End{ .target = t, .slot = slot }, pf.state(t.f).mode == .full, save and end >= ced.session_min and plan.keeps(end)) catch |err| {
++        const last = ids.len - 1;
++        const full = pf.state(t.f).mode == .full;
++        // TF_DSV41_SESSION_MARKS: the piece stops at each mark inside it for a snapshot, as a piece ending there would
++        // (rows by `plan.key`, so a mark past an image holds its picture's words; without a key none passes the image)
++        const cuts = plan.cutsIn(start, end);
++        var from: u64 = start;
++        for (cuts) |c| {
++            if (c == end) break; // the piece's own end: its snapshot below
++            if (c < ced.session_min or !plan.keeps(c)) return error.BadMark;
++            try t.f.prefillAhead(ids[c..@min(last, c + (c - from))]);
++            t.f.prefill(ids[from..c]) catch |err| {
++                if (err == error.PoolExhausted) t.abandon(slot);
++                return err;
++            };
++            @import("piece_handoff.zig").finish(End{ .target = t, .slot = slot }, full, true) catch |err| {
++                if (err == error.PoolExhausted) t.abandon(slot);
++                return err;
++            };
++            t.noteMark(slot, c);
++            from = c;
++        }
++        const at_mark = cuts.len > 0 and cuts[cuts.len - 1] == end;
++        // the next round's piece of this prompt read ahead behind this one, up to the prompt's last token
++        if (end < last) try t.f.prefillAhead(ids[end..@min(last, end + (end - from))]);
++        t.f.prefill(ids[from..end]) catch |err| {
+             if (err == error.PoolExhausted) t.abandon(slot);
+             return err;
+         };
++        const keep_end = (save or at_mark) and end >= ced.session_min and plan.keeps(end);
++        @import("piece_handoff.zig").finish(End{ .target = t, .slot = slot }, full, keep_end) catch |err| {
++            if (err == error.PoolExhausted) t.abandon(slot);
++            return err;
++        };
++        if (at_mark and !save and keep_end) t.noteMark(slot, end);
++    }
++
++    /// A mark's snapshot in pieces, counted with the whole prefill's (the log line at the first and every 64th).
++    fn noteMark(t: *GpuTarget, slot: u32, at: u64) void {
++        t.marks_saved += 1;
++        if (!quiet and (t.marks_saved == 1 or t.marks_saved % 64 == 0)) std.log.scoped(.dsv41).info("sessions: slot {d} prompt piece snapshot at mark {d} ({d} marks so far)", .{ slot, at, t.marks_saved });
+     }
+ 
+     fn finish(p: *anyopaque, slot: u32, raw_ids: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!u32 {
+@@ -483,7 +557,12 @@ pub const GpuTarget = struct {
+     /// A round's pieces of several slots (TF_DSV41_PIECE_RUNS): their encoder passes in one run, then each snapshot.
+     fn pieces(p: *anyopaque, list: []const iface.Target.Piece) anyerror!void {
+         const t = self_(p);
+-        if (list.len > 1 and list.len <= 16 and pf.state(t.f).mode == .replay and t.f.pf_switch != null) {
++        // a piece through a mark (TF_DSV41_SESSION_MARKS) stops there for its snapshot: one piece at a time. The
++        // round planner ends pieces at marks (kv/sched.zig `setCuts`), so this holds only for a planner without them
++        const marked = for (list) |q| {
++            if (q.slot < t.slot_media.len and t.slot_media[q.slot].plan.crosses(q.start, q.end)) break true;
++        } else false;
++        if (!marked and list.len > 1 and list.len <= 16 and pf.state(t.f).mode == .replay and t.f.pf_switch != null) {
+             var segs: [16]pf.MultiSeg = undefined;
+             for (list, segs[0..list.len]) |q, *seg| {
+                 // an image prompt's model rows: a segment with image rows is not runnable (image_opts.textOnly)
+@@ -497,10 +576,16 @@ pub const GpuTarget = struct {
+                 t.piece_runs += 1;
+                 if (t.piece_runs == 1 or t.piece_runs % 256 == 0) std.log.scoped(.dsv41).info("piece runs: {d} (this one {d} segments in one run)", .{ t.piece_runs, list.len });
+                 // the session save after the round's prefill, a piece at a time
+-                for (list) |q| if (q.save and q.end >= ced.session_min and t.slot_media[q.slot].plan.keeps(q.end)) if (t.sessions) |ss| {
++                // (a piece ending at a mark snapshots as one ending at the save point)
++                for (list) |q| {
++                    const plan = &t.slot_media[q.slot].plan;
++                    const at_mark = plan.markAt(q.end);
++                    if (!(q.save or at_mark) or q.end < ced.session_min or !plan.keeps(q.end)) continue;
++                    const ss = t.sessions orelse continue;
+                     try t.onSlot(q.slot);
+                     _ = try ss.savePrompt();
+-                };
++                    if (at_mark and !q.save) t.noteMark(q.slot, q.end);
++                }
+                 return;
+             }
+         }
+-- 
+2.43.0
+

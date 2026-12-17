@@ -16,10 +16,13 @@ Subject: [PATCH] dsv41: 0074 CUDA vision hooks + sidecar bridge for up to 50
  .../families/deepseek_v41/vision_sidecar.zig  | 143 +++++++++++
  zig/src/platform/environment_dsv41_rules.zig  |   3 +
  zig/src/server/audio.zig                      |   2 +-
- zig/src/server/images.zig                     |   6 +-
+ zig/src/server/chat_ocr_test.zig              |  21 ++--
+ zig/src/server/http_limits_test.zig           |  18 ++--
+ zig/src/server/images.zig                     |  20 ++--
  zig/src/server/openai.zig                     |   3 +-
+ zig/src/server/pdf.zig                        |  19 +++-
  zig/src/server/video_sidecar.zig              | 243 ++++++++++++++++++
- 14 files changed, 717 insertions(+), 14 deletions(-)
+ 17 files changed, 762 insertions(+), 41 deletions(-)
  create mode 100644 zig/src/families/deepseek_v41/vision_cuda.zig
  create mode 100644 zig/src/families/deepseek_v41/vision_sidecar.zig
  create mode 100644 zig/src/server/video_sidecar.zig
@@ -674,22 +677,147 @@ index 6aa4d0ec..eb72ba2b 100644
  }
  
  /// The audio token: the locator the template writes must be one added token, the one a clip's rows take.
+diff --git a/zig/src/server/chat_ocr_test.zig b/zig/src/server/chat_ocr_test.zig
+index a4220636..3661049a 100644
+--- a/zig/src/server/chat_ocr_test.zig
++++ b/zig/src/server/chat_ocr_test.zig
+@@ -67,7 +67,7 @@ fn parse(a: std.mem.Allocator, text: []const u8) !json.Value {
+     };
+ }
+
+-test "ocr chat: image_bytes: an 11 MiB limit accepts a 10.5 MiB data URL that chat's default refuses in its own words" {
++test "ocr chat: image_bytes: chat and an 11 MiB override accept a 10.5 MiB data URL" {
+     var arena = std.heap.ArenaAllocator.init(t.allocator);
+     defer arena.deinit();
+     const a = arena.allocator();
+@@ -82,8 +82,8 @@ test "ocr chat: image_bytes: an 11 MiB limit accepts a 10.5 MiB data URL that ch
+     const body = try std.fmt.allocPrint(a, "[{{\"role\": \"user\", \"content\": [{{\"type\": \"image_url\", \"image_url\": {{\"url\": \"data:image/jpeg;base64,{s}\"}}}}]}}]", .{encoded});
+     const msgs = try parse(a, body);
+     const ids = [_]u32{ 1, 9, 2 };
+-    try t.expectError(error.Refused, images.expand(v, null, images.MarkText.text(), &cx, msgs, &ids, 0));
+-    try t.expectEqualStrings("image data URL exceeds the encoded byte limit", cx.message);
++    const standard = (try images.expand(v, null, images.MarkText.text(), &cx, msgs, &ids, 0)).?;
++    try t.expectEqual(@as(u64, image.len), standard.images[0].hash);
+     const x = (try images.expandWith(v, null, images.MarkText.text(), &cx, msgs, &ids, 0, .{ .each = 11 << 20, .total = 11 << 20 }, null)).?;
+     try t.expectEqual(@as(u64, image.len), x.images[0].hash);
+     // the request's total binds as well: a 10 MiB total refuses the same image under an 11 MiB per-image limit
+@@ -91,22 +91,23 @@ test "ocr chat: image_bytes: an 11 MiB limit accepts a 10.5 MiB data URL that ch
+     try t.expectEqualStrings("image data URL exceeds the encoded byte limit of 10 MB", cx.message);
+ }
+
+-test "ocr chat: image_bytes: chat's default limits refuse a request past 20 MB with images.py's words" {
++test "ocr chat: image_bytes: three 7 MiB images fit together under chat's default limits" {
+     var arena = std.heap.ArenaAllocator.init(t.allocator);
+     defer arena.deinit();
+     const a = arena.allocator();
+     var cx: Cx = .{ .a = a };
+     var dummy: u8 = 0;
+     const v: api.Vision = .{ .ctx = &dummy, .prepare = framed, .image_token = 9, .image_tokens = 64, .max_images = 4 };
+-    const image = try a.alloc(u8, 7 << 20); // each under chat's 10 MB; three pass its 20 MB request total
++    const image = try a.alloc(u8, 7 << 20);
+     @memset(image, 'a');
+     @memcpy(image[0..3], "\xff\xd8\xff");
+     const encoded = try a.alloc(u8, std.base64.standard.Encoder.calcSize(image.len));
+     _ = std.base64.standard.Encoder.encode(encoded, image);
+     const part = try std.fmt.allocPrint(a, "{{\"type\": \"image_url\", \"image_url\": {{\"url\": \"data:image/jpeg;base64,{s}\"}}}}", .{encoded});
+     const msgs = try parse(a, try std.fmt.allocPrint(a, "[{{\"role\": \"user\", \"content\": [{s}, {s}, {s}]}}]", .{ part, part, part }));
+-    try t.expectError(error.Refused, images.expand(v, null, images.MarkText.text(), &cx, msgs, &[_]u32{ 1, 9, 9, 9, 2 }, 0));
+-    try t.expectEqualStrings("the request's images exceed 20 MB encoded", cx.message);
++    const standard = (try images.expand(v, null, images.MarkText.text(), &cx, msgs, &[_]u32{ 1, 9, 9, 9, 2 }, 0)).?;
++    try t.expectEqual(@as(usize, 3), standard.images.len);
++    for (standard.images) |item| try t.expectEqual(@as(u64, image.len), item.hash);
+ }
+
+ test "ocr chat: frames: one per image part, in part order, null where the family sets none" {
+@@ -193,9 +194,11 @@ test "HTTP limits: default image data URL refusal keeps main's full error body"
+     var arena = std.heap.ArenaAllocator.init(t.allocator);
+     defer arena.deinit();
+     const a = arena.allocator();
+-    const payload = try a.alloc(u8, (30 << 20) + 1);
++    // One byte past the largest accepted base64 payload. Keep this HTTP test below 45 MiB of input.
++    try t.expectEqual(@as(usize, 32 << 20), images.max_image_bytes);
++    const payload = try a.alloc(u8, std.base64.standard.Encoder.calcSize(images.max_image_bytes) + 1);
+     @memset(payload, 'x');
+-    const url = try std.fmt.allocPrint(a, "data:image/png,{s}", .{payload});
++    const url = try std.fmt.allocPrint(a, "data:image/png;base64,{s}", .{payload});
+     const body = try std.fmt.allocPrint(a, "{{\"model\":\"m\",\"messages\":[{{\"role\":\"user\",\"content\":" ++
+         "[{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"{s}\"}}}}]}}]}}", .{url});
+
+diff --git a/zig/src/server/http_limits_test.zig b/zig/src/server/http_limits_test.zig
+index 34bf2f3e..698235b5 100644
+--- a/zig/src/server/http_limits_test.zig
++++ b/zig/src/server/http_limits_test.zig
+@@ -548,7 +548,7 @@ fn countingPrepare(ctx: *anyopaque, a: std.mem.Allocator, _: []const u8, _: u32)
+     return .{ .pixels = try a.alloc(f32, 0), .gh = 1, .gw = 1, .tokens = 1, .hash = calls.* };
+ }
+
+-test "HTTP limits: strict decoded pixels admit exactly 32 MiPixels and refuse the third preparation" {
++test "HTTP limits: strict decoded pixels admit exactly 320 MiPixels and refuse the next preparation" {
+     const name = strict_name;
+     const saved = if (std.c.getenv(name)) |v| try std.testing.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+     defer {
+@@ -560,22 +560,22 @@ test "HTTP limits: strict decoded pixels admit exactly 32 MiPixels and refuse th
+     const a = arena.allocator();
+     const url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAIAAAAAgACAIAAAABmir1"; // signature and CRC-valid IHDR: 8192 x 2048
+     const turn = "{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"" ++ url ++ "\"}}]}";
+-    const msgs = (try json.parse(a, "[" ++ turn ++ "," ++ turn ++ "," ++ turn ++ "]")).ok;
+-    const ids = [_]u32{ 9, 9, 9 };
++    var msgs: [21]Value = @splat((try json.parse(a, turn)).ok);
++    const ids: [21]u32 = @splat(9);
+     var calls: u32 = 0;
+     var cx: Cx = .{ .a = a };
+-    const v: api.Vision = .{ .ctx = &calls, .prepare = countingPrepare, .image_token = 9, .image_tokens = 64, .max_images = 4 };
++    const v: api.Vision = .{ .ctx = &calls, .prepare = countingPrepare, .image_token = 9, .image_tokens = 64, .max_images = 21 };
+     for ([_]struct { strict: ?[:0]const u8, count: usize, refuse: bool }{
+-        .{ .strict = "1", .count = 2, .refuse = false },
+-        .{ .strict = "1", .count = 3, .refuse = true },
+-        .{ .strict = null, .count = 3, .refuse = false },
++        .{ .strict = "1", .count = 20, .refuse = false },
++        .{ .strict = "1", .count = 21, .refuse = true },
++        .{ .strict = null, .count = 21, .refuse = false },
+     }) |case| {
+         _ = if (case.strict) |value| @import("sys").env.setenv(name, value, 1) else @import("sys").env.unsetenv(name);
+         calls = 0;
+-        const result = expand(v, null, MarkText.text(), &cx, .{ .array = msgs.array[0..case.count] }, ids[0..case.count], 0);
++        const result = expand(v, null, MarkText.text(), &cx, .{ .array = msgs[0..case.count] }, ids[0..case.count], 0);
+         if (case.refuse) {
+             try std.testing.expectError(error.Refused, result);
+-            try std.testing.expectEqual(@as(u32, 2), calls);
++            try std.testing.expectEqual(@as(u32, 20), calls);
+         } else {
+             const x = (try result).?;
+             try std.testing.expectEqual(case.count, x.images.len);
 diff --git a/zig/src/server/images.zig b/zig/src/server/images.zig
-index b51f408f..d770baec 100644
+index b51f408f..88c2d87c 100644
 --- a/zig/src/server/images.zig
 +++ b/zig/src/server/images.zig
-@@ -13,8 +13,8 @@ const Value = json.Value;
+@@ -12,9 +12,10 @@ const image_pieces = @import("image_pieces.zig");
+ const Value = json.Value;
  const Cx = errors.Cx;
- 
- /// images.py's limits: an image's and a request's encoded bytes, and the visual tokens of a low-detail image.
+
+-/// images.py's limits: an image's and a request's encoded bytes, and the visual tokens of a low-detail image.
 -pub const max_image_bytes = 10 << 20;
 -pub const max_request_bytes = 20 << 20;
++/// Chat limits: an image's and a request's encoded bytes, and the visual tokens of a low-detail image.
 +pub const max_image_bytes = 32 << 20;
 +pub const max_request_bytes = 128 << 20;
++pub const request_bytes_error = std.fmt.comptimePrint("the request's images exceed {d} MB encoded", .{max_request_bytes >> 20});
  const low_detail_tokens = 256;
- 
+
  /// A request's encoded image bytes: each image's and all of them together; the defaults are chat's.
-@@ -254,7 +254,7 @@ pub fn expandWith(vision: ?api.Vision, fetch: ?Fetch, text: model_text.Text, cx:
+@@ -88,9 +89,9 @@ pub const Fetch = struct {
+ pub fn sourceBytes(cx: *Cx, fetch: ?Fetch, url: []const u8, limits: ByteLimits, used: usize, deadline: std.Io.Timestamp) errors.Refused![]const u8 {
+     const limit = @min(limits.each, limits.total - used);
+     if (std.ascii.startsWithIgnoreCase(url, "data:")) {
+-        if (limits.isChat()) { // images.py's words: the image's own cap, then the request's 20 MB
++        if (limits.isChat()) { // check the per-image cap first, then the total
+             const bytes = try dataBytes(cx, url);
+-            if (bytes.len > limit) return cx.refuse("the request's images exceed 20 MB encoded");
++            if (bytes.len > limit) return cx.refuse(request_bytes_error);
+             return bytes;
+         }
+         return dataBytesOf(cx, url, limit, "image") catch |e| {
+@@ -254,7 +255,7 @@ pub fn expandWith(vision: ?api.Vision, fetch: ?Fetch, text: model_text.Text, cx:
          if (@import("resource_limits").enabled()) {
              if (@import("ocr/size.zig").of(bytes)) |wh| {
                  const pixels = @as(u64, wh[0]) * wh[1];
@@ -698,6 +826,28 @@ index b51f408f..d770baec 100644
                  pixels_total += pixels;
              }
          }
+@@ -361,9 +362,10 @@ test "data URLs decode; remote URLs are refused" {
+         try std.testing.expectError(error.Refused, sourceBytes(&cx, null, u, .{}, 0, never));
+         try std.testing.expectEqualStrings("images require data URLs or public HTTPS URLs", cx.message);
+     }
+-    // chat's limits keep images.py's words: 3 bytes past the 2 left of the request's 20 MB
++    // A three-byte part fits the last three bytes, but not the last two.
++    try std.testing.expectEqualStrings("abc", try sourceBytes(&cx, null, "data:,abc", .{}, max_request_bytes - 3, never));
+     try std.testing.expectError(error.Refused, sourceBytes(&cx, null, "data:,abc", .{}, max_request_bytes - 2, never));
+-    try std.testing.expectEqualStrings("the request's images exceed 20 MB encoded", cx.message);
++    try std.testing.expectEqualStrings("the request's images exceed 128 MB encoded", cx.message);
+     // a route with its own limits is told which limit it crossed
+     try std.testing.expectError(error.Refused, sourceBytes(&cx, null, "data:,abc", .{ .each = 2, .total = 32 << 20 }, 0, never));
+     try std.testing.expectEqualStrings("image is empty or exceeds the encoded byte limit of 2 bytes", cx.message);
+@@ -514,7 +516,7 @@ test "--vision-urls: an https part's bytes come from the fetch, within what the
+     const x = (try expand(v, fetch, MarkText.text(), &cx, msgs, &[_]u32{ 1, 9, 9, 2 }, 0)).?;
+     try std.testing.expectEqualSlices(u32, &.{ 1, 9, 9, 9, 9, 9, 2 }, x.ids); // 2 tokens, then the fetched image's 3
+     try std.testing.expectEqual(@as(u32, 3), x.images[1].at);
+-    try std.testing.expectEqual(@as(usize, max_image_bytes), Pages.limits[0]); // 5 bytes used of 20 MB: 10 MB left
++    try std.testing.expectEqual(@as(usize, max_image_bytes), Pages.limits[0]); // the per-image limit still binds
+     // the fetch's refusal is the request's; without the fetch the URL is refused by the flag's name
+     const missing = switch (try json.parseText(a, "[{\"role\": \"user\", \"content\": [{\"type\": \"image_url\", \"image_url\": {\"url\": \"https://e.com/gone.png\"}}]}]")) {
+         .ok => |m| m,
 diff --git a/zig/src/server/openai.zig b/zig/src/server/openai.zig
 index ab56ecb3..ccf02db1 100644
 --- a/zig/src/server/openai.zig
@@ -712,6 +862,54 @@ index ab56ecb3..ccf02db1 100644
          input.prefill = try @import("prefill.zig").asked(cx, body, input.messages);
          input.tools = if (srv.text.native_deepseek) try @import("deepseek_request.zig").active(cx, body.get("tools"), body.get("tool_choice")) else try tool_specs.active(cx, body.get("tools"), body.get("tool_choice"));
          input.prediction = parsePrediction(cx.a, body.get("prediction"));
+diff --git a/zig/src/server/pdf.zig b/zig/src/server/pdf.zig
+index 4e0511f6..b38d00d8 100644
+--- a/zig/src/server/pdf.zig
++++ b/zig/src/server/pdf.zig
+@@ -114,7 +114,7 @@ pub fn noteImagePart(cx: *Cx, part: Value, max_images: u32, budget: *Budget) err
+     var scratch: Cx = .{ .a = cx.a };
+     const bytes = images.dataBytes(&scratch, url) catch return;
+     if (budget.pdf_pages_used > 0 and budget.encoded_bytes + bytes.len > images.max_request_bytes)
+-        return cx.refuse("the request's images exceed 20 MB encoded");
++        return cx.refuse(images.request_bytes_error);
+     budget.encoded_bytes +|= bytes.len;
+ }
+
+@@ -207,12 +207,12 @@ pub const min_side: u32 = 28;
+ pub const max_side: u32 = 2048;
+ pub const max_dpi: u32 = 144;
+
+-/// Chat caps: 32 MP, 20 MB encoded, 10 MB a page and `max_images` images (0: no cap); a renderer failure is a 400.
++/// Chat caps: 32 MP, chat image byte limits and `max_images` images (0: no cap); a renderer failure is a 400.
+ pub fn chatCaps(max_images: u32) Caps {
+     return .{ .request_pixels = max_request_pixels, .request_bytes = images.max_request_bytes, .page_bytes = images.max_image_bytes, .max_images = max_images, .infra = .request };
+ }
+
+-/// An OCR call's caps for `pages` pages: 2048 px a side and 10 MB each, no image cap; a renderer failure is a 500.
++/// An OCR call's caps for `pages` pages: 2048 px a side and the per-image byte limit each, no image cap; a renderer failure is a 500.
+ pub fn ocrCaps(pages: u32) Caps {
+     return .{ .request_pixels = @as(u64, pages) * max_side * max_side, .request_bytes = @as(usize, pages) * images.max_image_bytes, .page_bytes = images.max_image_bytes, .max_images = 0, .infra = .server };
+ }
+@@ -561,6 +561,19 @@ test "pdf pages: a client that left while queued for the renderer gets Cancelled
+     try std.testing.expectEqual(Budget{}, budget);
+ }
+
++test "HTTP limits: mixed PDF pages and image parts share the chat byte cap" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const part = (try json.parse(a, "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:,a\"}}")).ok;
++    var cx: Cx = .{ .a = a };
++    var budget: Budget = .{ .pdf_pages_used = 1, .encoded_bytes = (128 << 20) - 1 };
++    try noteImagePart(&cx, part, 4, &budget);
++    try std.testing.expectEqual(@as(usize, 128 << 20), budget.encoded_bytes);
++    try std.testing.expectError(error.Refused, noteImagePart(&cx, part, 4, &budget));
++    try std.testing.expectEqualStrings("the request's images exceed 128 MB encoded", cx.message);
++}
++
+ test "HTTP limits: normalization refuses the fifth direct image before decoding its data URL" {
+     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+     defer arena.deinit();
 diff --git a/zig/src/server/video_sidecar.zig b/zig/src/server/video_sidecar.zig
 new file mode 100644
 index 00000000..cf230139

@@ -115,6 +115,8 @@ REASONING_EFFORT="${REASONING_EFFORT:-high}"
 DRAFTS="${DRAFTS:-1}"
 COMM_BACKEND="${COMM_BACKEND:-roce}"
 GRAPHS="${GRAPHS:-1}"
+# Optional host program limit per row or decode cache. Zero keeps every program.
+PROGRAMS_MAX="${PROGRAMS_MAX:-${TF_DSV41_PROGRAMS_MAX:-}}"
 KV_SPLIT="${KV_SPLIT:-0}"
 KV_SPLIT_COMPACT="${KV_SPLIT_COMPACT:-1}"
 KV_SPLIT_DEDUP="${KV_SPLIT_DEDUP:-1}"
@@ -127,7 +129,12 @@ GRAMMAR="${GRAMMAR:-1}"
 SESSIONS="${SESSIONS:-1}"
 SESSION_SLOTS="${SESSION_SLOTS:-1}"
 SESSION_RAM_MIB="${SESSION_RAM_MIB:-256}"
+# 0090: extra prompt snapshots at the system block and a rewind point (0 = off, 1 = on)
+SESSION_MARKS="${SESSION_MARKS:-0}"
 SESSION_DISK_GIB="${SESSION_DISK_GIB:-64}"
+PREFILL_PIECES="${PREFILL_PIECES:-1}"
+PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-512}"
+SSE_PACE="${SSE_PACE:-1}"
 ENGRAM_GATE="${ENGRAM_GATE:-1}"
 ENGRAM_WARM="${ENGRAM_WARM:-1}"
 ENGRAM_REAP_BATCH="${ENGRAM_REAP_BATCH:-1}"
@@ -226,6 +233,16 @@ VISION_MAX_ROWS="${VISION_MAX_ROWS:-40000}"
 VISION_CONTAINER="${VISION_CONTAINER:-dsv41-vision}"
 VISION_WAIT="${VISION_WAIT:-300}"
 SECCOMP_IO_URING="${SECCOMP_IO_URING:-1}"
+# spark-attic (https://github.com/bertholomus/spark-attic): lend unused GB10 display carveout to KV pool.
+#   auto : enable per rank where atticd is ready with free carveout memory (default)
+#   1    : require spark-attic on both ranks (fail fast if atticd is unavailable)
+#   0    : disable display carveout
+SPARK_ATTIC="${SPARK_ATTIC:-auto}"
+SPARK_ATTIC_SOCKET="${SPARK_ATTIC_SOCKET:-/run/spark-attic/attic.sock}"
+SPARK_ATTIC_KEY_FILE="${SPARK_ATTIC_KEY_FILE:-/etc/spark-attic/key}"
+SPARK_ATTIC_STATUS_FILE="${SPARK_ATTIC_STATUS_FILE:-/run/spark-attic/status.json}"
+SPARK_ATTIC_MIB="${SPARK_ATTIC_MIB:-auto}"
+SPARK_ATTIC_MAX_MIB="${SPARK_ATTIC_MAX_MIB:-2044}"
 FLOOR_GIB="${FLOOR_GIB:-3.5}"
 FLOOR_HARD_GIB="${FLOOR_HARD_GIB:-2.0}"
 SERVE_DIP_GIB="${SERVE_DIP_GIB:-2.0}"
@@ -302,9 +319,13 @@ dsv41_engine_env() {
     "TF_DSV41_SESSIONS=$SESSIONS"
     "TF_DSV41_SESSION_SLOTS=$SESSION_SLOTS"
     "TF_DSV41_SESSION_RAM_MIB=$SESSION_RAM_MIB"
+    "TF_DSV41_SESSION_MARKS=$SESSION_MARKS"
     "TF_DSV41_SESSION_DISK=/sessions"
     "TF_DSV41_SESSION_DISK_GIB=$SESSION_DISK_GIB"
     "TF_DSV41_SESSION_DISK_MIN=1024"
+    "TF_DSV41_PREFILL_PIECES=$PREFILL_PIECES"
+    "TF_DSV41_PREFILL_DECODE_ROWS=$PREFILL_DECODE_ROWS"
+    "TF_SSE_PACE=$SSE_PACE"
     "TF_DSV41_ENGRAM_GATE=$ENGRAM_GATE"
     "TF_DSV41_ENGRAM_WARM=$ENGRAM_WARM"
     "TF_DSV41_ENGRAM_REAP_BATCH=$ENGRAM_REAP_BATCH"
@@ -361,6 +382,7 @@ dsv41_engine_env() {
   [[ -z "${SERVE_DIP_GIB:-${TF_DSV41_SERVE_DIP_GIB:-}}" ]] || _out+=("TF_DSV41_SERVE_DIP_GIB=${SERVE_DIP_GIB:-$TF_DSV41_SERVE_DIP_GIB}")
   [[ -z "${GRAPH_FLOOR_GIB:-${TF_DSV41_GRAPH_FLOOR_GIB:-}}" ]] || _out+=("TF_DSV41_GRAPH_FLOOR_GIB=${GRAPH_FLOOR_GIB:-$TF_DSV41_GRAPH_FLOOR_GIB}")
   [[ -z "${GRAPHS_MAX:-${TF_DSV41_GRAPHS_MAX:-}}" ]] || _out+=("TF_DSV41_GRAPHS_MAX=${GRAPHS_MAX:-$TF_DSV41_GRAPHS_MAX}")
+  [[ -z "$PROGRAMS_MAX" ]] || _out+=("TF_DSV41_PROGRAMS_MAX=$PROGRAMS_MAX")
   _out+=(
     "TF_DSV41_STALL_EXIT_S=$STALL_EXIT_S"
     "TF_TP_MAILBOX_MAX_KB=1024"
@@ -493,10 +515,13 @@ model_fingerprint() {
 
 PREPARED_MARKER="$STATE_DIR/prepared"
 prepared_state() {
+  # A later substitution in the array would mask a failed checkpoint read.
+  local fingerprint
+  fingerprint=$(set -o pipefail; model_fingerprint) || return 1
   local f
   f=("engine=ashhart/TensorFold@${TF_REF:0:12}"
      "image=$(image_ident "$IMAGE")"
-     "model=$MODEL_DIR@$(model_fingerprint)"
+     "model=$MODEL_DIR@$fingerprint"
      "ablit=$ABLIT"
      "wmodel=$WORKER_MODEL_DIR"
      "engram=$ENGRAM_ID@$(engram_rev)"

@@ -1,0 +1,165 @@
+Subject: [PATCH] dsv41: 0084 bound full RoCE ring waits and surface TP failures
+
+Small posts can exhaust a send ring before reaching the byte limit.
+Use the existing completion deadline in both cases. Let the supervisor
+observe a failed TP2 transport even when CUDA cannot make progress,
+and treat a closed plan socket as fatal.
+
+---
+diff --git a/zig/src/fabric/tp/roce_inflight_test.zig b/zig/src/fabric/tp/roce_inflight_test.zig
+index f28c1832355f2cbf050460f1fbfa9effb5285012..466724b1beb1898fda66050c3d06df9d89a99bc4 100644
+--- a/zig/src/fabric/tp/roce_inflight_test.zig
++++ b/zig/src/fabric/tp/roce_inflight_test.zig
+@@ -26,6 +26,23 @@ test "chunked posts: the wire's own in-flight count and peak match the HCAs', an
+     try std.testing.expectEqual(@as(u64, 2 << 20), w.peak.load(.monotonic));
+ }
+
++test "small writes time out on a full send ring even below the byte cap" {
++    const region = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(4096), Roce.regionBytes(slot));
++    defer std.testing.allocator.free(region);
++    Fake.region = region;
++    Fake.slot_bytes = slot;
++    Fake.reset(1);
++    Halts.reset();
++    var hw: fake.Hw = .{};
++    var w = hw.wire(region);
++    Halts.install(&hw, &w); // no completions until the QP is halted
++    w.wait_ns = 0;
++    for (1..65) |seq| try w.post(@intCast(seq & 1), @intCast(seq), 16);
++    try std.testing.expect(w.inflight() < rv.max_inflight);
++    try std.testing.expectError(error.Completion, w.post(1, 65, 16));
++    try std.testing.expect(w.quiesce(std.time.ns_per_s));
++}
++
+ test "a failed transport: both QPs go to error before the first flush and every posted write is reaped" {
+     const region = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(4096), Roce.regionBytes(slot));
+     defer std.testing.allocator.free(region);
+diff --git a/zig/src/fabric/tp/roce_verbs.zig b/zig/src/fabric/tp/roce_verbs.zig
+index f60166a3ac5dc923c8de3b4539283f551f0dbfc0..52d16cc67560a58d3b3ca6b6a10bdd49f7bfb3f3 100644
+--- a/zig/src/fabric/tp/roce_verbs.zig
++++ b/zig/src/fabric/tp/roce_verbs.zig
+@@ -200,6 +200,7 @@ pub const VerbsWire = struct {
+     /// The most stripe bytes in flight at once (posted, not completed), for tests and reports.
+     peak: std.atomic.Value(u64) = .init(0),
+     completed: u64 = 0,
++    wait_ns: u64 = inflight_wait_ns,
+     /// Completions `quiesce` reaped, and those of them flushed (not sent: the QP was in error).
+     reaped: u64 = 0,
+     flushed: u64 = 0,
+@@ -385,7 +386,8 @@ pub const VerbsWire = struct {
+         while (w.inflight() + padded > max_inflight) try w.reapWait();
+         var seq_copy = seq;
+         for (w.hcas[0..active_hca], plan[0..active_hca], 0..) |*h, s, i| {
+-            while (h.outstanding >= ring_len) try w.reapHca(h);
++            // Small writes can fill one send ring well below the byte cap.
++            while (h.outstanding >= ring_len) try w.reapWait();
+             var flag_sge: abi.Sge = .{ .addr = @intFromPtr(&seq_copy), .length = 4, .lkey = 0 };
+             var flag_wr: abi.SendWr = .{ .wr_id = seq, .sg_list = @ptrCast(&flag_sge), .num_sge = 1, .opcode = abi.wr_rdma_write, .send_flags = abi.send_signaled | abi.send_inline, .remote_addr = w.peer_region + s.flag, .rkey = w.peer_rkey[i] };
+             var data_sge: abi.Sge = .{ .addr = @intFromPtr(w.region.ptr) + s.local, .length = s.len, .lkey = h.mr.lkey };
+@@ -441,7 +443,7 @@ pub const VerbsWire = struct {
+         const t0 = sock.nowNs();
+         while (w.completed == before) {
+             try w.reap();
+-            if (w.completed == before and sock.nowNs() - t0 > inflight_wait_ns) return error.Completion;
++            if (w.completed == before and sock.nowNs() - t0 >= w.wait_ns) return error.Completion;
+             std.atomic.spinLoopHint();
+         }
+     }
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -193,6 +193,7 @@ pub const Model = struct {
+         var inventory_group: cuda.tp_group.Group = .{ .lib = m.session.lib, .comm = m.session.nccl.comm, .rank = m.session.nccl.me, .world = m.session.nccl.size };
+         m.benchmark_group = try @import("core").benchmark_group.cuda(a, io, &m.ctx, &inventory_group, m.stream);
+         m.supervisor = .{ .io = io, .ctx = m, .healthy = @import("model_health.zig").context, .fail = @import("model_health.zig").failed, .progress = if (stall_ns > 0) &m.progress else null, .stall_ns = stall_ns };
++        if (m.session.fate != null and m.tcfg.world == 2) m.supervisor.?.session = &m.session;
+         m.supervisor.?.start() catch |err| {
+             m.session.bootFailed(err);
+             return err;
+diff --git a/zig/src/families/deepseek_v41/lockstep.zig b/zig/src/families/deepseek_v41/lockstep.zig
+index e5289c0b3e1a62d8f48881dd7cd5fe5958e0fc84..5c240160cadf89fa0d37927955786d214b13d27a 100644
+--- a/zig/src/families/deepseek_v41/lockstep.zig
++++ b/zig/src/families/deepseek_v41/lockstep.zig
+@@ -12,7 +12,7 @@ pub const Agree = struct {
+ };
+
+ /// Faults no request recovers from: the transport (tp.collective.Error), the device (cuda's driver errors), memory.
+-const fatal = [_][]const u8{ "Aborted", "PeerFailed", "Timeout", "BackendFailed", "CudaFailed", "CudaContextLost", "OutOfDeviceMemory", "DriverUnavailable", "MissingSymbol", "OutOfMemory" };
++const fatal = [_][]const u8{ "Aborted", "PeerClosed", "PeerFailed", "Timeout", "BackendFailed", "CudaFailed", "CudaContextLost", "OutOfDeviceMemory", "DriverUnavailable", "MissingSymbol", "OutOfMemory" };
+
+ pub fn isFatal(err: anyerror) bool {
+     for (fatal) |name| if (std.mem.eql(u8, @errorName(err), name)) return true;
+@@ -104,5 +104,6 @@ test "lockstep: rank 0's failed request is not done on two or three ranks, and t
+         }
+         try std.testing.expectEqual(@as(?anyerror, error.PeerFailed), errs[w - 1]);
+     }
++    try std.testing.expectError(error.PeerClosed, agreed(null, error.PeerClosed, "plan send", 0));
+     try std.testing.expect(isFatal(error.CudaFailed) and !isFatal(error.NotInRam) and !isFatal(error.PoolExhausted));
+ }
+diff --git a/zig/src/families/deepseek_v41/model_health.zig b/zig/src/families/deepseek_v41/model_health.zig
+--- a/zig/src/families/deepseek_v41/model_health.zig
++++ b/zig/src/families/deepseek_v41/model_health.zig
+@@ -14,7 +14,14 @@ pub fn context(ctx: *anyopaque) bool {
+ }
+ pub fn failed(ctx: *anyopaque, err: anyerror) void {
+     const m: *Model = @ptrCast(@alignCast(ctx));
+-    if (m.session.fate) |*f| f.fatal(if (err == error.CudaContextLost) "CUDA context" else if (err == error.StalledRound) "round progress" else if (err == error.StopRequested) "a stop signal (SIGTERM or SIGINT)" else "execution", err);
++    if (m.session.fate) |*f| f.fatal(switch (err) {
++        error.CudaContextLost => "CUDA context",
++        error.StalledRound => "round progress",
++        error.StopRequested => "a stop signal (SIGTERM or SIGINT)",
++        error.PeerClosed => "TP plan socket",
++        error.RoceTransportFailed => "RoCE transport",
++        else => "execution",
++    }, err);
+     std.c._exit(70);
+ }
+
+diff --git a/zig/src/families/deepseek_v41/model_supervisor.zig b/zig/src/families/deepseek_v41/model_supervisor.zig
+--- a/zig/src/families/deepseek_v41/model_supervisor.zig
++++ b/zig/src/families/deepseek_v41/model_supervisor.zig
+@@ -26,6 +26,7 @@ pub const Supervisor = struct {
+     healthy: *const fn (*anyopaque) bool,
+     fail: *const fn (*anyopaque, anyerror) void,
+     progress: ?*@import("round_progress.zig").Progress = null,
++    session: ?*const @import("tp").Session = null,
+     stall_ns: u64 = 0,
+     /// The stop flag the poll reads (tests pass their own).
+     signal: *const std.atomic.Value(bool) = &stop_signal,
+@@ -58,6 +59,10 @@ pub const Supervisor = struct {
+         const code = s.pending.load(.acquire);
+         if (code != 0) return @errorFromInt(code);
+         if (s.signal.load(.acquire)) return error.StopRequested;
++        // Read only host-side atomic flags. A blocked CUDA stream cannot run comm.check().
++        if (s.session) |session| {
++            if (session.roce) |r| if (r.failed()) return error.RoceTransportFailed;
++        }
+         if (!s.healthy(s.ctx)) return error.CudaContextLost;
+         const progress = s.progress orelse return null;
+         const phase = progress.stalled(s.stall_ns) orelse return null;
+diff --git a/zig/src/families/deepseek_v41/model_supervisor_test.zig b/zig/src/families/deepseek_v41/model_supervisor_test.zig
+--- a/zig/src/families/deepseek_v41/model_supervisor_test.zig
++++ b/zig/src/families/deepseek_v41/model_supervisor_test.zig
+@@ -159,6 +159,22 @@ test "model supervisor: a healthy idle owner stops and joins without firing" {
+     try t.expectEqual(@as(u32, 0), c.calls.load(.acquire));
+ }
+
++test "model supervisor: RoCE failure reaches fail-fast without a CUDA completion or HTTP poll" {
++    var r: tp.roce.Roce = undefined;
++    r.aborted = .init(true);
++    var session: tp.Session = undefined;
++    session.roce = &r;
++    session.fate = null;
++    var c: Case = .{};
++    var s = c.supervisor();
++    s.session = &session;
++    try s.start();
++    defer s.stop();
++    try wait(&c);
++    try t.expectEqual(error.RoceTransportFailed, c.failure.?);
++    try t.expect(s.failed.load(.acquire));
++}
++
+ test "model supervisor: stalled owned work exits without health polling while healthy idle work stays alive" {
+     var c: Case = .{};
+     var p: @import("round_progress.zig").Progress = .{ .io = t.io };

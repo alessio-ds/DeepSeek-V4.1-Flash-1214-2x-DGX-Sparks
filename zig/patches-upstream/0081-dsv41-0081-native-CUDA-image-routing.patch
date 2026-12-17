@@ -1,0 +1,511 @@
+Subject: [PATCH] dsv41: 0081 apply native image routing on both CUDA ranks
+
+0074 injects the image embeddings and supplies the CUDA kernels. Enable
+the Engram keep mask and the visual MoE bias before planning buffers.
+Load the backbone bias on both ranks and distinguish prepared weights.
+
+Agree on the effective settings at startup. Require native prefill and
+keep image segments out of programs built with text-only options.
+Exercise the startup path, schema, emitted routes and protocol on host.
+
+---
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -230,7 +230,16 @@ pub const Model = struct {
+         const world: u32 = @intCast(comm.world());
+         var load_cache = @import("core").checkpoint.cache.Load.begin(io, world > 1);
+         defer load_cache.deinit();
+-        try @import("session_protocol.zig").preflight(&m.session.plan);
++        const protocol = @import("session_protocol.zig");
++        try protocol.preflight(&m.session.plan);
++        // the image settings pick the bias tensors each rank loads and the prefill programs both ranks enter
++        const vision = try @import("image_opts.zig").fromEnv();
++        protocol.agree(&m.session.plan, protocol.imageWire(vision.images, vision.bias)) catch |err| {
++            std.log.err("session preflight failed ({s}): TF_DSV41_IMAGES and TF_DSV41_BIAS_VL must be the same on both ranks", .{@errorName(err)});
++            return err;
++        };
++        if (vision.images and !cuda_stage.isStaged(o))
++            try @import("image_opts.zig").admitPrefill(o.own_prefill);
+         var so = try sg.optionsFromEnv();
+         if (o.stage_rank != null) so.enabled = false;
+         // rank 0's --prompt-cache-gib (or variable) on every rank: one resident limit, the same evictions
+@@ -256,7 +265,7 @@ pub const Model = struct {
+         }; // no weights check reads the digests here (load.zig)
+         if (engram_wkv_shard and m.tcfg.rank == 0) std.log.info("engram wkv: output-column sharded across {d} ranks (TF_DSV41_ENGRAM_WKV_SHARD=1)", .{world});
+         // TF_DSV41_PREPARED (prepared.zig): each layer's host images read back instead of rebuilt from the pack
+-        var cache = if (cuda_stage.isStaged(o)) null else try prepared.Cache.fromEnv(gpa, io, &m.pack, try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts));
++        var cache = if (cuda_stage.isStaged(o)) null else try prepared.Cache.fromEnv(gpa, io, &m.pack, try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts, vision.bias));
+         defer if (cache) |*c| c.deinit();
+         var t_build: i96 = 0;
+         var t_upload: i96 = 0;
+diff --git a/zig/src/families/deepseek_v41/cuda_stage.zig b/zig/src/families/deepseek_v41/cuda_stage.zig
+--- a/zig/src/families/deepseek_v41/cuda_stage.zig
++++ b/zig/src/families/deepseek_v41/cuda_stage.zig
+@@ -46,7 +46,16 @@ pub fn backboneLayers(a: std.mem.Allocator, cfg: *const Config, o: anytype) ![]c
+ pub fn buildPlan(gpa: std.mem.Allocator, cfg: *const Config, pack: *const Pack, rank: u32, world: u32, blocks: []const u32, o: anytype, float_linear: bool) !plan.Plan {
+     if (o.stage_rank) |which| return plan.buildStage(gpa, cfg, pack, which);
+     if (o.front_stage) return plan.buildFrontTp(gpa, cfg, pack, rank, world, float_linear);
+-    return plan.build(gpa, cfg, pack, .{ .rank = rank, .world = world, .blocks = blocks, .top = true, .dspark = o.drafts, .float_linear = float_linear });
++    const vision = try @import("image_opts.zig").fromEnv();
++    return plan.build(gpa, cfg, pack, .{
++        .rank = rank,
++        .world = world,
++        .blocks = blocks,
++        .top = true,
++        .dspark = o.drafts,
++        .float_linear = float_linear,
++        .image_bias = vision.bias,
++    });
+ }
+
+ pub fn configureForward(f: anytype, backbone: []const u32, o: anytype) void {
+diff --git a/zig/src/families/deepseek_v41/env_startup_test.zig b/zig/src/families/deepseek_v41/env_startup_test.zig
+index 7fc1d918f9c910952b76e42a30ebae29893c85c8..982963f7b5d302114ea093b43956b7d9a44519ff 100644
+--- a/zig/src/families/deepseek_v41/env_startup_test.zig
++++ b/zig/src/families/deepseek_v41/env_startup_test.zig
+@@ -278,6 +278,36 @@ test "DeepSeek strict env: context, slots, pool and layers read blank as unset a
+     try t.expectError(error.InvalidEnvironment, model.layersEnv(t.allocator));
+ }
+
++test "DeepSeek strict env: native CUDA loads the whole vision bias on both ranks for backbone layers only" {
++    const cfg = @import("config.zig").tiny();
++    const a = t.allocator;
++    const header = try @import("host_test.zig").tinyPack(a, &cfg, "", "mtp.0.ffn.gate.bias_vl");
++    defer a.free(header);
++    var pack = @import("pack.zig").Pack.init(a);
++    defer pack.deinit();
++    try pack.addHeader("model.safetensors", header, std.math.maxInt(u32));
++    try t.expectEqual(@as(c_int, 0), env.setenv("TF_DSV41_BIAS_VL", "1", 1));
++    defer _ = env.unsetenv("TF_DSV41_BIAS_VL");
++    defer _ = env.unsetenv("TF_DSV41_IMAGES");
++    for ([_]bool{ true, false }) |enabled| {
++        try t.expectEqual(@as(c_int, 0), env.setenv("TF_DSV41_IMAGES", if (enabled) "native" else "0", 1));
++        for ([_]u32{ 0, 1 }) |rank| {
++            var pl = try @import("cuda_stage.zig").buildPlan(a, &cfg, &pack, rank, 2, &.{ 1, cfg.layers }, model.Options{}, false);
++            defer pl.deinit();
++            var schema: @import("named.zig").Builder = .{ .gpa = a, .io = t.io, .pack = &pack, .metadata_only = true };
++            defer schema.deinit();
++            try schema.all(&pl, cfg.o_groups);
++            try t.expect(schema.find("L1.moe.bias") != null);
++            const bias = schema.find("L1.moe.bias_vl");
++            try t.expectEqual(enabled, bias != null);
++            if (bias) |got| {
++                try t.expect(got.kind == .f32 and got.rank == 1);
++                try t.expectEqual(@as(usize, cfg.expertsOf(1).count), got.shape[0]);
++            }
++        }
++    }
++}
++
+ test "DeepSeek strict env: actual rows-cap reader accepts all existing buckets" {
+     const batch = @import("batch.zig");
+     const name = "TF_DSV41_ROWS_CAP";
+diff --git a/zig/src/families/deepseek_v41/forward_prefill.zig b/zig/src/families/deepseek_v41/forward_prefill.zig
+index 0a087a312aa028f06bb5e2cce945987037e2ce9e..f7fd1df46bfc653caa1557585619b370243d27ab 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill.zig
+@@ -170,7 +170,8 @@ pub fn planPrograms(f: *Forward, p: *buffers.Plan, rows: u32, layers: []const u3
+     var ra = std.heap.ArenaAllocator.init(f.gpa);
+     defer ra.deinit();
+     const replay = state(f).mode == .replay;
+-    const runs = try block_prefill.planRuns(ra.allocator(), f.cfg, f.widths, image_opts.planOptions(f), if (replay) try encoderLayers(f, layers) else layers, if (replay) try decoderLayers(f, layers) else null, rows, if (replay) .encoder else .whole);
++    // A split image segment runs alone. Passing its image_rows = -1 here would skip the text runs' buffers.
++    const runs = try block_prefill.planRuns(ra.allocator(), f.cfg, f.widths, f.opts, if (replay) try encoderLayers(f, layers) else layers, if (replay) try decoderLayers(f, layers) else null, rows, if (replay) .encoder else .whole);
+     for (runs.items) |cs| try p.add(cs);
+     try @import("index_scratch.zig").plan(p, rows, image_opts.planOptions(f), f.cfg, "");
+ }
+@@ -347,6 +348,8 @@ fn segmentPair(f: *Forward, ia: []const u32, ib: []const u32) !bool {
+     // under TF_DSV41_PF_4K a micro-batch past the forward's rows is a 4K one (both in the workspace: wsPair)
+     const big = st.k4 and @max(na, nb) > f.opts.prefill_rows;
+     const o0 = image_opts.segmentOptions(f, ia.ptr[0 .. na + nb]);
++    // a pair runs on the base options' programs: an image keep or split would not reach stream B (one segment at a time)
++    if (!image_opts.textOnly(o0)) return false;
+     const o = if (big) k4Options(o0) else o0;
+     const plain = block_prefill.emitTbo(a, f.cfg, f.widths, o, layers, na, nb, @intCast(start)) catch |e| switch (e) {
+         error.Unsupported => return false,
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_finish.zig b/zig/src/families/deepseek_v41/forward_prefill_finish.zig
+index fee6b3c51486c678b187df496d2cdef5a6e1a631..da7051079b37dab358732d65f8b2178a697f7e66 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_finish.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_finish.zig
+@@ -45,7 +45,7 @@ pub fn promptMulti(f: *Forward, segs: []const MultiSeg) !void {
+         @memcpy(t.ids[0..t.len], f.slot.tail[0..t.len]);
+         try all.appendSlice(a, sg.ids);
+     }
+-    if (image_opts.segmentOptions(f, all.items).image_rows != 0) return error.Unsupported;
++    if (!image_opts.textOnly(image_opts.segmentOptions(f, all.items))) return error.Unsupported;
+     const cs = try block_prefill.emitMulti(a, f.cfg, f.widths, f.opts, layers, spans, if (replay) .encoder else .whole);
+     try ready(f);
+     // the pages of every segment's positions, before any launch (each on its slot's table)
+@@ -92,7 +92,7 @@ pub fn runnable(f: *Forward, segs: []const MultiSeg) !bool {
+         sp.* = .{ .slot = sg.slot, .start = @intCast(sg.start), .n = @intCast(sg.ids.len) };
+         try all.appendSlice(a, sg.ids);
+     }
+-    if (image_opts.segmentOptions(f, all.items).image_rows != 0) return false;
++    if (!image_opts.textOnly(image_opts.segmentOptions(f, all.items))) return false;
+     _ = block_prefill.emitMulti(a, f.cfg, f.widths, f.opts, layers, spans, if (replay) .encoder else .whole) catch |e| switch (e) {
+         error.Unsupported => return false,
+         else => return e,
+@@ -114,7 +114,7 @@ pub fn replayRunnable(f: *Forward, segs: []const MultiSeg) !bool {
+         sp.* = .{ .slot = sg.slot, .start = @intCast(sg.start), .n = @intCast(sg.ids.len) };
+         try all.appendSlice(a, sg.ids);
+     }
+-    if (image_opts.segmentOptions(f, all.items).image_rows != 0) return false;
++    if (!image_opts.textOnly(image_opts.segmentOptions(f, all.items))) return false;
+     _ = block_prefill.emitMulti(a, f.cfg, f.widths, f.opts, try decoderLayers(f, try f.backbone(a)), spans, .decoder) catch |e| switch (e) {
+         error.Unsupported => return false,
+         else => return e,
+diff --git a/zig/src/families/deepseek_v41/image_opts.zig b/zig/src/families/deepseek_v41/image_opts.zig
+index f325d920cb3cac3ababac8a31881c1904a78d6a4..c3b04b08409d759414b73f01cd86bd9201f1d65a 100644
+--- a/zig/src/families/deepseek_v41/image_opts.zig
++++ b/zig/src/families/deepseek_v41/image_opts.zig
+@@ -6,6 +6,12 @@ const Forward = @import("forward.zig").Forward;
+ /// The first virtual id of an image position; text ids sit below it.
+ pub const VBASE: u32 = 1 << 24;
+
++/// Both ranks need the same image settings for checkpoint loading and prefill, even though only rank 0 has the rows.
++pub fn fromEnv() !struct { images: bool, bias: bool } {
++    const images = try @import("sys").environment.read(u64, "TF_DSV41_IMAGES", 0) == 1;
++    return .{ .images = images, .bias = images and try @import("env_validate.zig").imageBiasEnv() };
++}
++
+ pub fn isVid(t: u32) bool {
+     return t >= VBASE;
+ }
+@@ -46,6 +52,32 @@ pub fn segmentOptions(f: *const Forward, ids: []const u32) block.Options {
+     return segmentWith(f.opts, f.images, f.image_bias, ids);
+ }
+
++/// Whether a run built from the forward's base options (several slots' segments, a two-stream pair) may take a segment
++/// with these options: only a text one, since such runs neither keep image rows out of Engram nor split their MoE.
++pub fn textOnly(o: block.Options) bool {
++    return o.image_rows == 0 and !o.image_keep;
++}
++
++/// TF_DSV41_IMAGES=native needs the native prefill (TF_DSV41_OWN_PREFILL=1); TF_DSV41_PREFILL_PIECES=1 is supported
++/// via per-slot vision buffers in target.zig (0077), while batched pieces/replays skip vision slots.
++pub fn admitPrefill(own_prefill: bool) !void {
++    if (own_prefill) return;
++    if (!@import("builtin").is_test)
++        std.log.scoped(.dsv41).err("TF_DSV41_IMAGES=native needs TF_DSV41_OWN_PREFILL=1 (own prefill {})", .{own_prefill});
++    return error.InvalidEnvironment;
++}
++
++test "image options: only text segments take the base-option runs; images need the native prefill" {
++    const vid = VBASE + 3;
++    const o: block.Options = .{};
++    try std.testing.expect(textOnly(segmentWith(o, true, true, &.{ 1, 2 })));
++    try std.testing.expect(textOnly(segmentWith(o, false, false, &.{ 1, vid })));
++    try std.testing.expect(!textOnly(segmentWith(o, true, true, &.{ 1, vid })));
++    try std.testing.expect(!textOnly(segmentWith(o, true, false, &.{ 1, vid }))); // keep without the image bias
++    try admitPrefill(true);
++    try std.testing.expectError(error.InvalidEnvironment, admitPrefill(false));
++}
++
+ test "image options: text segments keep the forward's options, image ones the keep step and their rows" {
+     const vid = VBASE + 7;
+     try std.testing.expect(!hasImage(&.{ 1, 2, VBASE - 1 }));
+diff --git a/zig/src/families/deepseek_v41/multi_test.zig b/zig/src/families/deepseek_v41/multi_test.zig
+index cb5ce9df35f14c865e7bfe773d2823457e99f886..d0d1675020238a220441996eb8c86cdc7fde0af0 100644
+--- a/zig/src/families/deepseek_v41/multi_test.zig
++++ b/zig/src/families/deepseek_v41/multi_test.zig
+@@ -93,6 +93,60 @@ fn layersOf(cfg: *const Config, l: *Layers) !void {
+     l.dec = l.all[d..];
+ }
+
++test "DeepSeek strict env: native prefill masks both images and routes the separator as text on each rank" {
++    const env = @import("sys").env;
++    const images = @import("image_opts.zig");
++    const pf = @import("forward_prefill.zig");
++    try testing.expectEqual(@as(c_int, 0), env.setenv("TF_DSV41_IMAGES", "native", 1));
++    defer _ = env.unsetenv("TF_DSV41_IMAGES");
++    try testing.expectEqual(@as(c_int, 0), env.setenv("TF_DSV41_BIAS_VL", "1", 1));
++    defer _ = env.unsetenv("TF_DSV41_BIAS_VL");
++    try testing.expectEqual(@as(c_int, 0), env.setenv("TF_DSV41_BRANCHES", "0", 1));
++    defer _ = env.unsetenv("TF_DSV41_BRANCHES");
++    _ = env.unsetenv("TF_DSV41_LAYER_HASH");
++    // BRANCHES=0 above: an exported two-stream knob would refuse the forward's options (BadKnob), not test the fix
++    _ = env.unsetenv("TF_DSV41_PF_TBO");
++    _ = env.unsetenv("TF_DSV41_PF_OVERLAP");
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: Config = .{};
++    const w = try widths(a);
++    // Two 13x13 grids including their delimiters, one separator token and text on either side.
++    var ids: [393]u32 = @splat(7);
++    for (0..184) |i| {
++        ids[2 + i] = images.VBASE + @as(u32, @intCast(i));
++        ids[187 + i] = images.VBASE + 184 + @as(u32, @intCast(i));
++    }
++    for ([_]u32{ 0, 1 }) |rank| {
++        var base = options();
++        base.rank = rank;
++        var f = @import("forward.zig").Forward.init(a, &cfg, &w, base, undefined, undefined);
++        var state: pf.State = .{};
++        f.prefill_state = &state;
++        try @import("serve_knobs_apply.zig").apply(&f, a, testing.io, rank);
++        const seg = images.segmentOptions(&f, &ids);
++        try testing.expect(seg.image_keep);
++        try testing.expectEqual(@as(i64, 368), seg.image_rows);
++        try testing.expectEqual(f.opts, images.segmentOptions(&f, &.{ 7, 8, 9 }));
++        var plan: buffers.Plan = .{ .a = a };
++        try pf.planPrograms(&f, &plan, 512, &.{ 0, 1 });
++        try testing.expect(plan.sizes.contains("w.engram.keep") and plan.sizes.contains("w.mpos64"));
++        try testing.expect(plan.weights.contains("L1.moe.bias_vl"));
++        const cs = try bp.emitPrefill(a, &cfg, &w, seg, &.{1}, ids.len, 0, false);
++        var routes: usize = 0;
++        var masked = false;
++        for (cs) |c| {
++            if (std.mem.eql(u8, c.name, "_fuse_dec")) masked = named(c, "HAS_KEEP").?.b;
++            if (!std.mem.eql(u8, c.name, "tf_dsv41_router_gemv_v2.route")) continue;
++            try testing.expectEqualStrings(if (routes == 0) "L1.moe.bias_vl" else "L1.moe.bias", c.args[2].arg.t.role.weight);
++            try testing.expectEqual(@as(i64, if (routes == 0) 368 else 25), c.args[0].arg.t.shape[0]);
++            routes += 1;
++        }
++        try testing.expect(masked and routes == 2);
++    }
++}
++
+ test "a one-segment run is the one-segment program (full mode without the head, and CED's encoder pass)" {
+     var arena = std.heap.ArenaAllocator.init(testing.allocator);
+     defer arena.deinit();
+diff --git a/zig/src/families/deepseek_v41/named.zig b/zig/src/families/deepseek_v41/named.zig
+index 92c2f640d4d04e39a46c5cdf37cadaadcb008640..810548534e9232929013b246a67472b50878a767 100644
+--- a/zig/src/families/deepseek_v41/named.zig
++++ b/zig/src/families/deepseek_v41/named.zig
+@@ -73,6 +73,7 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
+     .{ "engram.wkv.weight", Rule{ .name = "engram.wkv.plain", .out = .f32_via_bf16 } },
+     .{ "ffn.gate.weight", Rule{ .name = "moe.gate", .out = .bf16 } },
+     .{ "ffn.gate.bias", Rule{ .name = "moe.bias", .out = .f32 } },
++    .{ "ffn.gate.bias_vl", Rule{ .name = "moe.bias_vl", .out = .f32 } },
+     .{ "engram.q_weight", Rule{ .name = "engram.qk", .out = .qk } },
+     .{ "engram.k_weight", Rule{ .name = "engram.qk", .out = .qk } },
+ });
+diff --git a/zig/src/families/deepseek_v41/names.zig b/zig/src/families/deepseek_v41/names.zig
+index ed0fadd2d11a1c3d0cf4d1114f9507028d7576bd..e94341ac85469accab3ca0ab2eb94468ee811093 100644
+--- a/zig/src/families/deepseek_v41/names.zig
++++ b/zig/src/families/deepseek_v41/names.zig
+@@ -192,10 +192,14 @@ pub const NativeSpec = struct {
+     }
+ };
+
+-pub const Natives = List(NativeSpec, 24);
++pub const Natives = List(NativeSpec, 25);
+
+ /// A block's native tensors: norms, mHC mixers, the sink, compressor / indexer pieces, the router, Engram's q.k.
+ pub fn blockNatives(c: *const Config, layer: u32) !Natives {
++    return blockNativesWithBias(c, layer, false);
++}
++
++pub fn blockNativesWithBias(c: *const Config, layer: u32, image_bias: bool) !Natives {
+     var n: Natives = .{};
+     const hc = c.hc_mult;
+     const mix = (2 + hc) * hc; // pre (hc), post (hc) and the hc x hc residual mix
+@@ -219,6 +223,7 @@ pub fn blockNatives(c: *const Config, layer: u32) !Natives {
+     const ex = c.expertsOf(layer);
+     try n.push(.m("ffn.gate.weight", .half, ex.count, c.hidden));
+     try n.push(.v("ffn.gate.bias", .bias, ex.count));
++    if (image_bias and c.isBackbone(layer)) try n.push(.v("ffn.gate.bias_vl", .bias, ex.count));
+     if (c.isEngram(layer)) {
+         try n.push(.m("engram.q_weight", .param, hc, c.hidden));
+         try n.push(.m("engram.k_weight", .param, hc, c.hidden));
+diff --git a/zig/src/families/deepseek_v41/plan.zig b/zig/src/families/deepseek_v41/plan.zig
+index 3fc35af6ea11c2722a7d3f46cefd7e997e98ab56..5d0dee10d3c5e893a954060ee657c85ace94e95c 100644
+--- a/zig/src/families/deepseek_v41/plan.zig
++++ b/zig/src/families/deepseek_v41/plan.zig
+@@ -182,6 +182,8 @@ pub const Options = struct {
+     dspark: bool = false,
+     /// TF_DSV41_FLOAT_LINEAR: a backbone projection the pack keeps as a float matrix alone is a native, not a group
+     float_linear: bool = false,
++    /// Native image prefill routes backbone rows with a separate, replicated router bias.
++    image_bias: bool = false,
+ };
+
+ pub const Builder = struct {
+@@ -282,7 +284,7 @@ pub const Builder = struct {
+         const block = try b.dupe(try names.blockPrefix(b.c, index, &pb));
+         const has_shared = b.pack.has(try std.fmt.bufPrint(&b.buf, "{s}.ffn.shared_experts.w1.trellis", .{block}));
+         const specs = try names.blockGroups(b.c, index, b.o.rank, b.o.world, has_shared);
+-        var nspecs = try names.blockNatives(b.c, index);
++        var nspecs = try names.blockNativesWithBias(b.c, index, b.o.image_bias);
+         var kept: std.ArrayList(GroupPlan) = try .initCapacity(b.a, specs.len);
+         for (specs.items()) |s| {
+             var nb: [128]u8 = undefined;
+diff --git a/zig/src/families/deepseek_v41/plan_release.zig b/zig/src/families/deepseek_v41/plan_release.zig
+index 828e3ca4ff83216105529fd5543ce5c7d2541acf..0e058cf2900c9a7a4d9ca8733b397596f91d411e 100644
+--- a/zig/src/families/deepseek_v41/plan_release.zig
++++ b/zig/src/families/deepseek_v41/plan_release.zig
+@@ -144,7 +144,7 @@ pub fn layer(b: *Builder, index: u32) !plan.LayerPlan {
+             },
+         }
+     }
+-    const nspecs = try names.blockNatives(b.c, index);
++    const nspecs = try names.blockNativesWithBias(b.c, index, b.o.image_bias);
+     const natives = try b.a.alloc(plan.NativePlan, nspecs.len);
+     for (nspecs.items(), natives) |s, *v| {
+         var nb: [128]u8 = undefined;
+diff --git a/zig/src/families/deepseek_v41/prepared.zig b/zig/src/families/deepseek_v41/prepared.zig
+index 814a71bd4854e5c8f11a89d5ef5d79f494dbb029..d60616ad56fedfee9a51053f778b809e591062bc 100644
+--- a/zig/src/families/deepseek_v41/prepared.zig
++++ b/zig/src/families/deepseek_v41/prepared.zig
+@@ -21,21 +21,23 @@ pub const Key = struct {
+     format: @import("config.zig").Format = .exl3,
+     /// the release's resolved cuts (release_shard.zig over the mesh): a slice that moves at the same shape is a new key
+     cuts: ?@import("release_shard.zig").Cuts = null,
++    /// TF_DSV41_BIAS_VL under TF_DSV41_IMAGES=native: every backbone layer also holds moe.bias_vl (one more tensor)
++    image_bias: bool = false,
+ };
+
+ /// The key of rank `rank` of `world`: the checkpoint's format and, for the release, its cuts on the mesh.
+-pub fn keyFor(c: *const @import("config.zig").Config, rank: u32, world: u32, blocks: []const u32, dspark: bool) !Key {
++pub fn keyFor(c: *const @import("config.zig").Config, rank: u32, world: u32, blocks: []const u32, dspark: bool, image_bias: bool) !Key {
+     const cuts = if (c.format == .release_fp8) try @import("release_shard.zig").Cuts.of(c, rank, world) else null;
+-    return .{ .rank = rank, .world = world, .o_groups = c.o_groups, .blocks = blocks, .dspark = dspark, .format = c.format, .cuts = cuts };
++    return .{ .rank = rank, .world = world, .o_groups = c.o_groups, .blocks = blocks, .dspark = dspark, .format = c.format, .cuts = cuts, .image_bias = image_bias };
+ }
+
+ test "a serving key carries the release format and its rank's cuts; EXL3 keys keep the defaults" {
+     var c: @import("config.zig").Config = .{};
+-    const exl3 = try keyFor(&c, 1, 4, &.{ 0, 1 }, false);
++    const exl3 = try keyFor(&c, 1, 4, &.{ 0, 1 }, false, false);
+     try std.testing.expectEqual(@import("config.zig").Format.exl3, exl3.format);
+     try std.testing.expect(exl3.cuts == null);
+     c.format = .release_fp8;
+-    const rel = try keyFor(&c, 1, 4, &.{ 0, 1 }, false);
++    const rel = try keyFor(&c, 1, 4, &.{ 0, 1 }, false, false);
+     try std.testing.expectEqual(@import("config.zig").Format.release_fp8, rel.format);
+     try std.testing.expectEqualDeep(try @import("release_shard.zig").Cuts.of(&c, 1, 4), rel.cuts.?);
+ }
+@@ -76,6 +78,8 @@ pub const Cache = struct {
+         // the mesh's split is outside `sources` too, so a release key holds its resolved ranges
+         if (key.cuts) |c| for ([_]@import("partition.zig").Share{ c.groups, c.width, c.ids, c.vocab }) |r|
+             h.update(std.mem.asBytes(&[_]u32{ r.lo, r.len }));
++        // only when on, so the folders of text-only keys keep their names
++        if (key.image_bias) h.update("image_bias");
+         var d: [32]u8 = undefined;
+         h.final(&d);
+         const hex = std.fmt.bytesToHex(d, .lower);
+@@ -504,3 +508,22 @@ test "prepared: a release key moves with its resolved cuts, even at the same sha
+     try std.testing.expect(!std.mem.eql(u8, roots[0], roots[1]));
+     try std.testing.expectEqualStrings(roots[0], roots[2]);
+ }
++
++test "prepared key: the image bias gets its own folder; a text-only key keeps its name" {
++    const a = std.testing.allocator;
++    const io = std.testing.io;
++    const digest: [32]u8 = @splat(3);
++    const base: Key = .{ .rank = 1, .world = 2, .o_groups = 8, .blocks = &.{ 0, 1 }, .dspark = false };
++    var with = base;
++    with.image_bias = true;
++    var off_explicit = base;
++    off_explicit.image_bias = false;
++    var c0 = try Cache.open(a, io, "/nonexistent-prepared", digest, base, false, false);
++    defer c0.deinit();
++    var c1 = try Cache.open(a, io, "/nonexistent-prepared", digest, with, false, false);
++    defer c1.deinit();
++    var c2 = try Cache.open(a, io, "/nonexistent-prepared", digest, off_explicit, false, false);
++    defer c2.deinit();
++    try std.testing.expect(!std.mem.eql(u8, c0.root, c1.root));
++    try std.testing.expectEqualStrings(c0.root, c2.root);
++}
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -28,6 +28,11 @@ const x3ldEpi = pk.x3ldEpi;
+
+ /// The knobs onto a forward before its buffer plan, on every rank; R1 is read where the forward is made (`r1`).
+ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
++    if (!@import("cuda_stage.zig").isStaged(f)) {
++        const vision = try @import("image_opts.zig").fromEnv();
++        f.images = vision.images;
++        f.image_bias = vision.bias;
++    }
+     try @import("layer_hash_forward.zig").attach(f, io, env("TF_DSV41_LAYER_HASH"), rank);
+     f.opts.kv_norm_store = try kvNormStore(&env);
+     f.opts.router_group_rot = try routerGroupRot(&env);
+diff --git a/zig/src/families/deepseek_v41/session_protocol.zig b/zig/src/families/deepseek_v41/session_protocol.zig
+--- a/zig/src/families/deepseek_v41/session_protocol.zig
++++ b/zig/src/families/deepseek_v41/session_protocol.zig
+@@ -2,7 +2,14 @@
+ const std = @import("std");
+ const tp = @import("tp");
+
+-pub const identity = [2]i64{ 0x4453563431534553, 3 };
++/// Reject older peers before either rank waits for the new image settings frame.
++pub const identity = [2]i64{ 0x4453563431534553, 5 };
++
++/// TF_DSV41_IMAGES / TF_DSV41_BIAS_VL as one boot frame ("DSV41IMG", bit 0 images, bit 1 the image bias): both decide
++/// the bias tensors a rank loads and the prefill programs both ranks enter, so a rank set otherwise must refuse to boot.
++pub fn imageWire(images: bool, bias: bool) [2]i64 {
++    return .{ 0x44535634314d4947, @as(i64, @intFromBool(images)) | @as(i64, @intFromBool(bias)) << 1 };
++}
+ const timeout_ns = 5 * std.time.ns_per_s;
+
+ pub fn preflight(plan: *tp.planlink.PlanLink) !void {
+@@ -17,7 +24,7 @@ fn recv(plan: *tp.planlink.PlanLink, peer: usize, words: []i64, deadline: u64) !
+     try tp.sock.recvExact(plan.fds[peer], std.mem.sliceAsBytes(words), deadline);
+ }
+
+-fn agree(plan: *tp.planlink.PlanLink, mine: [2]i64) !void {
++pub fn agree(plan: *tp.planlink.PlanLink, mine: [2]i64) !void {
+     if (plan.world == 0 or plan.rank >= plan.world or plan.world > tp.planlink.max_ranks)
+         return error.BadSessionProtocolRank;
+     if (plan.world == 1) return;
+@@ -91,3 +98,30 @@ test "session protocol: solo uses no sockets and invalid ranks fail before contr
+     plan.rank = 2;
+     try std.testing.expectError(error.BadSessionProtocolRank, preflight(&plan));
+ }
++
++test "session protocol: ranks with different image settings both refuse; the same settings agree" {
++    const t = std.testing;
++    try t.expect(!std.mem.eql(i64, &imageWire(true, true), &imageWire(true, false)));
++    try t.expect(!std.mem.eql(i64, &imageWire(true, false), &imageWire(false, false)));
++    for ([_][2]bool{ .{ true, true }, .{ true, false }, .{ false, false } }) |other| {
++        const listener = try tp.bootstrap.testListener();
++        defer tp.sock.close(listener.fd);
++        const deadline = tp.sock.nowNs() + timeout_ns;
++        const follower_fd = try tp.sock.connect("localhost", listener.port, deadline);
++        const root_fd = try tp.sock.accept(listener.fd, deadline);
++        var root_fds: [tp.planlink.max_ranks]tp.sock.Fd = @splat(-1);
++        var follower_fds = root_fds;
++        root_fds[1] = root_fd;
++        follower_fds[0] = follower_fd;
++        var root = tp.planlink.PlanLink.init(0, 2, root_fds);
++        defer root.close();
++        var follower = tp.planlink.PlanLink.init(1, 2, follower_fds);
++        defer follower.close();
++        var result: [2]?anyerror = .{ null, null };
++        const thread = try std.Thread.spawn(.{}, run, .{ &follower, imageWire(other[0], other[1]), &result[1] });
++        run(&root, imageWire(true, true), &result[0]);
++        thread.join();
++        const expected: ?anyerror = if (other[0] and other[1]) null else error.SessionProtocolMismatch;
++        for (result) |err| try t.expectEqual(expected, err);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index 4b0b6da9..e1f758c4 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -406,7 +406,12 @@ pub const GpuTarget = struct {
+     /// A round's pieces of several slots (TF_DSV41_PIECE_RUNS): their encoder passes in one run, then each snapshot.
+     fn pieces(p: *anyopaque, list: []const iface.Target.Piece) anyerror!void {
+         const t = self_(p);
+-        if (list.len > 1 and list.len <= 16 and pf.state(t.f).mode == .replay and t.f.pf_switch != null) {
++        var has_vision = false;
++        for (list) |q| if (q.slot < t.slot_vision.len and t.slot_vision[q.slot] != null) {
++            has_vision = true;
++            break;
++        };
++        if (!has_vision and list.len > 1 and list.len <= 16 and pf.state(t.f).mode == .replay and t.f.pf_switch != null) {
+             var segs: [16]pf.MultiSeg = undefined;
+             for (list, segs[0..list.len]) |q, *seg| {
+                 if (q.start >= q.end or q.end + 1 > q.ids.len) return error.NotAChain;
+@@ -546,6 +551,7 @@ pub const GpuTarget = struct {
+         var segs: [16]pf.MultiSeg = undefined;
+         var n: usize = 0;
+         for (list) |q| {
++            if (q.slot < t.slot_vision.len and t.slot_vision[q.slot] != null) continue;
+             if (q.ids.len < 2 or n == segs.len) continue;
+             const end: u64 = q.ids.len - 1;
+             const tl = ced.tailOf(end);

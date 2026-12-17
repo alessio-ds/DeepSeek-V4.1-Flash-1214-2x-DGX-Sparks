@@ -1,0 +1,15 @@
+Subject: [PATCH] dsv41: 0082 send the remaining frame budget to the video decoder
+
+The sidecar expects frame_budget at the top level. max_frames is
+a per-clip option, so the old field left the full budget available
+even after still images had used some of it.
+
+---
+diff --git a/zig/src/server/video_sidecar.zig b/zig/src/server/video_sidecar.zig
+--- a/zig/src/server/video_sidecar.zig
++++ b/zig/src/server/video_sidecar.zig
+@@ -152,3 +152,3 @@
+     try req_obj.put(cx.a, "videos", .{ .array = videos.items });
+-    try req_obj.put(cx.a, "max_frames", .{ .int = try std.fmt.allocPrint(cx.a, "{d}", .{budget}) });
++    try req_obj.put(cx.a, "frame_budget", try json.intValue(cx.a, budget));
+     const req_bytes = json.stringify(cx.a, .{ .object = req_obj }, .{ .ascii = false }) catch return error.OutOfMemory;
