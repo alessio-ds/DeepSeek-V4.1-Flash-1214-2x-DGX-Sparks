@@ -1,17 +1,17 @@
-<h1 align="center">DeepSeek-V4.1-Flash-1214 EXL3 on 2x DGX Sparks</h1>
+<h1 align="center">DeepSeek-V4.1-Flash-1214 Abliterated EXL3 on 2x DGX Sparks</h1>
 
 <p align="center">
   <img src=".github/hero.webp" alt="DeepSeek-V4.1-Flash-1214 EXL3 on 2x DGX Sparks" width="100%" />
 </p>
 
 <p align="center">
-  <sub>by <a href="https://x.com/MiaAI_lab">Mia's AI Lab</a></sub>
+  <sub>by <a href="https://x.com/MiaAI_lab">Mia's AI Lab</a> · abliterated community fork maintained by <a href="https://github.com/alessio-ds">alessio-ds</a></sub>
   <br><br>
   <a href="https://github.com/sponsors/MiaAI-Lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Sponsor%20me%20on%20GitHub-181717?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor me on GitHub" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
   <a href="https://x.com/MiaAI_lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Follow%20me%20on%20X-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow Mia on X" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
 </p>
 
-Serve **DeepSeek-V4.1-Flash** (`EXL3 1.7.1`, `mul1` codebook, `2.92 bpw`) on two NVIDIA DGX Sparks (GB10 `sm_121`, 128 GB unified memory each, linked via dual-rail 200 GbE ConnectX-7 RoCEv2) through an OpenAI-compatible API, using upstream [TensorFold](https://github.com/ashhart/TensorFold) (`dsv41-serve`) with GB10/TP2 optimization patches (`zig/patches-upstream/0001`–`0093`).
+Serve **DeepSeek-V4.1-Flash** (`EXL3 1.7.1`, `mul1` codebook, `2.92 bpw`; or the opt-in `ABLIT=1` abliterated graft) on two NVIDIA DGX Sparks (GB10 `sm_121`, 128 GB unified memory each, linked via dual-rail 200 GbE ConnectX-7 RoCEv2) through an OpenAI-compatible API, using upstream [TensorFold](https://github.com/ashhart/TensorFold) (`dsv41-serve`) with GB10/TP2 optimization patches (`zig/patches-upstream/0001`–`0093`). Community fork of [`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks) that tracks upstream merges and adds the abliterated variant.
 
 - **API:** OpenAI-compatible & Anthropic Messages at `http://<head>:8888/v1` (thinking on/off, tool calling, OpenAI `prediction` copy-drafting, 1214 `tokenize_prompt` control-token boundaries, **vision up to 50 images + video (`video_url`)**, DSpark speculative decoding).
 - **Engine:** Upstream [ashhart/TensorFold](https://github.com/ashhart/TensorFold) (`83b5b7f1`, Zig 0.17.0, `sm_121`) + 92 CUDA/Zig patches (`zig/patches-upstream/0001`–`0093`), TP=2 (one rank per Spark) + GPU vision/video sidecar (`dsv41-vision` on rank 0).
@@ -74,8 +74,8 @@ Measured on 2× NVIDIA DGX Spark (`spark5` + `spark6`, dual-rail 200 GbE RoCEv2,
 ## Quick Start
 
 ```bash
-git clone https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks.git
-cd DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks
+git clone https://github.com/alessio-ds/DeepSeek-V4.1-Flash-1214-Abliterated-2x-DGX-Sparks.git
+cd DeepSeek-V4.1-Flash-1214-Abliterated-2x-DGX-Sparks
 cp scripts/local.sh.example scripts/local.sh
 # Edit scripts/local.sh: set WORKER, FABRIC_PEER, MODEL_DIR, WORKER_MODEL_DIR
 # Download the EXL3 mul1 checkpoint (198 GiB) to MODEL_DIR on the head; prepare.sh does not fetch it, only syncs it to the worker
@@ -89,6 +89,16 @@ hf download Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw \
   --local-dir ~/models/hf/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw
 DERISKED=1 ./scripts/prepare.sh && DERISKED=1 ./start.sh
 ```
+
+### Abliterated variant (`ABLIT=1`)
+
+This fork adds an opt-in Keys rank-1 abliteration overlay (`λ=3.5`, `attn.wo_b`, layers 10–35, `104` tensors, EXL3 `5.0 bpw` `mul1`) from [`zerozik/DeepSeek-V4.1-Flash-1214-EXL3-mul1-wo_b-drowzeys-ablit`](https://huggingface.co/zerozik/DeepSeek-V4.1-Flash-1214-EXL3-mul1-wo_b-drowzeys-ablit). The stock checkpoint is never modified: `prepare.sh` grafts the overlay into `${MODEL_DIR}-ablit`, keeping `/prepared`, `/assets`, sessions, and the served model name isolated.
+
+1. Download the stock EXL3 checkpoint as in [Quick Start](#quick-start).
+2. Set `ABLIT=1` in `scripts/local.sh` (or prefix each command with `ABLIT=1`). Accept the gated overlay's terms on Hugging Face and authenticate with `hf auth login` or `HF_TOKEN=...`; alternatively set `ABLIT_OVERLAY=/path/to/exl3_wo_b_l10_35_drowzeys.safetensors` to use a local copy (its hash is recorded in the prepared marker).
+3. Run `./scripts/prepare.sh && ./start.sh`. The default `ABLIT=0` still serves the stock checkpoint.
+
+`ABLIT_ID`, `ABLIT_REVISION`, and `ABLIT_SIDECAR` can override the pinned overlay repository/revision/file (defaults `0a33e2e9`, `exl3_wo_b_l10_35_drowzeys.safetensors`).
 
 Common operations:
 
