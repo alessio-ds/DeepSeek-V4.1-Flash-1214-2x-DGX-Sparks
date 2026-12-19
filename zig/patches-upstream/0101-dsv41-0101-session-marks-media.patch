@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Muwahhidun <Muwahhidun@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 21:49:36 +0200
+Subject: [PATCH] dsv41: 0101 preserve the second system mark on text and
+ vision prompts
+
+Fixes #240 (from PR #241, Muwahhidun).
+---
+ zig/src/server/deepseek_starts.zig | 29 +++++++++++++++++++++++++++++
+ zig/src/server/prompt.zig          |  7 ++++++-
+ 2 files changed, 35 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/server/deepseek_starts.zig b/zig/src/server/deepseek_starts.zig
+index f02dbdf9..9b6e46bd 100644
+--- a/zig/src/server/deepseek_starts.zig
++++ b/zig/src/server/deepseek_starts.zig
+@@ -46,3 +46,32 @@ test "role rows past the first, the generation prefix left out" {
+     try std.testing.expectEqual(@as(usize, 0), (try scanIds(a, &ids, &.{})).len);
+     try std.testing.expectEqual(@as(usize, 0), (try scanIds(a, ids[0..2], &.{ S, U, A })).len);
+ }
++
++/// The probe ends with one synthetic user message. Its role token (and possibly
++/// some content) also matches the real prompt, but belongs outside the system
++/// block. Use the probe, not the conversation, which can have later turns.
++pub fn systemEnd(t: model_text.Text, probe: []const u32, shared: usize) usize {
++    return beforeUser(probe, shared, t.tokenId(dsv41.USER));
++}
++
++fn beforeUser(probe: []const u32, shared: usize, user_id: ?u32) usize {
++    const id = user_id orelse return shared;
++    const at = std.mem.lastIndexOfScalar(u32, probe, id) orelse return shared;
++    return @min(shared, at);
++}
++
++test "the last role strictly inside the system block is the second system, even with a shared user marker" {
++    const probe = [_]u32{ 0, 9, 10, 52, 9, 53, 10, 55, 11, 8 };
++    try std.testing.expectEqual(@as(usize, 6), beforeUser(&probe, 7, 10));
++    try std.testing.expectEqual(@as(usize, 6), beforeUser(&probe, probe.len, 10));
++    try std.testing.expectEqual(@as(usize, 4), beforeUser(&probe, 4, 10));
++    try std.testing.expectEqual(@as(usize, 7), beforeUser(&probe, 7, null));
++    try std.testing.expectEqual(@as(usize, 7), beforeUser(&probe, 7, 12));
++}
++
++test "role rows after expanded image spans use the final token positions" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const ids = [_]u32{ 0, 9, 52, 9, 53, 10, 42, 42, 42, 11, 54, 10, 42, 42, 55, 11, 8 };
++    try std.testing.expectEqualSlices(u32, &.{ 1, 3, 5, 9, 11 }, try scanIds(arena.allocator(), &ids, &.{ 9, 10, 11 }));
++}
+diff --git a/zig/src/server/prompt.zig b/zig/src/server/prompt.zig
+index 3306e1fb..50542690 100644
+--- a/zig/src/server/prompt.zig
++++ b/zig/src/server/prompt.zig
+@@ -297,7 +297,11 @@ fn prepareFull(srv: *Server, cx: *Cx, input: chat.Input, thinking: bool, effort:
+     if (history_len == 0 and prompt.len > 1 and std.mem.eql(u32, history, prompt)) history_len = prompt.len - 1; // a template with no generation suffix
+     if (history_len > 0) history_len = continuedLen(srv, cx, input.messages, input.tools, thinking, effort, history, history_len);
+     // --vision: placeholders expanded to image tokens before the window, chunks and cache see it; no rewind kept
+-    if (try images.expandWith(srv.info.vision, if (srv.config.vision_urls) images.Fetch.network(srv.io) else null, srv.text, cx, input.messages, prompt, history_len, input.image_bytes, srv.imageCache())) |x| return .{ .ids = x.ids, .history_len = x.history_len, .images = x.images, .cache_key = x.cache_key, .frames = x.frames };
++    if (try images.expandWith(srv.info.vision, if (srv.config.vision_urls) images.Fetch.network(srv.io) else null, srv.text, cx, input.messages, prompt, history_len, input.image_bytes, srv.imageCache())) |x| {
++        // Expansion moves every later role. Scan the final token rows, never the image cache hashes.
++        const starts = if (marks and srv.text.role_marks) try @import("deepseek_starts.zig").scan(srv.text, cx.a, x.ids) else &.{};
++        return .{ .ids = x.ids, .history_len = x.history_len, .images = x.images, .cache_key = x.cache_key, .frames = x.frames, .message_starts = starts };
++    }
+     // audio input: the rendered prompt with each clip's rows (audio.zig)
+     if (try audio.expand(srv.info.audio, cx, input.messages, prompt, history_len)) |x| return .{ .ids = x.ids, .history_len = x.history_len, .audios = x.audios, .cache_key = x.cache_key };
+     const count = if (input.messages == .array) input.messages.array.len else 0;
+@@ -378,6 +382,7 @@ pub fn systemPrefixLen(srv: *Server, cx: *Cx, messages: Value, tools: []const Va
+     const other = renderIds(srv, &scratch, .{ .array = probe }, tools, thinking, effort, true) catch return 0;
+     var shared: usize = 0;
+     while (shared < @min(prompt_ids.len, other.len) and prompt_ids[shared] == other[shared]) shared += 1;
++    if (srv.text.role_marks) shared = @import("deepseek_starts.zig").systemEnd(srv.text, other, shared);
+     return if (shared >= 512) shared else 0;
+ }
+ 
+-- 
+2.43.0
+

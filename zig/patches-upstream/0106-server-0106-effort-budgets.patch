@@ -1,0 +1,292 @@
+From 902c57ea96886e021cfe79327a7e148487a96911 Mon Sep 17 00:00:00 2001
+From: Nilo Lemos <NiloLemos@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 21:50:38 +0200
+Subject: [PATCH 106/106] server: 0106 opt-in per-effort reasoning token
+ budgets (--thinking-budget-low/-medium)
+
+Based on PR #220 (NiloLemos), hardened per Codex review: preserves explicit thinking_budget=0 without overriding, selects on requested effort (with server default fallback) before template coercion, validates non-negative u32 CLI values, includes non-zero budgets in execution-witness preparation digest, and adds unit tests.
+---
+ zig/src/server/chat.zig          | 64 +++++++++++++++++++++++++++++++-
+ zig/src/server/cli.zig           | 25 +++++++++++++
+ zig/src/server/cli_args.zig      |  4 ++
+ zig/src/server/fields.zig        |  9 ++++-
+ zig/src/server/main.zig          |  2 +-
+ zig/src/server/openai.zig        |  1 +
+ zig/src/server/serve.zig         |  2 +
+ zig/src/server/server_config.zig |  2 +
+ zig/src/server/witness_parts.zig |  8 ++++
+ 9 files changed, 113 insertions(+), 4 deletions(-)
+
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index 1661d360..93138449 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -82,6 +82,8 @@ pub const Input = struct {
+     prefill: bool = false,
+     /// OpenAI `prediction` content text parts for lossless copy-drafting (0072); never enters prompt/KV.
+     prediction: []const []const u8 = &.{},
++    /// Original client-requested reasoning_effort before template coercion (used for per-effort budgets).
++    requested_effort: ?[]const u8 = null,
+ 
+     /// The prompt rows the engine computes: ``prompt_logprobs``' alternatives, or echo's ``logprobs`` when more.
+     pub fn promptRows(input: Input) ?u8 {
+@@ -316,6 +318,62 @@ pub const Prepared = struct {
+ };
+ 
+ /// Render ``input`` and run every check that can refuse it, before anything reaches the client or the engine.
++/// The reasoning budget of a request without an explicit thinking_budget: its requested effort's
++/// (--thinking-budget-low/-medium), else --thinking-budget. An explicit thinking_budget (including 0)
++/// takes precedence and is not overridden by per-effort defaults.
++fn resolveThinkingBudget(config: anytype, budget_field: ?Value, requested_effort: ?[]const u8) error{InvalidBudget}!u32 {
++    if (budget_field) |bf| {
++        if (bf != .null) {
++            const explicit = bf.int64() orelse return error.InvalidBudget;
++            if (explicit < 0 or explicit > std.math.maxInt(u32)) return error.InvalidBudget;
++            if (explicit > 0) return @intCast(explicit);
++        }
++    }
++    const eff = effortBudget(config, requested_effort);
++    if (eff <= 0) return 0;
++    return @intCast(@min(eff, std.math.maxInt(u32)));
++}
++
++fn effortBudget(config: anytype, effort: ?[]const u8) i64 {
++    const e = effort orelse return config.thinking_budget;
++    const named: i64 = if (std.ascii.eqlIgnoreCase(e, "low") or std.ascii.eqlIgnoreCase(e, "minimal"))
++        config.thinking_budget_low
++    else if (std.ascii.eqlIgnoreCase(e, "medium")) config.thinking_budget_medium else 0;
++    return if (named > 0) named else config.thinking_budget;
++}
++
++test "effortBudget and resolveThinkingBudget: zero inherits effort/global default, invalid refused, positive overrides" {
++    const C = struct { thinking_budget: i64 = 0, thinking_budget_low: i64 = 1024, thinking_budget_medium: i64 = 4096 };
++    try std.testing.expectEqual(@as(i64, 1024), effortBudget(C{}, "low"));
++    try std.testing.expectEqual(@as(i64, 1024), effortBudget(C{}, "minimal"));
++    try std.testing.expectEqual(@as(i64, 4096), effortBudget(C{}, "Medium"));
++    try std.testing.expectEqual(@as(i64, 0), effortBudget(C{}, "high"));
++    try std.testing.expectEqual(@as(i64, 0), effortBudget(C{}, null));
++    try std.testing.expectEqual(@as(i64, 8000), effortBudget(C{ .thinking_budget = 8000, .thinking_budget_low = 0 }, "low"));
++    // explicit 0 inherits configured effort/global default (matching TensorFold contract)
++    try std.testing.expectEqual(@as(u32, 1024), try resolveThinkingBudget(C{ .thinking_budget = 8000 }, .{ .int = "0" }, "low"));
++    try std.testing.expectEqual(@as(u32, 8000), try resolveThinkingBudget(C{ .thinking_budget = 8000 }, .{ .int = "0" }, "high"));
++    // explicit positive wins over effort budget
++    try std.testing.expectEqual(@as(u32, 256), try resolveThinkingBudget(C{}, .{ .int = "256" }, "low"));
++    // out-of-range explicit budgets must be refused, never silently disabled/saturated/fallen through
++    try std.testing.expectError(error.InvalidBudget, resolveThinkingBudget(C{}, .{ .int = "-1" }, "low"));
++    try std.testing.expectError(error.InvalidBudget, resolveThinkingBudget(C{}, .{ .int = "4294967296" }, "low"));
++    try std.testing.expectError(error.InvalidBudget, resolveThinkingBudget(C{}, .{ .int = "9223372036854775808" }, "low"));
++    // omitted or null falls back to requested effort budget
++    try std.testing.expectEqual(@as(u32, 1024), try resolveThinkingBudget(C{}, null, "low"));
++    try std.testing.expectEqual(@as(u32, 4096), try resolveThinkingBudget(C{}, .null, "medium"));
++    try std.testing.expectEqual(@as(u32, 8000), try resolveThinkingBudget(C{ .thinking_budget = 8000 }, null, "high"));
++    // thinkingFields preserves raw_effort before template coercion so low/medium budgets still fire on high-only templates
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    var cx: Cx = .{ .a = arena.allocator() };
++    const body = (try json.parse(arena.allocator(), "{\"reasoning_effort\":\"low\"}")).ok;
++    const tf = try fields_mod.thinkingFields(&cx, body, &.{"high"});
++    try std.testing.expectEqualStrings("high", tf.effort.?);
++    try std.testing.expectEqualStrings("low", tf.raw_effort.?);
++    try std.testing.expectEqual(@as(u32, 1024), try resolveThinkingBudget(C{}, null, tf.raw_effort));
++}
++
+ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Prepared {
+     const a = cx.a;
+     var input = initial;
+@@ -448,13 +506,15 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
+     errdefer srv.release(false, request);
+     if (reasoning) {
+         const budget_field = f.get("thinking_budget");
+-        const budget: i64 = if (budget_field != null and budget_field.?.truthy()) budget_field.?.int64() orelse 0 else srv.config.thinking_budget;
++        const requested_effort = input.requested_effort orelse asked orelse srv.config.reasoning_effort;
++        const budget: u32 = resolveThinkingBudget(srv.config, budget_field, requested_effort) catch
++            return cx.refuse("thinking_budget must be an integer from 0 to 4294967295, or null");
+         if (budget > 0 and !srv.info.capability(.thinking_budget))
+             return cx.refuse("thinking_budget is not supported by this native engine");
+         if (srv.think_close.len > 0) request.loop_guard = srv.config.loop_guard;
+         request.loop_stop = request.loop_guard and srv.config.loop_stop;
+         if ((budget > 0 or request.loop_guard) and srv.think_close.len > 0) {
+-            if (budget > 0) request.think_budget = @intCast(@min(budget, std.math.maxInt(u32)));
++            if (budget > 0) request.think_budget = budget;
+             request.think_close = srv.think_close;
+             request.think_end = srv.think_close_end;
+         }
+diff --git a/zig/src/server/cli.zig b/zig/src/server/cli.zig
+index feb68ed9..2eb16765 100644
+--- a/zig/src/server/cli.zig
++++ b/zig/src/server/cli.zig
+@@ -81,6 +81,8 @@ pub const flags = [_]Flag{
+     .{ .name = "--no-thinking", .kind = .store_true, .native = true },
+     .{ .name = "--reasoning-effort", .choices = @import("fields.zig").efforts[1..], .native = true },
+     .{ .name = "--thinking-budget", .native = true },
++    .{ .name = "--thinking-budget-low", .native = true },
++    .{ .name = "--thinking-budget-medium", .native = true },
+     .{ .name = "--thinking-reserve", .native = true },
+     .{ .name = "--loop-guard", .kind = .store_true, .native = true },
+     .{ .name = "--loop-guard-stop", .kind = .store_true, .native = true },
+@@ -443,6 +445,14 @@ fn apply(a: Allocator, out: *Args, name: []const u8, value: ?[]const u8, u: *Usa
+     } else if (is(name, "--decode-share")) {
+         out.decode_share = try float(u, a, name, v);
+         if (!(out.decode_share.? >= 0 and out.decode_share.? < 1)) return fail(u, a, "argument --decode-share: expected a share from 0 to under 1: '{s}'", .{v});
++    } else if (is(name, "--thinking-budget-low")) {
++        const n = try int(u, a, name, v);
++        if (n < 0 or n > std.math.maxInt(u32)) return fail(u, a, "argument --thinking-budget-low: expected a token count from 0 to {d}: '{s}'", .{ std.math.maxInt(u32), v });
++        out.thinking_budget_low = n;
++    } else if (is(name, "--thinking-budget-medium")) {
++        const n = try int(u, a, name, v);
++        if (n < 0 or n > std.math.maxInt(u32)) return fail(u, a, "argument --thinking-budget-medium: expected a token count from 0 to {d}: '{s}'", .{ std.math.maxInt(u32), v });
++        out.thinking_budget_medium = n;
+     } else if (is(name, "--variant")) out.variant = v else if (is(name, "--prompt-seed")) out.prompt_seed = true else if (is(name, "--cache-salt-per-key")) out.cache_salt_per_key = true else if (is(name, "--max-tokens")) out.max_tokens = try int(u, a, name, v) else if (is(name, "--clamp-max-tokens")) out.clamp_max_tokens = true else if (is(name, "--temperature")) out.temperature = try float(u, a, name, v) else if (is(name, "--top-p")) out.top_p = try float(u, a, name, v) else if (is(name, "--top-k")) out.top_k = try int(u, a, name, v) else if (is(name, "--min-p")) out.min_p = try float(u, a, name, v) else if (is(name, "--instruct-sampling")) out.instruct_sampling = if (try @import("family_sampling.zig").pairsProblem(a, v)) |why| return fail(u, a, "argument {s}: {s}: '{s}'", .{ name, why, v }) else v else if (is(name, "--thinking")) out.thinking = true else if (is(name, "--no-thinking")) out.thinking = false else if (is(name, "--reasoning-effort")) out.reasoning_effort = v else if (is(name, "--thinking-budget")) out.thinking_budget = try int(u, a, name, v) else if (is(name, "--thinking-reserve")) out.thinking_reserve = try int(u, a, name, v) else if (is(name, "--loop-guard")) out.loop_guard = true else if (is(name, "--loop-guard-stop")) out.loop_guard_stop = true else if (is(name, "--tool-think-close")) out.tool_think_close = true else if (is(name, "--responses-strict")) out.responses_strict = true else if (is(name, "--execution-witness")) out.execution_witness = true else if (is(name, "--confidential")) out.confidential = true else if (is(name, "--confidential-keep-seconds")) out.confidential_keep_seconds = try int(u, a, name, v) else if (is(name, "--drafter")) out.drafter = v else if (is(name, "--drafter-bits")) out.drafter_bits = @intCast(try int(u, a, name, v)) else if (is(name, "--record")) out.record = v else if (is(name, "--kv-cache")) out.kv_cache = v else if (is(name, "--prompt-precision")) out.prompt_precision = v else if (is(name, "--no-drafts")) out.no_drafts = true else if (is(name, "--keep-warm")) out.keep_warm = try int(u, a, name, v) else if (is(name, "--idle-unload")) out.idle_unload = try int(u, a, name, v) else if (is(name, "--allow-switch")) {
+         const target = std.mem.trim(u8, v, " \t");
+         if (target.len == 0) return fail(u, a, "argument --allow-switch: expected a model name or checkpoint folder, not a blank value", .{});
+@@ -598,3 +608,18 @@ fn stallTimeoutNs(v: []const u8) !u64 {
+     const seconds = std.fmt.parseInt(u64, v, 10) catch return error.BadStallTimeout;
+     return std.math.mul(u64, seconds, std.time.ns_per_s) catch error.BadStallTimeout;
+ }
++
++test "effort thinking budgets: parse non-negative u32 values and reject negatives/overflow" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var u: Usage = .{};
++    const ok = try parse(a, &.{ "m", "--thinking-budget-low", "1024", "--thinking-budget-medium", "4096" }, &u);
++    try std.testing.expectEqual(@as(i64, 1024), ok.thinking_budget_low);
++    try std.testing.expectEqual(@as(i64, 4096), ok.thinking_budget_medium);
++    for ([_][]const u8{ "--thinking-budget-low", "--thinking-budget-medium" }) |flag| {
++        for ([_][]const u8{ "-1", "4294967296", "abc" }) |bad| {
++            try std.testing.expectError(error.Usage, parse(a, &.{ "m", flag, bad }, &u));
++        }
++    }
++}
+diff --git a/zig/src/server/cli_args.zig b/zig/src/server/cli_args.zig
+index d141340d..a5aa04f7 100644
+--- a/zig/src/server/cli_args.zig
++++ b/zig/src/server/cli_args.zig
+@@ -73,6 +73,10 @@ pub const Args = struct {
+     thinking: bool = true,
+     reasoning_effort: ?[]const u8 = null,
+     thinking_budget: i64 = 0,
++    /// --thinking-budget-low / --thinking-budget-medium: the reasoning budget a request without thinking_budget
++    /// gets when its effort (asked, or --reasoning-effort) is minimal/low or medium (0: the effort stays a template word)
++    thinking_budget_low: i64 = 0,
++    thinking_budget_medium: i64 = 0,
+     thinking_reserve: i64 = 0,
+     loop_guard: bool = false,
+     loop_guard_stop: bool = false, // the reply ends where the loop guard fires (implies --loop-guard)
+diff --git a/zig/src/server/fields.zig b/zig/src/server/fields.zig
+index 40cdec43..b280a294 100644
+--- a/zig/src/server/fields.zig
++++ b/zig/src/server/fields.zig
+@@ -96,6 +96,10 @@ pub fn parseNumbers(cx: *Cx, fields: Value) errors.Refused!Value {
+             const count = n.int64() orelse return cx.refuse("strict output token limits are 1 to 32768");
+             if (count < 1 or count > 32768) return cx.refuse("strict output token limits are 1 to 32768");
+         }
++        if (std.mem.eql(u8, name, "thinking_budget")) {
++            const count = n.int64() orelse return cx.refuse("thinking_budget must be an integer from 0 to 4294967295, or null");
++            if (count < 0 or count > std.math.maxInt(u32)) return cx.refuse("thinking_budget must be an integer from 0 to 4294967295, or null");
++        }
+         if (std.mem.eql(u8, name, "min_p") and !(n.float >= 0 and n.float <= 1)) return cx.refuse("min_p must be between 0 and 1, or null");
+         if (std.mem.eql(u8, name, "repetition_penalty")) {
+             const f: f32 = @floatCast(n.float);
+@@ -225,7 +229,7 @@ fn thinkingSwitch(v: ?Value) ?bool {
+     return null;
+ }
+ 
+-pub const Thinking = struct { effort: ?[]const u8 = null, enable: ?bool = null, clear: ?bool = null };
++pub const Thinking = struct { effort: ?[]const u8 = null, raw_effort: ?[]const u8 = null, enable: ?bool = null, clear: ?bool = null };
+ 
+ /// ``thinking_fields``: a request's effort and thinking switch where it sets them.
+ pub fn thinkingFields(cx: *Cx, body: Value, levels: []const []const u8) errors.Refused!Thinking {
+@@ -246,16 +250,19 @@ pub fn thinkingFields(cx: *Cx, body: Value, levels: []const []const u8) errors.R
+     };
+     if (effort) |e| {
+         if (e != .string or !isEffort(e.string)) return cx.refuse("reasoning_effort must be none, minimal, low, medium, high, xhigh or max");
++        out.raw_effort = e.string;
+         out.effort = coerceEffort(e.string, levels);
+         out.enable = !std.mem.eql(u8, e.string, "none");
+     }
+     if (kw_object) if (enable) |on| {
+         out.enable = on.truthy();
+         if (out.enable.? and out.effort != null and std.mem.eql(u8, out.effort.?, "none")) out.effort = null;
++        if (out.enable.? and out.raw_effort != null and std.mem.eql(u8, out.raw_effort.?, "none")) out.raw_effort = null;
+     };
+     if (top) |on| {
+         out.enable = on;
+         if (on and out.effort != null and std.mem.eql(u8, out.effort.?, "none")) out.effort = null;
++        if (on and out.raw_effort != null and std.mem.eql(u8, out.raw_effort.?, "none")) out.raw_effort = null;
+     }
+     if (kw_object) if (kwargs) |k| if (k.get("clear_thinking")) |c| if (c != .null) {
+         if (c != .bool) return cx.refuse("chat_template_kwargs.clear_thinking must be true or false");
+diff --git a/zig/src/server/main.zig b/zig/src/server/main.zig
+index 9288eaa6..56710451 100644
+--- a/zig/src/server/main.zig
++++ b/zig/src/server/main.zig
+@@ -37,7 +37,7 @@ const usage_line = "usage: tensorfold serve [-h] [--config FILE.toml] [--host HO
+     " [--recall-gib RECALL_GIB] [--recall-read-only] [--max-tokens MAX_TOKENS]" ++
+     " [--temperature TEMPERATURE] [--top-p TOP_P] [--top-k TOP_K] [--min-p MIN_P] [--prompt-seed]" ++
+     " [--thinking | --no-thinking] [--reasoning-effort {low,medium,high,xhigh}]" ++
+-    " [--thinking-budget THINKING_BUDGET] [--thinking-reserve THINKING_RESERVE] [--loop-guard] [--loop-guard-stop] [--tool-think-close] [--no-drafts]" ++
++    " [--thinking-budget THINKING_BUDGET] [--thinking-budget-low N] [--thinking-budget-medium N] [--thinking-reserve THINKING_RESERVE] [--loop-guard] [--loop-guard-stop] [--tool-think-close] [--no-drafts]" ++
+     " [--drafter DRAFTER]" ++
+     " [--glp FILE] [--glp-alpha ALPHA]" ++
+     " [--drafter-bits {0,4}] [--record RECORD] [--keep-warm SECONDS] [--idle-unload SECONDS] [--allow-switch NAME_OR_DIR]" ++
+diff --git a/zig/src/server/openai.zig b/zig/src/server/openai.zig
+index a7685f43..0f66b0db 100644
+--- a/zig/src/server/openai.zig
++++ b/zig/src/server/openai.zig
+@@ -172,6 +172,7 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
+     if (thinking.clear) |c| try sampling.put(cx.a, "clear_thinking", .{ .bool = c });
+     if (body.get("chat_template_kwargs")) |k| if (k.get("hidden_tools")) |h| if (h == .array) try sampling.put(cx.a, "hidden_tools", h);
+     input.fields = .{ .object = sampling };
++    input.requested_effort = thinking.raw_effort;
+     input.explicit_off = client_thinking and !(thinking.enable orelse true);
+     if (body.get("handover")) |hv| input.scope = try @import("handover_routes.zig").scopeOf(srv, cx, hv);
+     const streamed = if (body.get("stream")) |s| s.truthy() else false;
+diff --git a/zig/src/server/serve.zig b/zig/src/server/serve.zig
+index a78817ac..9c94cd0a 100644
+--- a/zig/src/server/serve.zig
++++ b/zig/src/server/serve.zig
+@@ -218,6 +218,8 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
+         .enable_thinking = args.thinking,
+         .reasoning_effort = args.reasoning_effort,
+         .thinking_budget = args.thinking_budget,
++        .thinking_budget_low = args.thinking_budget_low,
++        .thinking_budget_medium = args.thinking_budget_medium,
+         .thinking_reserve = args.thinking_reserve,
+         .loop_guard = args.loop_guard or args.loop_guard_stop,
+         .loop_stop = args.loop_guard_stop,
+diff --git a/zig/src/server/server_config.zig b/zig/src/server/server_config.zig
+index ae56b964..73f645cb 100644
+--- a/zig/src/server/server_config.zig
++++ b/zig/src/server/server_config.zig
+@@ -31,6 +31,8 @@ pub const Config = struct {
+     enable_thinking: bool = true,
+     reasoning_effort: ?[]const u8 = null,
+     thinking_budget: i64 = 0,
++    thinking_budget_low: i64 = 0, // --thinking-budget-low: minimal/low effort without thinking_budget
++    thinking_budget_medium: i64 = 0, // --thinking-budget-medium: medium effort without thinking_budget
+     /// With thinking on, reply tokens the reasoning may use beyond the request's max_tokens (0: none).
+     thinking_reserve: i64 = 0,
+     loop_guard: bool = false,
+diff --git a/zig/src/server/witness_parts.zig b/zig/src/server/witness_parts.zig
+index b26e13e0..cbe9de99 100644
+--- a/zig/src/server/witness_parts.zig
++++ b/zig/src/server/witness_parts.zig
+@@ -140,6 +140,14 @@ pub fn preparation(a: Allocator, config: Config, text: model_text.Text) ![32]u8
+         field(&h, try std.fmt.bufPrint(&buf, "{d}", .{config.confidential_keep_seconds})); // #6460: the keep bound binds too
+     }
+     if (config.clamp_max_tokens) field(&h, "clamp_max_tokens"); // only when on, so every digest without it stays the same
++    if (config.thinking_budget_low > 0) {
++        field(&h, "thinking_budget_low");
++        field(&h, try std.fmt.bufPrint(&buf, "{d}", .{config.thinking_budget_low}));
++    }
++    if (config.thinking_budget_medium > 0) {
++        field(&h, "thinking_budget_medium");
++        field(&h, try std.fmt.bufPrint(&buf, "{d}", .{config.thinking_budget_medium}));
++    }
+     return h.finalResult();
+ }
+ 
+-- 
+2.43.0
+

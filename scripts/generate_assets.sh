@@ -6,6 +6,7 @@
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")/.."
 source ./scripts/config.sh
+check_prefill_rows
 
 mkdir -p "$ASSETS_DIR/aot" "$STATE_DIR"
 REF_DIR="$CACHE_ROOT/triton-ref-${REF_TF_REV:0:8}"

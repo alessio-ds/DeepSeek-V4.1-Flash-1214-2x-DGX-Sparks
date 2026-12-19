@@ -9,22 +9,40 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # WORKER_MODEL_DIR=/home/otheruser/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw
 
 # Context & KV pool (defaults: 1M native per-stream context, 1.5M shared FP8 MLA KV pool, ~2.62 GiB/rank).
+# Note: lowering CONTEXT alone does NOT shrink POOL_TOKENS; lower POOL_TOKENS as well to reclaim KV RAM.
 # CONTEXT=1048576
 # POOL_TOKENS=1572864
 # FLOOR_GIB=3.5
 # FLOOR_HARD_GIB=2.0
 # SERVE_DIP_GIB=2.0
+# PF_WS_FLOOR_GIB=3.0            # optional 4K/TBO workspace floor (default: max(3.0, FLOOR_HARD_GIB))
+# GRAPH_FLOOR_GIB=3.5            # CUDA graph capture floor (default: max(3.5, FLOOR_HARD_GIB+0.0625, PF_WS_FLOOR_GIB+0.125))
+# GRAPHS_MAX=24                  # max row/decode graph keys per cache (24 keys = up to 48 split graphs; 0 disables)
+# PROGRAMS_MAX=64                # max host programs per cache (0 keeps every program)
+# DRAFT_GRAPHS_MAX=              # optional cap on DSpark draft graphs (unset: engine default 64; 0 disables)
+# POST_BOOT_GIB=1.5              # startup check also reserves memory that grows once after startup (unset: 0)
 # MEMGUARD_GIB=2.0
+
+# Optional prompt segment size in rows. Leave unset for the engine default.
+# Use multiples of 16 from 32 to 2048 (4096 only with PF_4K=1).
+# Changing this can require new Triton kernels. Let ./start.sh restart prepare
+# and sync them on both nodes. Do not skip preparation with PREPARE=0.
+# PREFILL_ROWS=1024
 
 # Prefix KV cache / sessions across all live slots (default: on when SESSIONS=1).
 # SESSIONS=1
 # SESSION_SLOTS=1
+# SESSION_RESIDENT_GIB=          # optional cap in GiB on idle KV sessions (unset: unlimited, 0: none idle)
 # SESSION_MARKS=1    # 0090 opt-in (default 0): optional extra system-prefix and long-prompt rewind snapshots
 
 # Vision & video sidecar (defaults: enabled on 127.0.0.1:18950, up to 50 images/frames, 40K visual tokens).
 # Set VISION_ON_WORKER=1 to run the sidecar on the worker over CX7 when the head Spark is tighter on RAM.
 # VISION=1
 # VISION_ON_WORKER=0
+# VISION_WARMUP=0                # 1 encodes one synthetic 640x480 image before listening so boot memory check sees first-use RSS
+# VISION_MALLOC_TUNING=1         # 1 (default) passes glibc MALLOC_ARENA_MAX=2 / 128 KiB thresholds to the vision sidecar only
+# VISION_EMBED_CACHE_MIB=0       # opt-in bounded CPU LRU embedding cache in vision_encoder.py (MiB, 0..4096; 0 disables)
+# VISION_IDLE_UNLOAD_S=0         # opt-in idle timeout in seconds to unload vision weights (0 keeps weights resident)
 # VISION_MAX_IMAGES=50
 # VISION_MAX_ROWS=40000
 

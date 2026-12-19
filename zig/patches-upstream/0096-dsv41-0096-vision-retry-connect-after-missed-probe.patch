@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: palmsnipe <palmsnipe@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 21:48:45 +0200
+Subject: [PATCH] dsv41: 0096 retry vision sidecar connection independently of
+ cached health probe
+
+From PR #229 (palmsnipe).
+---
+ .../families/deepseek_v41/vision_sidecar.zig  | 20 ++++++++++++++-----
+ zig/src/server/images.zig                     | 18 +++++++++++------
+ 2 files changed, 27 insertions(+), 11 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/vision_sidecar.zig b/zig/src/families/deepseek_v41/vision_sidecar.zig
+index 4151d039..883e294b 100644
+--- a/zig/src/families/deepseek_v41/vision_sidecar.zig
++++ b/zig/src/families/deepseek_v41/vision_sidecar.zig
+@@ -58,7 +58,10 @@ pub const Sidecar = struct {
+         return std.mem.eql(u8, reply.hdr, "{\"ok\":true}");
+     }
+ 
+-    fn connect(self: *const Sidecar) !std.c.fd_t {
++    const probe_timeout_ms = 250;
++    const media_connect_timeout_ms = 2_000;
++
++    fn connect(self: *const Sidecar, timeout_ms: c_int) !std.c.fd_t {
+         const fd = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
+         if (fd < 0) return error.VisionConnect;
+         errdefer _ = std.c.close(fd);
+@@ -74,7 +77,7 @@ pub const Sidecar = struct {
+         if (c.connect(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in)) != 0) {
+             if (c.errno(@as(c_int, -1)) != .INPROGRESS) return error.VisionConnect;
+             var pfd = [_]c.pollfd{.{ .fd = fd, .events = c.POLL.OUT, .revents = 0 }};
+-            if (c.poll(&pfd, 1, 250) != 1) return error.VisionConnect;
++            if (c.poll(&pfd, 1, timeout_ms) != 1) return error.VisionConnect;
+             var err: c_int = 0;
+             var len: c.socklen_t = @sizeOf(c_int);
+             if (c.getsockopt(fd, c.SOL.SOCKET, c.SO.ERROR, &err, &len) != 0 or err != 0) return error.VisionConnect;
+@@ -127,7 +130,6 @@ pub const Sidecar = struct {
+     const Reply = struct { hdr: []u8, blob: []u8 };
+ 
+     fn exchange(self: *const Sidecar, a: Allocator, req_json: []const u8, op: Op) !Reply {
+-        if (op != .ping and !ready()) return error.VisionConnect;
+         return self.exchangeOnce(a, req_json, op) catch |err| {
+             if (err == error.VisionConnect or err == error.VisionIo) remember(false);
+             return err;
+@@ -135,12 +137,20 @@ pub const Sidecar = struct {
+     }
+ 
+     fn exchangeOnce(self: *const Sidecar, a: Allocator, req_json: []const u8, op: Op) !Reply {
+-        const fd = try self.connect();
++        // A cached probe can fail while the encoder can still accept media. Retry only connect:
++        // resending a request after writing bytes could make the sidecar encode it twice.
++        const fd = if (op == .ping)
++            try self.connect(probe_timeout_ms)
++        else
++            self.connect(media_connect_timeout_ms) catch blk: {
++                _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 100_000_000 }, null);
++                break :blk try self.connect(media_connect_timeout_ms);
++            };
+         defer _ = std.c.close(fd);
+         var len_buf: [4]u8 = undefined;
+         std.mem.writeInt(u32, &len_buf, @intCast(req_json.len), .little);
+         const until = nowMs() +| switch (op) {
+-            .ping => @as(u64, 250),
++            .ping => @as(u64, probe_timeout_ms),
+             .images => 90_000,
+             .videos => |clips| 90_000 * @as(u64, clips),
+         };
+diff --git a/zig/src/server/images.zig b/zig/src/server/images.zig
+index 46b11f69..2f0884f5 100644
+--- a/zig/src/server/images.zig
++++ b/zig/src/server/images.zig
+@@ -218,8 +218,6 @@ pub fn expandWith(vision: ?api.Vision, fetch: ?Fetch, text: model_text.Text, cx:
+     if (marks != n_images) return cx.fail(.server, "the chat template wrote {d} image placeholders for {d} image parts", .{ marks, n_images });
+     if (video_marks != n_videos) return cx.fail(.server, "the chat template wrote {d} video placeholders for {d} video parts", .{ video_marks, n_videos });
+     if (ps.len == 0) return null;
+-    if (v.sidecar_ready) |ready| if (!ready())
+-        return cx.wait("vision_unavailable", "vision encoder sidecar unavailable", .{});
+     if (n_images > v.max_images) return cx.refuse(try std.fmt.allocPrint(cx.a, "a request may hold at most {d} images (--vision-max-images); it has {d}", .{ v.max_images, n_images }));
+     if (v.video) |o| if (n_videos > o.max_videos) return cx.refuse(try std.fmt.allocPrint(cx.a, "a request supports at most {d} videos", .{o.max_videos}));
+     // the tokens one image takes: --vision-image-share request splits by this request's count, fixed by the image limit
+@@ -469,25 +467,33 @@ fn libraryWords(err: anyerror) ?[]const u8 {
+     return if (err == error.NoJpegLibrary) "JPEG images need the decoder library" else null;
+ }
+ 
+-test "a down sidecar refuses images before fetching and leaves text alone" {
++test "a missed vision probe does not reject images, but an unavailable encoder returns 503" {
+     const Probe = struct {
+         fn down() bool {
+             return false;
+         }
++
++        fn unavailable(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: u32) anyerror!api.PreparedImage {
++            return error.VisionConnect;
++        }
+     };
+     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+     defer arena.deinit();
+     var cx: Cx = .{ .a = arena.allocator() };
+     var dummy: u8 = 0;
+-    const v: api.Vision = .{ .ctx = &dummy, .prepare = fakePrepare, .sidecar_ready = Probe.down, .image_token = 9, .image_tokens = 64, .max_images = 4 };
++    var v: api.Vision = .{ .ctx = &dummy, .prepare = fakePrepare, .sidecar_ready = Probe.down, .image_token = 9, .image_tokens = 64, .max_images = 4 };
+     const text = (try json.parseText(cx.a,
+         \\[{"role":"user","content":"hi"}]
+     )).ok;
+     try std.testing.expect((try expand(v, null, MarkText.text(), &cx, text, &.{1}, 0)) == null);
+     const image = (try json.parseText(cx.a,
+-        \\[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]
++        \\[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:,%FF%D8%FFab"}},{"type":"image_url","image_url":{"url":"data:,%FF%D8%FFcd"}}]}]
+     )).ok;
+-    try std.testing.expectError(error.Refused, expand(v, null, MarkText.text(), &cx, image, &.{9}, 0));
++    const expanded = (try expand(v, null, MarkText.text(), &cx, image, &.{ 9, 9 }, 0)).?;
++    try std.testing.expectEqual(@as(usize, 2), expanded.images.len);
++
++    v.prepare = Probe.unavailable;
++    try std.testing.expectError(error.Refused, expand(v, null, MarkText.text(), &cx, image, &.{ 9, 9 }, 0));
+     try std.testing.expectEqual(@as(u16, 503), cx.status());
+     try std.testing.expectEqualStrings("vision_unavailable", cx.code.?);
+ }
+-- 
+2.43.0
+

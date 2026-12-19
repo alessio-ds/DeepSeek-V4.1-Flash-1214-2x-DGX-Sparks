@@ -1,0 +1,409 @@
+From cfbe230169560443da0a02bdfdb5fa72a51f518f Mon Sep 17 00:00:00 2001
+From: npushkarev <50876734+npushkarev@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 21:48:45 +0200
+Subject: [PATCH 095/106] dsv41: 0095 Kernels-owned per-stream pfd_fp8_scratch
+ to fix PF_TBO CUDA race
+
+Based on PR #236 (npushkarev), hardened per Codex review: moves the 8-slot per-stream FP8 scratch table out of process-global state into Kernels ownership, frees every DeviceBuffer in Kernels.deinit() before CUDA context teardown, guards table access with an atomic lock, cleans up slots on allocation failure, and adds unit tests for stream isolation, sync-before-free growth, eviction, allocation failure, and teardown/reopen.
+---
+ zig/src/families/deepseek_v41/kernels.zig     |   7 +-
+ zig/src/families/deepseek_v41/kernels_ops.zig | 304 ++++++++++++++++--
+ 2 files changed, 276 insertions(+), 35 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+index 39b8e5f3..f80667a9 100644
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -94,6 +94,7 @@ pub const Kernels = struct {
+     sms: usize,
+     rel: ?Release = null,
+     plain_blas: ?*plain_blas.PlainBlas = null,
++    pfd_fp8_scratch: ?*ops.PfdFp8Scratch = null,
+ 
+     /// Loads every module and resolves every instance the launches can use.
+     pub fn load(ctx: *const cuda.Context) !Kernels {
+@@ -103,6 +104,7 @@ pub const Kernels = struct {
+         var k: Kernels = undefined;
+         k.rel = null;
+         k.plain_blas = null;
++        k.pfd_fp8_scratch = null;
+         const list = [_][]const u8{ images.exl3_experts, images.x3ld, images.x3pf, images.x3gm, images.linear, images.x3seg, images.dense3, images.attn, images.topk, images.mhc, images.mhc_pf, images.router_gemv, images.pfdense_k8, images.pfdense_k10, images.pfdense_k12, images.pfdense_k16, images.engram_gate, images.l2pace, images.l2pf, images.x3gm_plan, images.topk_keys, images.pointwise, images.kvsplit, images.glue, images.x3gm3, images.pfglue, images.router_glue, images.kv_glue, images.x3ld_epi, images.topk_b };
+         comptime std.debug.assert(list.len == @typeInfo(@FieldType(Kernels, "mods")).array.len);
+         var loaded: usize = 0;
+@@ -119,6 +121,8 @@ pub const Kernels = struct {
+         const m = k.mods;
+         k.ops = try ops.Functions.resolve(m[7], m[8], m[9], m[10], m[11], .{ m[12], m[13], m[14], m[15] }, m[16], m[17], m[18], m[20], m[21], m[22], m[23], m[25], m[29], optin);
+         k.sms = @intCast(try ctx.attribute(.multiprocessor_count));
++        k.pfd_fp8_scratch = try ops.PfdFp8Scratch.create();
++        errdefer if (k.pfd_fp8_scratch) |sc| sc.deinit();
+         try k.loadLin2(d, blk: {
+             var lm = try dense.lin2ModeWk(env("TF_DSV41_LIN2"), env("TF_DSV41_LIN2_PF"), env("TF_DSV41_LIN2_WK"));
+             lm.cluster = try dense.lin2Cluster(env("TF_DSV41_LIN2_CLUSTER"));
+@@ -176,6 +180,7 @@ pub const Kernels = struct {
+ 
+     pub fn deinit(k: *Kernels) void {
+         if (k.plain_blas) |pb| pb.deinit();
++        if (k.pfd_fp8_scratch) |sc| sc.deinit();
+         if (k.rel) |*r| r.unload();
+         if (k.dense.lin2) |*l| l.module.unload();
+         for (&k.mods) |*m| m.unload();
+@@ -188,7 +193,7 @@ pub const Kernels = struct {
+ 
+     /// Attention, top-k, mHC, router, pfdense, Engram gate and L2 launches on one stream.
+     pub fn others(k: *const Kernels, s: cuda.Stream) ops.Ops {
+-        return .{ .f = &k.ops, .s = s };
++        return .{ .f = &k.ops, .s = s, .pfd_scratch = k.pfd_fp8_scratch };
+     }
+ 
+     pub fn kvStore(k: *const Kernels, s: cuda.Stream) kv_glue.Ops {
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index f2550177..73c3de5e 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -339,9 +339,165 @@ pub const topk_keys = struct {
+     pub const max_k = 1024;
+ };
+ 
++pub const PfdFp8Scratch = struct {
++    pub const max_streams = 8;
++    pub const min_alloc_bytes: usize = 16 * 1024 * 1024;
++
++    pub const Slot = struct {
++        used: bool = false,
++        handle: cuda.abi.Stream = null,
++        buf: ?cuda.DeviceBuffer = null,
++        cap: usize = 0,
++    };
++
++    pub const Selection = struct {
++        index: usize,
++        evicted: bool,
++    };
++
++    slots: [max_streams]Slot = @splat(.{}),
++    evict_next: usize = 0,
++    busy: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
++
++    pub fn create() !*PfdFp8Scratch {
++        const sc = try std.heap.page_allocator.create(PfdFp8Scratch);
++        sc.* = .{};
++        return sc;
++    }
++
++    pub fn deinit(sc: *PfdFp8Scratch) void {
++        sc.releaseAll();
++        std.heap.page_allocator.destroy(sc);
++    }
++
++    pub fn releaseAll(sc: *PfdFp8Scratch) void {
++        sc.lock();
++        defer sc.unlock();
++        for (&sc.slots) |*slot| {
++            if (slot.buf) |*b| b.free();
++            slot.* = .{};
++        }
++        sc.evict_next = 0;
++    }
++
++    fn lock(sc: *PfdFp8Scratch) void {
++        while (sc.busy.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
++            std.atomic.spinLoopHint();
++        }
++    }
++
++    fn unlock(sc: *PfdFp8Scratch) void {
++        sc.busy.store(false, .release);
++    }
++
++    pub fn selectSlot(table: anytype, evict_cursor: *usize, handle: cuda.abi.Stream) Selection {
++        std.debug.assert(table.len > 0);
++        var free_idx: ?usize = null;
++        for (table, 0..) |slot, i| {
++            if (slot.used) {
++                if (slot.handle == handle) return .{ .index = i, .evicted = false };
++            } else if (free_idx == null) {
++                free_idx = i;
++            }
++        }
++        if (free_idx) |i| return .{ .index = i, .evicted = false };
++        const idx = evict_cursor.* % table.len;
++        evict_cursor.* = (idx + 1) % table.len;
++        return .{ .index = idx, .evicted = true };
++    }
++
++    pub fn enabled() bool {
++        const v = std.c.getenv("TF_DSV41_PF_DENSE_FP8") orelse return true;
++        return !std.mem.eql(u8, std.mem.span(v), "0");
++    }
++
++    pub const Lease = struct {
++        sc: *PfdFp8Scratch,
++        ptr: u64,
++
++        pub fn release(l: Lease) void {
++            l.sc.unlock();
++        }
++    };
++
++    /// Acquire the scratch buffer for `s` and keep the lock held until `release()`
++    /// so concurrent callers cannot grow/evict the allocation or interleave quant+GEMM
++    /// on the same stream before both kernels are enqueued.
++    pub fn acquire(sc: *PfdFp8Scratch, s: cuda.Stream, need: usize) !Lease {
++        sc.lock();
++        errdefer sc.unlock();
++        const ptr = try ensureCore(cuda.DeviceBuffer, &sc.slots, &sc.evict_next, s.handle, need, CudaOps{ .s = s });
++        return .{ .sc = sc, .ptr = ptr };
++    }
++
++    fn ensureCore(
++        comptime Buf: type,
++        table: anytype,
++        evict_cursor: *usize,
++        handle: cuda.abi.Stream,
++        need: usize,
++        ops: anytype,
++    ) !u64 {
++        var next_cursor = evict_cursor.*;
++        const sel = selectSlot(table, &next_cursor, handle);
++        const slot = &table[sel.index];
++        if (sel.evicted) {
++            try ops.syncDevice();
++            evict_cursor.* = next_cursor;
++        }
++        if (slot.buf) |*b| {
++            if (!sel.evicted and slot.cap >= need) {
++                slot.used = true;
++                slot.handle = handle;
++                return ops.ptrOf(b.*);
++            }
++            if (!sel.evicted) try ops.syncStream();
++            ops.freeBuf(b);
++            slot.buf = null;
++            slot.cap = 0;
++            if (sel.evicted) {
++                slot.used = false;
++                slot.handle = null;
++            }
++        }
++        const alloc_bytes = @max(need, min_alloc_bytes);
++        const b: Buf = ops.allocBuf(alloc_bytes) catch |err| {
++            slot.* = .{};
++            return err;
++        };
++        slot.* = .{
++            .used = true,
++            .handle = handle,
++            .buf = b,
++            .cap = alloc_bytes,
++        };
++        return ops.ptrOf(b);
++    }
++
++    const CudaOps = struct {
++        s: cuda.Stream,
++        fn syncDevice(self: CudaOps) !void {
++            try self.s.d.synchronize();
++        }
++        fn syncStream(self: CudaOps) !void {
++            try self.s.synchronize();
++        }
++        fn allocBuf(self: CudaOps, bytes: usize) !cuda.DeviceBuffer {
++            return cuda.DeviceBuffer.alloc(self.s.d, bytes);
++        }
++        fn freeBuf(_: CudaOps, b: *cuda.DeviceBuffer) void {
++            b.free();
++        }
++        fn ptrOf(_: CudaOps, b: cuda.DeviceBuffer) u64 {
++            return b.ptr;
++        }
++    };
++};
++
+ pub const Ops = struct {
+     f: *const Functions,
+     s: cuda.Stream,
++    pfd_scratch: ?*PfdFp8Scratch = null,
+ 
+     pub fn go(o: Ops, f: cuda.Function, grid: [3]usize, block: usize, shared: u32, cluster: ?cuda.Dim3, a: *cuda.Args) !void {
+         try cuda.launch.launch(f, .{ .grid = .{ .x = dim(grid[0]), .y = dim(grid[1]), .z = dim(grid[2]) }, .block = .{ .x = dim(block) }, .shared = shared, .cluster = cluster }, o.s, a);
+@@ -442,44 +598,21 @@ pub const Ops = struct {
+         try o.go(o.f.gemv[ri][wi], .{ (E + nw * ew - 1) / (nw * ew), (R + rt - 1) / rt, 1 }, nw * 32, 0, null, &args);
+     }
+ 
+-    const pfd_fp8_scratch = struct {
+-        var buf: ?cuda.DeviceBuffer = null;
+-        var cap: usize = 0;
+-
+-        fn ensure(d: *const cuda.Driver, need: usize) !u64 {
+-            if (buf) |*b| {
+-                if (cap >= need) return b.ptr;
+-                b.free();
+-                buf = null;
+-                cap = 0;
+-            }
+-            const alloc_bytes = @max(need, 16 * 1024 * 1024);
+-            const b = try cuda.DeviceBuffer.alloc(d, alloc_bytes);
+-            buf = b;
+-            cap = alloc_bytes;
+-            return b.ptr;
+-        }
+-
+-        fn enabled() bool {
+-            const v = std.c.getenv("TF_DSV41_PF_DENSE_FP8") orelse return true;
+-            return !std.mem.eql(u8, std.mem.span(v), "0");
+-        }
+-    };
+-
+     /// Fused rot_in + quant_e4m3 + FP8 pfdense GEMM (returns true if executed on FP8 fast path, false if caller should fall back to rot_in + pfdGemm).
+     pub fn pfdGemmRotFp8(o: Ops, a: pfd.Args, x_ptr: u64, x_dtype: c_int, suh_ptr: u64, k2: u32, lanes: bool, cfg: usize, words: usize) !bool {
+         try pfd.check(a, k2, lanes, cfg, words);
+         const M: usize = @intCast(a.M);
+         const K: usize = @intCast(a.K);
+         const N: usize = @intCast(a.N);
+-        if (pfd_fp8_scratch.enabled() and (k2 == 10 or k2 == 12) and M >= 128 and (K & 127) == 0 and K <= 16384 and (N & 127) == 0) {
++        if (PfdFp8Scratch.enabled() and (k2 == 10 or k2 == 12) and M >= 128 and (K & 127) == 0 and K <= 16384 and (N & 127) == 0) {
+             const fp8_idx: usize = if (k2 == 10) 0 else 1;
+-            if (o.f.pfd_rot_quant_e4m3) |rqfn| if (o.f.pfd_fp8[fp8_idx][@intFromBool(lanes)]) |ffn| {
++            if (o.pfd_scratch) |sc| if (o.f.pfd_rot_quant_e4m3) |rqfn| if (o.f.pfd_fp8[fp8_idx][@intFromBool(lanes)]) |ffn| {
+                 const x8_bytes = (M * K + 255) & ~@as(usize, 255);
+                 const xsc_bytes = M * @sizeOf(f32);
+-                const base = try pfd_fp8_scratch.ensure(o.s.d, x8_bytes + xsc_bytes);
+-                const x8_ptr = base;
+-                const xsc_ptr = base + x8_bytes;
++                const lease = try sc.acquire(o.s, x8_bytes + xsc_bytes);
++                defer lease.release();
++                const x8_ptr = lease.ptr;
++                const xsc_ptr = lease.ptr + x8_bytes;
+                 var qargs: cuda.Args = .{};
+                 qargs.add(x_ptr);
+                 qargs.add(x_dtype);
+@@ -508,14 +641,15 @@ pub const Ops = struct {
+         const M: usize = @intCast(a.M);
+         const K: usize = @intCast(a.K);
+         const N: usize = @intCast(a.N);
+-        if (pfd_fp8_scratch.enabled() and (k2 == 10 or k2 == 12) and M >= 128 and (K & 63) == 0 and (N & 127) == 0) {
++        if (PfdFp8Scratch.enabled() and (k2 == 10 or k2 == 12) and M >= 128 and (K & 63) == 0 and (N & 127) == 0) {
+             const fp8_idx: usize = if (k2 == 10) 0 else 1;
+-            if (o.f.pfd_quant_e4m3) |qfn| if (o.f.pfd_fp8[fp8_idx][@intFromBool(lanes)]) |ffn| {
++            if (o.pfd_scratch) |sc| if (o.f.pfd_quant_e4m3) |qfn| if (o.f.pfd_fp8[fp8_idx][@intFromBool(lanes)]) |ffn| {
+                 const x8_bytes = (M * K + 255) & ~@as(usize, 255);
+                 const xsc_bytes = M * @sizeOf(f32);
+-                const base = try pfd_fp8_scratch.ensure(o.s.d, x8_bytes + xsc_bytes);
+-                const x8_ptr = base;
+-                const xsc_ptr = base + x8_bytes;
++                const lease = try sc.acquire(o.s, x8_bytes + xsc_bytes);
++                defer lease.release();
++                const x8_ptr = lease.ptr;
++                const xsc_ptr = lease.ptr + x8_bytes;
+                 var qargs: cuda.Args = .{};
+                 qargs.add(a.xh);
+                 qargs.add(x8_ptr);
+@@ -762,3 +896,105 @@ test "mhc instances follow dispatch" {
+     try std.testing.expectError(error.Shape, mhc_pf.instance(p, 1, false, true));
+     try std.testing.expectEqual(@as(u32, 47872), mhc_pf.smem(false));
+ }
++
++test "PfdFp8Scratch isolates streams, grows with sync, handles alloc failure, evicts and tears down" {
++    const FakeBuf = struct { ptr: u64, bytes: usize };
++    const FakeSlot = struct {
++        used: bool = false,
++        handle: cuda.abi.Stream = null,
++        buf: ?FakeBuf = null,
++        cap: usize = 0,
++    };
++    const FakeOps = struct {
++        next_ptr: u64 = 0x10000,
++        allocs: usize = 0,
++        frees: usize = 0,
++        live: usize = 0,
++        stream_syncs: usize = 0,
++        device_syncs: usize = 0,
++        fail_alloc: bool = false,
++        fail_device_sync: bool = false,
++
++        fn syncDevice(self: *@This()) !void {
++            if (self.fail_device_sync) return error.DeviceSyncFailed;
++            self.device_syncs += 1;
++        }
++        fn syncStream(self: *@This()) !void {
++            self.stream_syncs += 1;
++        }
++        fn allocBuf(self: *@This(), bytes: usize) !FakeBuf {
++            if (self.fail_alloc) return error.OutOfMemory;
++            self.allocs += 1;
++            self.live += 1;
++            const p = self.next_ptr;
++            self.next_ptr += 0x10000;
++            return .{ .ptr = p, .bytes = bytes };
++        }
++        fn freeBuf(self: *@This(), _: *FakeBuf) void {
++            self.frees += 1;
++            self.live -= 1;
++        }
++        fn ptrOf(_: *@This(), b: FakeBuf) u64 {
++            return b.ptr;
++        }
++    };
++
++    var table: [2]FakeSlot = .{ .{}, .{} };
++    var cursor: usize = 0;
++    var ops: FakeOps = .{};
++
++    const s_side: cuda.abi.Stream = @ptrFromInt(0x2000);
++    const s_extra: cuda.abi.Stream = @ptrFromInt(0x3000);
++
++    // Distinct streams (including default null stream) get distinct buffers without sync.
++    const p0 = try PfdFp8Scratch.ensureCore(FakeBuf, &table, &cursor, null, 1024, &ops);
++    const p1 = try PfdFp8Scratch.ensureCore(FakeBuf, &table, &cursor, s_side, 1024, &ops);
++    try std.testing.expect(p0 != p1);
++    try std.testing.expectEqual(@as(usize, 2), ops.live);
++    try std.testing.expectEqual(@as(usize, 0), ops.stream_syncs);
++    try std.testing.expectEqual(@as(usize, 0), ops.device_syncs);
++
++    // Reusing the same stream within capacity does not reallocate or sync.
++    try std.testing.expectEqual(p0, try PfdFp8Scratch.ensureCore(FakeBuf, &table, &cursor, null, 4096, &ops));
++    try std.testing.expectEqual(@as(usize, 2), ops.allocs);
++
++    // Growth syncs the stream before freeing and allocates a new larger buffer.
++    const big = PfdFp8Scratch.min_alloc_bytes + 4096;
++    const p0_grown = try PfdFp8Scratch.ensureCore(FakeBuf, &table, &cursor, null, big, &ops);
++    try std.testing.expect(p0_grown != p0);
++    try std.testing.expectEqual(@as(usize, 1), ops.stream_syncs);
++    try std.testing.expectEqual(@as(usize, 1), ops.frees);
++    try std.testing.expectEqual(@as(usize, 2), ops.live);
++
++    // Failed eviction sync does not disturb slot ownership or evict cursor.
++    ops.fail_device_sync = true;
++    try std.testing.expectError(error.DeviceSyncFailed, PfdFp8Scratch.ensureCore(FakeBuf, &table, &cursor, s_extra, 1024, &ops));
++    try std.testing.expectEqual(@as(usize, 0), cursor);
++    try std.testing.expectEqual(@as(usize, 2), ops.live);
++    ops.fail_device_sync = false;
++
++    // Eviction syncs the device, frees the evicted slot, and installs the new stream.
++    const p2 = try PfdFp8Scratch.ensureCore(FakeBuf, &table, &cursor, s_extra, 1024, &ops);
++    try std.testing.expect(p2 != p0_grown and p2 != p1);
++    try std.testing.expectEqual(@as(usize, 1), ops.device_syncs);
++    try std.testing.expectEqual(@as(usize, 2), ops.frees);
++    try std.testing.expectEqual(@as(usize, 2), ops.live);
++    try std.testing.expectEqual(@as(usize, 1), cursor);
++
++    // Failed allocation during growth leaves the slot cleanly empty (no stale buffer or ownership).
++    ops.fail_alloc = true;
++    try std.testing.expectError(error.OutOfMemory, PfdFp8Scratch.ensureCore(FakeBuf, &table, &cursor, s_extra, big, &ops));
++    try std.testing.expect(!table[0].used and table[0].buf == null);
++    try std.testing.expectEqual(@as(usize, 1), ops.live);
++    ops.fail_alloc = false;
++
++    // Teardown releases all remaining buffers; reopening with the same stream handle allocates fresh storage.
++    for (&table) |*slot| {
++        if (slot.buf) |*b| ops.freeBuf(b);
++        slot.* = .{};
++    }
++    try std.testing.expectEqual(@as(usize, 0), ops.live);
++    const p_reopen = try PfdFp8Scratch.ensureCore(FakeBuf, &table, &cursor, s_side, 1024, &ops);
++    try std.testing.expect(p_reopen != p1);
++    try std.testing.expectEqual(@as(usize, 1), ops.live);
++}
+-- 
+2.43.0
+

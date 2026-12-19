@@ -17,9 +17,11 @@ set -euo pipefail
 RECIPE="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$RECIPE"
 
-# Load CONTAINER_NAME and WORKER from the recipe's own config/local.sh.
+# Load CONTAINER_NAME, WORKER, and resilient container helpers from the recipe.
 # shellcheck source=../scripts/config.sh
 source "$RECIPE/scripts/config.sh"
+# shellcheck source=../scripts/nodes.sh
+source "$RECIPE/scripts/nodes.sh"
 [[ -n "${WORKER:-}" ]] || { echo "supervise: WORKER is not set in scripts/local.sh" >&2; exit 1; }
 
 running_here() {
@@ -36,9 +38,38 @@ done
 
 if running_here; then
   echo "supervise: adopting running pair $CONTAINER_NAME (rank 0)"
-  code=$(docker wait "$CONTAINER_NAME")
-  echo "supervise: rank 0 exited with code $code"
-  exit "$code"
+  code_file=""
+  wait_pid=""
+  _sup_cleanup() {
+    trap '' INT TERM
+    [[ -n "$wait_pid" ]] && { kill "$wait_pid" 2>/dev/null || true; wait "$wait_pid" 2>/dev/null || true; }
+    [[ -z "$code_file" ]] || rm -f -- "$code_file"
+    exit 130
+  }
+  trap _sup_cleanup INT TERM
+  while :; do
+    if [[ -z "$code_file" ]]; then
+      code_file=$(mktemp "${TMPDIR:-/tmp}/dsv41-adopt.XXXXXX") || code_file=""
+    fi
+    if [[ -z "$code_file" ]] || ! : > "$code_file" 2>/dev/null; then
+      warn "supervise: could not prepare adopted exit-code file; retrying"
+      sleep 2 & wait_pid=$!; wait "$wait_pid" 2>/dev/null || true; wait_pid=""
+      continue
+    fi
+    container_wait_code "$CONTAINER_NAME" > "$code_file" &
+    wait_pid=$!
+    wait_rc=0; wait "$wait_pid" 2>/dev/null || wait_rc=$?
+    wait_pid=""
+    if (( wait_rc == 0 )) && [[ -s "$code_file" ]]; then
+      read -r code < "$code_file" || code=""
+      if [[ "$code" =~ ^[0-9]+$ ]]; then
+        rm -f -- "$code_file"
+        echo "supervise: rank 0 exited with code $code"
+        exit "$code"
+      fi
+    fi
+    sleep 2 & wait_pid=$!; wait "$wait_pid" 2>/dev/null || true; wait_pid=""
+  done
 fi
 
 exec env FOREGROUND=1 PREPARE=0 ./start.sh

@@ -11,14 +11,16 @@ The scripts need bash 4 or later: BASH4=<path> picks one, else the first bash on
 """
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
 ROOT = Path(os.environ.get("SCRIPTS_DIR") or Path(__file__).resolve().parent.parent)
-COPY = ["stop.sh", "start.sh", "scripts", "zig"]
+COPY = ["stop.sh", "start.sh", "scripts", "zig", "tools"]
 
 
 def find_bash():
@@ -329,6 +331,7 @@ class StartRestart(ScriptTest):
 detect_links() {
   MASTER_ADDR=127.0.0.1
   NODE_DEV=(fake fake); NODE_HCAS=(fake fake); NODE_GID=(0 0); LINK_HEAD_ADDR=(127.0.0.1 127.0.0.1)
+  LINK_WORKER_ADDR[1]=192.0.2.11
 }
 """)
         # the serve-flag check reads the image's capabilities: nothing to read here
@@ -343,6 +346,31 @@ detect_links() {
 
     def prepared(self):
         return (self.sim / "events").exists()
+
+    def test_cold_vision_dry_run_resolves_the_sidecar_and_both_ranks(self):
+        # The automatically detected worker address only exists after detect_links.
+        for settings, host in [
+            ({"VISION_ON_WORKER": "0"}, "127.0.0.1"),
+            ({"VISION_ON_WORKER": "1"}, "192.0.2.11"),
+            ({"VISION_ON_WORKER": "1", "VISION_ADDR": "192.0.2.12:18951"}, "192.0.2.12"),
+        ]:
+            with self.subTest(settings=settings):
+                env = {"VISION": "1", "IMAGES_MODE": "native", "VISION_PORT": "18951",
+                       "DRY_RUN": "1", "PREPARE": "auto", **settings}
+                code, out = self.run_script([
+                    "-c", 'source scripts/config.sh && source scripts/nodes.sh && '
+                          'mkdir -p "$STATE_DIR" && write_prepared_marker',
+                ], env)
+                self.assertEqual(code, 0, out)
+                code, out = self.run_script(["start.sh"], env)
+                self.assertEqual(code, 0, out)
+                self.assertNotIn("scripts/prepare.sh would run", out)
+                address = host + ":18951"
+                sidecar = [s for s in out.splitlines() if "[dry-run] vision sidecar" in s]
+                self.assertEqual(len(sidecar), 1, out)
+                self.assertIn(address, sidecar[0])
+                self.assertEqual(out.split().count("TF_DSV41_VISION_ADDR=" + address), 2, out)
+                self.assertEqual(self.launched(), [], out)
 
     def test_restart_starts_every_rank(self):
         for h in ["head", "w1"]:
@@ -372,6 +400,115 @@ detect_links() {
         self.assertIn("could not stop rank 1", out)
         self.assertEqual(self.launched(), [], out)
         self.assertNotIn("is now LIVE", out)
+
+    def test_bad_vision_setting_stops_nothing(self):
+        for h in ["head", "w1"]:
+            self.containers(h, NAME)
+        for extra, msg in [
+            ({"VISION": "1", "VISION_MAX_IMAGES": "101"}, "VISION_MAX_IMAGES must be in 1..100"),
+            ({"VISION": "1", "VISION_EMBED_CACHE_MIB": "4097"}, "VISION_EMBED_CACHE_MIB must be"),
+            ({"VISION": "1", "VISION_EMBED_CACHE_MIB": "1;rm"}, "VISION_EMBED_CACHE_MIB must be"),
+            ({"VISION": "1", "VISION_ON_WORKER": "1", "VISION_ADDR": "127.0.0.1:18950"}, "cannot use loopback"),
+            ({"VISION": "1", "VISION_ADDR": "010.0.0.2:18950"}, "valid IPv4 address"),
+            ({"VISION": "1", "VISION_ON_WORKER": "1", "VISION_ADDR": "0.0.0.0:18950"}, "cannot use wildcard"),
+            ({"VISION": "1", "VISION_ADDR": "0.0.0.0:18950"}, "cannot use wildcard"),
+            ({"VISION": "1", "VISION_HOST": "10.0.0.1", "VISION_ADDR": "10.0.0.2:18950"}, "must match VISION_ADDR"),
+        ]:
+            with self.subTest(extra=extra):
+                code, out = self.run_script(["start.sh", "restart"], {"PREPARE": "0", **extra})
+                self.assertNotEqual(code, 0, out)
+                self.assertIn(msg, out)
+                self.assertEqual(self.left("head"), [NAME], out)
+                self.assertEqual(self.left("w1"), [NAME], out)
+
+    def test_vision_ready_checks_protocol_and_rejects_unrelated_listener(self):
+        import socket, struct, threading
+
+        def serve(mode):
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            port = srv.getsockname()[1]
+            srv.listen(1)
+
+            def run():
+                try:
+                    conn, _ = srv.accept()
+                    with conn:
+                        conn.settimeout(2)
+                        if mode == "pong":
+                            raw_len = conn.recv(4)
+                            (n,) = struct.unpack("<I", raw_len)
+                            _ = conn.recv(n)
+                            pong = b'{"ok":true}'
+                            conn.sendall(struct.pack("<I", len(pong)) + pong + struct.pack("<Q", 0))
+                        else:
+                            conn.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+                except OSError:
+                    pass
+                finally:
+                    srv.close()
+
+            th = threading.Thread(target=run, daemon=True)
+            th.start()
+            return port, th
+
+        good_port, t1 = serve("pong")
+        code, out = self.bash(f'vision_ready "127.0.0.1:{good_port}"')
+        t1.join(timeout=2)
+        self.assertEqual(code, 0, out)
+
+        bad_port, t2 = serve("http")
+        code, out = self.bash(f'vision_ready "127.0.0.1:{bad_port}"')
+        t2.join(timeout=2)
+        self.assertNotEqual(code, 0, out)
+
+    def test_vision_host_wildcard_defaults_head_dial_to_loopback(self):
+        code, out = self.run_script(["start.sh", "vision"], {
+            "DRY_RUN": "1", "VISION": "1", "VISION_ON_WORKER": "0", "VISION_HOST": "0.0.0.0",
+        })
+        self.assertEqual(code, 0, out)
+        self.assertIn("0.0.0.0:18950", out)
+
+    def test_vision_staging_quotes_worker_home_with_spaces(self):
+        with tempfile.TemporaryDirectory(prefix="worker home ") as wdir:
+            wpath = Path(wdir)
+            (wpath / "sentinel").write_text("keep")
+            # Run the exact staging snippet from start.sh with a worker HOME containing spaces.
+            code, out = self.run_script([
+                "-c",
+                'HOME="$1"; test -n "$HOME" && rm -rf "$HOME/.cache/dsv41-tensorfold/vision.staging" '
+                '&& mkdir -p "$HOME/.cache/dsv41-tensorfold/vision.staging" '
+                '&& rm -rf "$HOME/.cache/dsv41-tensorfold/vision" '
+                '&& mv "$HOME/.cache/dsv41-tensorfold/vision.staging" "$HOME/.cache/dsv41-tensorfold/vision"',
+                "_", str(wpath),
+            ])
+            self.assertEqual(code, 0, out)
+            self.assertTrue((wpath / "sentinel").exists())
+            self.assertTrue((wpath / ".cache/dsv41-tensorfold/vision").is_dir())
+
+    def test_vision_lock_released_after_start_vision(self):
+        src = (ROOT / "start.sh").read_text()
+        self.assertIn("start_vision\nvision_unlock", src)
+
+    def test_vision_restart_needs_rank_0_with_the_same_endpoint(self):
+        code, out = self.run_script(["start.sh", "vision"], {"VISION": "1"})
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("rank 0 must be running", out)
+        self.containers("head", NAME)   # running, but started without this vision endpoint
+        code, out = self.run_script(["start.sh", "vision"], {"VISION": "1"})
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("different vision endpoint", out)
+        self.assertEqual(self.launched(), [], out)
+
+    def test_vision_dry_run_names_the_worker_placement(self):
+        code, out = self.run_script(["start.sh", "vision"], {
+            "DRY_RUN": "1", "VISION": "1", "VISION_ON_WORKER": "1",
+            "VISION_ADDR": "10.0.0.2:18950", "VISION_EMBED_CACHE_MIB": "256",
+        })
+        self.assertEqual(code, 0, out)
+        self.assertIn("[dry-run] vision sidecar dsv41-vision on w1 (10.0.0.2:18950", out)
+        self.assertIn("cache_mib=256", out)
 
     def test_restart_stops_when_a_worker_cannot_be_checked(self):
         for h in ["head", "w1"]:
@@ -407,22 +544,22 @@ detect_links() {
 
 
 class ProgramLimit(ScriptTest):
-    """PROGRAMS_MAX reaches both ranks only when set, including zero."""
+    """PROGRAMS_MAX defaults to 64, accepts zero (unlimited), and respects TF_DSV41_PROGRAMS_MAX precedence."""
 
     def forwarded(self, extra):
         code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"', extra)
         self.assertEqual(code, 0, out)
         return [line for line in out.splitlines() if line.startswith("TF_DSV41_PROGRAMS_MAX=")]
 
-    def test_unset_is_not_forwarded(self):
-        self.assertEqual(self.forwarded({}), [])
+    def test_default_is_forwarded(self):
+        self.assertEqual(self.forwarded({}), ["TF_DSV41_PROGRAMS_MAX=64"])
 
     def test_set_is_forwarded(self):
         self.assertEqual(self.forwarded({"PROGRAMS_MAX": "0"}), ["TF_DSV41_PROGRAMS_MAX=0"])
 
     def test_engine_variable_is_kept_and_the_recipe_variable_wins(self):
-        self.assertEqual(self.forwarded({"TF_DSV41_PROGRAMS_MAX": "64"}), ["TF_DSV41_PROGRAMS_MAX=64"])
-        self.assertEqual(self.forwarded({"TF_DSV41_PROGRAMS_MAX": "64", "PROGRAMS_MAX": "32"}), ["TF_DSV41_PROGRAMS_MAX=32"])
+        self.assertEqual(self.forwarded({"TF_DSV41_PROGRAMS_MAX": "48"}), ["TF_DSV41_PROGRAMS_MAX=48"])
+        self.assertEqual(self.forwarded({"TF_DSV41_PROGRAMS_MAX": "48", "PROGRAMS_MAX": "32"}), ["TF_DSV41_PROGRAMS_MAX=32"])
 
 
 class PreparedState(ScriptTest):
@@ -533,6 +670,560 @@ class PreparedState(ScriptTest):
         for var, value in [("DRAFTS", "0"), ("ASSETS_DIR", "/other/assets"), ("WORKER", "w9"), ("TF_REF", "1234")]:
             with self.subTest(var=var):
                 self.assertChanges({var: value})
+
+
+
+class ResidentLimit(ScriptTest):
+    """SESSION_RESIDENT_GIB forwards when set and validates finite non-negative range before restart."""
+
+    def forwarded(self, extra):
+        code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}" | grep RESIDENT_GIB || true', extra)
+        self.assertEqual(code, 0, out)
+        return out.split()
+
+    def test_unset_is_not_forwarded(self):
+        self.assertEqual(self.forwarded({}), [])
+
+    def test_set_and_precedence(self):
+        self.assertEqual(self.forwarded({"SESSION_RESIDENT_GIB": "0.5"}), ["TF_DSV41_SESSION_RESIDENT_GIB=0.5"])
+        self.assertEqual(self.forwarded({"SESSION_RESIDENT_GIB": "0"}), ["TF_DSV41_SESSION_RESIDENT_GIB=0"])
+        self.assertEqual(self.forwarded({"TF_DSV41_SESSION_RESIDENT_GIB": "2"}), ["TF_DSV41_SESSION_RESIDENT_GIB=2"])
+        self.assertEqual(self.forwarded({"TF_DSV41_SESSION_RESIDENT_GIB": "2", "SESSION_RESIDENT_GIB": "1"}),
+                         ["TF_DSV41_SESSION_RESIDENT_GIB=1"])
+
+    def test_invalid_values_fail_before_restart(self):
+        for bad in ("-1", "NaN", "abc", "9" * 400, "17179869184"):
+            with self.subTest(bad=bad):
+                code, out = self.run_script(["start.sh", "restart"], {"DRY_RUN": "1", "SESSION_RESIDENT_GIB": bad})
+                self.assertNotEqual(code, 0, out)
+                self.assertIn("SESSION_RESIDENT_GIB must be", out)
+
+
+class LookupRows(ScriptTest):
+    """LOOKUP_MAX_ROWS forwards TF_DSV41_MAX_ROWS and validates 2..16 before restart."""
+
+    def test_optional_limit_and_precedence(self):
+        for extra, want in [
+            ({}, []),
+            ({"LOOKUP_MAX_ROWS": ""}, []),
+            ({"TF_DSV41_MAX_ROWS": "16"}, ["TF_DSV41_MAX_ROWS=16"]),
+            ({"TF_DSV41_MAX_ROWS": "16", "LOOKUP_MAX_ROWS": "3"}, ["TF_DSV41_MAX_ROWS=3"]),
+        ]:
+            with self.subTest(extra=extra):
+                code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"', extra)
+                self.assertEqual(code, 0, out)
+                self.assertEqual([x for x in out.splitlines() if x.startswith("TF_DSV41_MAX_ROWS=")], want)
+
+    def test_bounds_before_restart(self):
+        for bad in ("0", "1", "17", "-2", "abc", "99999999999999999999"):
+            with self.subTest(bad=bad):
+                code, out = self.run_script(["start.sh", "restart"], {"DRY_RUN": "1", "LOOKUP_MAX_ROWS": bad})
+                self.assertNotEqual(code, 0, out)
+                self.assertIn("LOOKUP_MAX_ROWS must be an integer from 2 to 16", out)
+
+
+class OldestPrefill(ScriptTest):
+    """PREFILL_OLDEST_PCT forwards TF_DSV41_PREFILL_OLDEST_PCT and validates 0..100."""
+
+    def test_optional_share_and_precedence(self):
+        for extra, want in [
+            ({}, []),
+            ({"PREFILL_OLDEST_PCT": ""}, []),
+            ({"PREFILL_OLDEST_PCT": "0"}, ["TF_DSV41_PREFILL_OLDEST_PCT=0"]),
+            ({"TF_DSV41_PREFILL_OLDEST_PCT": "100"}, ["TF_DSV41_PREFILL_OLDEST_PCT=100"]),
+            ({"TF_DSV41_PREFILL_OLDEST_PCT": "100", "PREFILL_OLDEST_PCT": "25"}, ["TF_DSV41_PREFILL_OLDEST_PCT=25"]),
+        ]:
+            with self.subTest(extra=extra):
+                code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"', extra)
+                self.assertEqual(code, 0, out)
+                self.assertEqual([x for x in out.splitlines() if x.startswith("TF_DSV41_PREFILL_OLDEST_PCT=")], want)
+
+    def test_invalid_share_fails_before_restart(self):
+        for bad in ("-1", "101", "25.5", "abc"):
+            with self.subTest(bad=bad):
+                code, out = self.run_script(["start.sh", "restart"], {"DRY_RUN": "1", "PREFILL_OLDEST_PCT": bad})
+                self.assertNotEqual(code, 0, out)
+                self.assertIn("PREFILL_OLDEST_PCT must be", out)
+
+
+class EffortBudgets(StartRestart):
+    """THINKING_BUDGET_LOW / MEDIUM forward only when non-zero and reject invalid values."""
+
+    def test_forwarding_and_validation(self):
+        code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "PREPARE": "0",
+                                                   "THINKING_BUDGET_LOW": "1024", "THINKING_BUDGET_MEDIUM": "4096"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("--thinking-budget-low 1024", out)
+        self.assertIn("--thinking-budget-medium 4096", out)
+        for bad in ("-1", "4294967296", "abc"):
+            code, out = self.run_script(["start.sh", "restart"], {"DRY_RUN": "1", "THINKING_BUDGET_LOW": bad})
+            self.assertNotEqual(code, 0, out)
+            self.assertIn("THINKING_BUDGET_LOW must be", out)
+
+
+class RuntimeMemoryGuardrails(StartRestart):
+    """Runtime floor/cache defaults, alias precedence, validation, marker invariance, and context-vs-pool warning."""
+
+    def env_map(self, extra=None):
+        code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"', extra)
+        self.assertEqual(code, 0, out)
+        return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
+    def test_safe_runtime_defaults(self):
+        m = self.env_map()
+        self.assertEqual(m["TF_DSV41_FLOOR_HARD_GIB"], "2.0")
+        self.assertEqual(m["TF_DSV41_PF_WS_FLOOR_GIB"], "3.0")
+        self.assertEqual(m["TF_DSV41_GRAPH_FLOOR_GIB"], "3.5")
+        self.assertEqual(m["TF_DSV41_GRAPHS_MAX"], "24")
+        self.assertEqual(m["TF_DSV41_PROGRAMS_MAX"], "64")
+        self.assertNotIn("TF_DSV41_DRAFT_GRAPHS_MAX", m)
+
+    def test_derived_floors_scale_with_higher_hard_or_workspace_floor(self):
+        m_hard = self.env_map({"FLOOR_GIB": "5.0", "FLOOR_HARD_GIB": "4.0"})
+        self.assertEqual(m_hard["TF_DSV41_PF_WS_FLOOR_GIB"], "4.0")
+        self.assertEqual(m_hard["TF_DSV41_GRAPH_FLOOR_GIB"], "4.125")
+        m_ws = self.env_map({"PF_WS_FLOOR_GIB": "4.0"})
+        self.assertEqual(m_ws["TF_DSV41_PF_WS_FLOOR_GIB"], "4.0")
+        self.assertEqual(m_ws["TF_DSV41_GRAPH_FLOOR_GIB"], "4.125")
+
+    def test_raw_tf_aliases_and_recipe_precedence(self):
+        m = self.env_map({
+            "TF_DSV41_GRAPH_FLOOR_GIB": "4.2",
+            "TF_DSV41_PF_WS_FLOOR_GIB": "3.4",
+            "TF_DSV41_GRAPHS_MAX": "16",
+            "TF_DSV41_DRAFT_GRAPHS_MAX": "32",
+        })
+        self.assertEqual(m["TF_DSV41_GRAPH_FLOOR_GIB"], "4.2")
+        self.assertEqual(m["TF_DSV41_PF_WS_FLOOR_GIB"], "3.4")
+        self.assertEqual(m["TF_DSV41_GRAPHS_MAX"], "16")
+        self.assertEqual(m["TF_DSV41_DRAFT_GRAPHS_MAX"], "32")
+
+        m2 = self.env_map({
+            "TF_DSV41_GRAPH_FLOOR_GIB": "4.2", "GRAPH_FLOOR_GIB": "3.8",
+            "TF_DSV41_PF_WS_FLOOR_GIB": "3.4", "PF_WS_FLOOR_GIB": "3.2",
+            "TF_DSV41_GRAPHS_MAX": "16", "GRAPHS_MAX": "0",
+            "TF_DSV41_DRAFT_GRAPHS_MAX": "32", "DRAFT_GRAPHS_MAX": "0",
+        })
+        self.assertEqual(m2["TF_DSV41_GRAPH_FLOOR_GIB"], "3.8")
+        self.assertEqual(m2["TF_DSV41_PF_WS_FLOOR_GIB"], "3.2")
+        self.assertEqual(m2["TF_DSV41_GRAPHS_MAX"], "0")
+        self.assertEqual(m2["TF_DSV41_DRAFT_GRAPHS_MAX"], "0")
+
+    def test_invalid_runtime_knobs_fail_before_stopping_containers(self):
+        for var, bad in [
+            ("GRAPH_FLOOR_GIB", "-1"),
+            ("PF_WS_FLOOR_GIB", "NaN"),
+            ("GRAPHS_MAX", "2147483648"),
+            ("PROGRAMS_MAX", "4294967296"),
+            ("DRAFT_GRAPHS_MAX", "-1"),
+            ("FLOOR_HARD_GIB", "0"),
+            ("FLOOR_HARD_GIB", "4.0"),  # > default FLOOR_GIB=3.5
+        ]:
+            with self.subTest(var=var, bad=bad):
+                self.containers("head", NAME)
+                self.containers("w1", NAME)
+                code, out = self.run_script(["start.sh", "restart"], {"PREPARE": "0", var: bad})
+                self.assertNotEqual(code, 0, out)
+                self.assertEqual(self.left("head"), [NAME])
+                self.assertEqual(self.left("w1"), [NAME])
+
+    def test_runtime_guardrails_keep_image_hash_and_prepared_state_unchanged(self):
+        base_code, base_out = self.bash('image_ident() { echo image-ident; }\necho "$(image_hash)"\nprepared_state')
+        self.assertEqual(base_code, 0, base_out)
+        mod_code, mod_out = self.bash(
+            'image_ident() { echo image-ident; }\necho "$(image_hash)"\nprepared_state',
+            {"GRAPH_FLOOR_GIB": "4.0", "PF_WS_FLOOR_GIB": "3.5", "GRAPHS_MAX": "16",
+             "PROGRAMS_MAX": "32", "DRAFT_GRAPHS_MAX": "16", "VISION_MALLOC_TUNING": "0",
+             "VISION_IDLE_UNLOAD_S": "600"},
+        )
+        self.assertEqual(mod_code, 0, mod_out)
+        self.assertEqual(base_out, mod_out)
+
+    def test_lower_context_warns_only_when_pool_tokens_is_defaulted(self):
+        code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "PREPARE": "0", "CONTEXT": "131072"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("POOL_TOKENS=1572864", out)
+        self.assertIn("POOL_TOKENS=524288", out)
+
+        code2, out2 = self.run_script(["start.sh"], {
+            "DRY_RUN": "1", "PREPARE": "0", "CONTEXT": "131072", "POOL_TOKENS": "1572864",
+        })
+        self.assertEqual(code2, 0, out2)
+        self.assertNotIn("To reduce KV memory", out2)
+        self.assertNotIn("still POOL_TOKENS=", out2)
+
+
+class VisionIdleUnload(StartRestart):
+    """VISION_IDLE_UNLOAD_S validates 0..999999 and forwards --idle-unload-s on head and worker."""
+
+    def test_dry_run_and_validation(self):
+        for on_worker in ("0", "1"):
+            with self.subTest(on_worker=on_worker):
+                code, out = self.run_script(["start.sh"], {
+                    "DRY_RUN": "1", "PREPARE": "0", "VISION": "1", "VISION_ON_WORKER": on_worker,
+                    "FABRIC_PEER": "192.0.2.2", "VISION_IDLE_UNLOAD_S": "600",
+                })
+                self.assertEqual(code, 0, out)
+                self.assertIn("idle_unload_s=600", out)
+        for bad in ("-1", "1000000", "60.5", "abc"):
+            with self.subTest(bad=bad):
+                code, out = self.run_script(["start.sh", "restart"], {
+                    "DRY_RUN": "1", "PREPARE": "0", "VISION": "1", "VISION_IDLE_UNLOAD_S": bad,
+                })
+                self.assertNotEqual(code, 0, out)
+                self.assertIn("VISION_IDLE_UNLOAD_S must be", out)
+
+
+class MemguardDiagnostics(ScriptTest):
+    """memguard.sh logs trigger reason, pre-kill meminfo summary, and failed docker kill codes."""
+
+    def run_guard_once(self, meminfo_text, docker_exit=0, floor="2.0", hold="0.3", hard="1", tag="a"):
+        memfile = self.tmp / f"meminfo-{tag}"
+        memfile.write_text(meminfo_text)
+        log = self.tmp / f"memguard-{tag}.log"
+        pidfile = self.tmp / f"memguard-{tag}.pid"
+        docker_bin = self.tmp / "bin" / "docker"
+        docker_bin.write_text(
+            f"#!/bin/sh\necho \"$*\" >> '{self.tmp / 'mg-docker.log'}'\nexit {docker_exit}\n"
+        )
+        docker_bin.chmod(0o755)
+        env = {**self.env, "MEMGUARD_MEMINFO": str(memfile)}
+        with subprocess.Popen([BASH, str(self.repo / "scripts/memguard.sh"), "run",
+                               NAME, floor, str(log), str(pidfile), hold, hard],
+                              env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as p:
+            try:
+                deadline = time.monotonic() + 8.0
+                while time.monotonic() < deadline:
+                    if log.exists():
+                        txt = log.read_text()
+                        if ("killed container" in txt or "docker kill exited" in txt) and "meminfo:" in txt:
+                            break
+                    time.sleep(0.1)
+            finally:
+                p.terminate()
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+        return log.read_text() if log.exists() else ""
+
+    def test_sustained_and_hard_trigger_log_meminfo_and_kill_errors(self):
+        low_soft = (
+            "MemTotal:       125829120 kB\n"
+            "MemFree:          524288 kB\n"
+            "MemAvailable:    1572864 kB\n"
+            "AnonPages:       4194304 kB\n"
+            "SUnreclaim:       524288 kB\n"
+        )
+        out = self.run_guard_once(low_soft, docker_exit=0, floor="2.0", hold="0.3", hard="1", tag="soft")
+        self.assertIn("trigger=sustained", out)
+        self.assertIn("killed container " + NAME, out)
+        self.assertIn("meminfo:", out)
+        self.assertIn("MemAvailable=1536MiB", out)
+        self.assertIn("AnonPages=4096MiB", out)
+
+        low_hard = low_soft.replace("1572864", "524288")
+        out_hard = self.run_guard_once(low_hard, docker_exit=1, floor="2.0", hold="10", hard="1", tag="hard")
+        self.assertIn("trigger=hard", out_hard)
+        self.assertIn("docker kill exited 1", out_hard)
+        self.assertIn("MemAvailable=512MiB", out_hard)
+
+    def test_failed_kill_retries_immediately_without_five_second_sleep(self):
+        low_hard = (
+            "MemTotal:       125829120 kB\n"
+            "MemFree:          262144 kB\n"
+            "MemAvailable:     524288 kB\n"
+        )
+        memfile = self.tmp / "meminfo-retry"
+        memfile.write_text(low_hard)
+        log = self.tmp / "memguard-retry.log"
+        pidfile = self.tmp / "memguard-retry.pid"
+        attempts = self.tmp / "kill-attempts"
+        docker_bin = self.tmp / "bin" / "docker"
+        docker_bin.write_text(
+            f"#!{BASH}\n"
+            f"n=$(cat '{attempts}' 2>/dev/null || echo 0)\n"
+            f"n=$((n + 1)); echo \"$n\" > '{attempts}'\n"
+            "if (( n == 1 )); then exit 1; fi\n"
+            "exit 0\n"
+        )
+        docker_bin.chmod(0o755)
+        env = {**self.env, "MEMGUARD_MEMINFO": str(memfile)}
+        t0 = time.monotonic()
+        with subprocess.Popen([BASH, str(self.repo / "scripts/memguard.sh"), "run",
+                               NAME, "2.0", str(log), str(pidfile), "10", "1"],
+                              env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as p:
+            try:
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    if log.exists() and "killed container " + NAME in log.read_text():
+                        break
+                    time.sleep(0.05)
+                elapsed = time.monotonic() - t0
+            finally:
+                p.terminate()
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+        txt = log.read_text() if log.exists() else ""
+        self.assertIn("docker kill exited 1", txt)
+        self.assertIn("killed container " + NAME, txt)
+        self.assertLess(elapsed, 2.5, f"retry after failed kill took too long: {elapsed:.2f}s\n{txt}")
+
+
+class ForegroundLifecycle(ScriptTest):
+    """start.sh foreground() resists transient SSH/inspect/logs/wait failures and stops cleanly on confirmed exits."""
+
+    def setup_foreground_harness(self):
+        self.state_dir = self.tmp / "fg-state"
+        self.state_dir.mkdir()
+        (self.sim / "image").write_text("")
+        # Stateful fake docker supporting scripted inspect/ps/wait/logs/stop behavior per host.
+        fake_docker = self.tmp / "bin" / "docker"
+        fake_docker.write_text(f"""#!{BASH}
+h=${{SIM_HOST:-head}}; d="{self.state_dir}/$h"; mkdir -p "$d"
+echo "$h docker $*" >> "{self.sim}/docker.log"
+cmd=$1; shift
+case "$cmd" in
+  image) echo image-ident; exit 0 ;;
+  rm) exit 0 ;;
+  run)
+    echo true > "$d/running"
+    echo 0 > "$d/exit_code"
+    echo aabbccddeeff001122334455
+    exit 0 ;;
+  inspect)
+    if [[ -f "$d/inspect_fail_once" ]]; then
+      rm -f "$d/inspect_fail_once"
+      echo "transient inspect error" >&2
+      exit 1
+    fi
+    if [[ -f "$d/inspect_always_fail" ]]; then
+      echo "inspect failed" >&2
+      exit 1
+    fi
+    if [[ -f "$d/missing" || ! -f "$d/running" ]]; then
+      echo "Error: No such object" >&2
+      exit 1
+    fi
+    running=$(cat "$d/running" 2>/dev/null || echo false)
+    code=$(cat "$d/exit_code" 2>/dev/null || echo 0)
+    if [[ "$*" == *"ExitCode"* ]]; then
+      echo "$running $code"
+    else
+      echo "$running"
+    fi
+    exit 0 ;;
+  ps)
+    if [[ -f "$d/ps_fail" ]]; then exit 1; fi
+    if [[ ! -f "$d/missing" && -f "$d/running" ]]; then
+      echo "aabbccddeeff001122334455 {NAME}"
+      echo "{NAME}"
+    fi
+    exit 0 ;;
+  logs)
+    echo "log-stream-started"
+    if [[ -f "$d/logs_eof_once" ]]; then
+      rm -f "$d/logs_eof_once"
+      exit 0
+    fi
+    while [[ "$(cat "$d/running" 2>/dev/null || echo false)" == true ]]; do sleep 0.05; done
+    exit 0 ;;
+  wait)
+    if [[ -f "$d/wait_fail_once" ]]; then
+      rm -f "$d/wait_fail_once"
+      exit 1
+    fi
+    while [[ "$(cat "$d/running" 2>/dev/null || echo false)" == true ]]; do sleep 0.05; done
+    cat "$d/exit_code" 2>/dev/null || echo 0
+    exit 0 ;;
+  stop)
+    echo "$h stop $*" >> "{self.state_dir}/stops.log"
+    if [[ -f "$d/stop_fail_once" ]]; then
+      rm -f "$d/stop_fail_once"
+      echo "transient stop failure" >&2
+      exit 1
+    fi
+    echo false > "$d/running"
+    exit 0 ;;
+esac
+exit 0
+""")
+        fake_docker.chmod(0o755)
+        # Keep stop.sh fast & traceable on SIGTERM.
+        (self.repo / "stop.sh").write_text(f"#!/usr/bin/env bash\necho stop-sh >> '{self.state_dir}/stops.log'\nexit 0\n")
+        (self.repo / "stop.sh").chmod(0o755)
+        # Stub detect_links/memavail so foreground() starts immediately without host networking checks.
+        with (self.repo / "scripts/nodes.sh").open("a") as f:
+            f.write("\ndetect_links() { MASTER_ADDR=127.0.0.1; NODE_DEV=(d d); NODE_HCAS=(h h); NODE_GID=(0 0); LINK_HEAD_ADDR=(127.0.0.1 127.0.0.1); LINK_WORKER_ADDR=('' 127.0.0.2); }\n")
+
+    def spawn_foreground(self, extra=None):
+        env = {
+            **self.env,
+            "PREPARE": "0",
+            "FOREGROUND": "1",
+            "MIN_AVAIL_GIB": "0",
+            "FOREGROUND_POLL_S": "0.15",
+            "FOREGROUND_CONFIRM_S": "0.15",
+            "FOREGROUND_WAIT_POLL_S": "0.1",
+            "FOREGROUND_LOG_BACKOFF_S": "0.1",
+            **(extra or {}),
+        }
+        return subprocess.Popen([BASH, "start.sh"], cwd=self.repo, env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def wait_running(self, host="head"):
+        p = self.state_dir / host / "running"
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if p.exists() and p.read_text().strip() == "true":
+                return
+            time.sleep(0.05)
+        self.fail(f"{host} never marked running")
+
+    def test_transient_ssh_inspect_logs_and_wait_errors_do_not_kill_pair(self):
+        self.setup_foreground_harness()
+        (self.state_dir / "head").mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "w1").mkdir(parents=True, exist_ok=True)
+        # Trigger log-stream EOF and transient docker wait failure on head, plus inspect failure on worker while ps still lists it.
+        (self.state_dir / "head" / "logs_eof_once").write_text("")
+        (self.state_dir / "head" / "wait_fail_once").write_text("")
+        (self.state_dir / "w1" / "inspect_always_fail").write_text("")
+        p = self.spawn_foreground()
+        try:
+            self.wait_running("head")
+            self.wait_running("w1")
+            # Let several poll cycles pass with flaky SSH too; pair must stay up.
+            time.sleep(0.45)
+            self.flaky("w1")
+            time.sleep(0.45)
+            self.assertIsNone(p.poll(), "foreground exited prematurely on transient errors")
+            self.assertFalse((self.state_dir / "stops.log").exists())
+            # Now simulate rank 0 exiting with memguard exit 137 -> must propagate 137 and stop rank 1.
+            (self.sim / "flaky").unlink()
+            (self.state_dir / "head" / "exit_code").write_text("137\n")
+            (self.state_dir / "head" / "running").write_text("false\n")
+            out, err = p.communicate(timeout=8)
+            self.assertEqual(p.returncode, 137, out + err)
+            # Log follower reconnected after the initial EOF.
+            self.assertGreaterEqual(out.count("log-stream-started"), 2, out)
+            self.assertIn("w1 stop", (self.state_dir / "stops.log").read_text())
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+
+    def test_transient_local_inspect_and_stop_failures_do_not_disable_watchdog(self):
+        self.setup_foreground_harness()
+        (self.state_dir / "head").mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "head" / "inspect_fail_once").write_text("")
+        (self.state_dir / "head" / "stop_fail_once").write_text("")
+        p = self.spawn_foreground()
+        try:
+            self.wait_running("head")
+            self.wait_running("w1")
+            # Let a poll pass with local inspect failing once, then stop worker -> watchdog must still stop head (retrying stop once).
+            time.sleep(0.35)
+            (self.state_dir / "w1" / "running").write_text("false\n")
+            out, err = p.communicate(timeout=8)
+            self.assertEqual(p.returncode, 1, out + err)
+            self.assertIn("failed to stop rank 0", out + err)
+            stops = (self.state_dir / "stops.log").read_text()
+            self.assertGreaterEqual(stops.count("head stop"), 2, stops)
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+
+    def test_confirmed_worker_stop_stops_head_and_exits_nonzero(self):
+        self.setup_foreground_harness()
+        p = self.spawn_foreground()
+        try:
+            self.wait_running("head")
+            self.wait_running("w1")
+            (self.state_dir / "w1" / "running").write_text("false\n")
+            out, err = p.communicate(timeout=8)
+            self.assertEqual(p.returncode, 1, out + err)
+            self.assertIn("confirmed stopped", out + err)
+            self.assertIn("head stop", (self.state_dir / "stops.log").read_text())
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+
+    def test_confirmed_worker_missing_stops_head_and_exits_nonzero(self):
+        self.setup_foreground_harness()
+        p = self.spawn_foreground()
+        try:
+            self.wait_running("head")
+            self.wait_running("w1")
+            (self.state_dir / "w1" / "missing").write_text("")
+            out, err = p.communicate(timeout=8)
+            self.assertEqual(p.returncode, 1, out + err)
+            self.assertIn("confirmed missing", out + err)
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+
+    def test_sigterm_runs_stop_sh_and_exits_promptly(self):
+        self.setup_foreground_harness()
+        p = self.spawn_foreground()
+        try:
+            self.wait_running("head")
+            self.wait_running("w1")
+            time.sleep(0.25)
+            p.send_signal(signal.SIGTERM)
+            out, err = p.communicate(timeout=8)
+            self.assertEqual(p.returncode, 130, out + err)
+            self.assertIn("stop-sh", (self.state_dir / "stops.log").read_text())
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+
+    def test_sigterm_during_active_ssh_probe_terminates_probe_promptly(self):
+        self.setup_foreground_harness()
+        probe_pid_file = self.state_dir / "slow-ssh.pid"
+        fake_ssh = self.tmp / "bin" / "ssh"
+        fake_ssh.write_text(
+            f"#!{BASH}\n"
+            "while [[ \"$1\" == -o ]]; do shift 2; done\n"
+            "host=$1; shift\n"
+            f"if [[ \"$*\" == *State.Running* ]]; then echo $$ > '{probe_pid_file}'; exec sleep 30; fi\n"
+            f"mkdir -p \"{self.sim}/home/$host\"\n"
+            f"SIM_HOST=$host HOME=\"{self.sim}/home/$host\" exec {BASH} -c \"$*\"\n"
+        )
+        fake_ssh.chmod(0o755)
+        p = self.spawn_foreground({"FOREGROUND_POLL_S": "0.1"})
+        try:
+            self.wait_running("head")
+            self.wait_running("w1")
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not probe_pid_file.exists():
+                time.sleep(0.05)
+            self.assertTrue(probe_pid_file.exists(), "slow SSH probe never started")
+            ssh_pid = int(probe_pid_file.read_text().strip())
+            p.send_signal(signal.SIGTERM)
+            out, err = p.communicate(timeout=5)
+            self.assertEqual(p.returncode, 130, out + err)
+            # Confirm the underlying SSH probe process itself was terminated (not orphaned).
+            dead = False
+            for _ in range(20):
+                try:
+                    os.kill(ssh_pid, 0)
+                except ProcessLookupError:
+                    dead = True
+                    break
+                time.sleep(0.05)
+            self.assertTrue(dead, f"SSH probe PID {ssh_pid} survived SIGTERM")
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
 
 
 if __name__ == "__main__":

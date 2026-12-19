@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: krunkosaurus <krunkosaurus@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 21:49:36 +0200
+Subject: [PATCH] dsv41: 0102 test both decode budgets before a session
+ snapshot
+
+From PR #230 (krunkosaurus).
+---
+ .../deepseek_v41/kv/vision_pieces_test.zig    | 27 ++++++++++++++++---
+ 1 file changed, 24 insertions(+), 3 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/kv/vision_pieces_test.zig b/zig/src/families/deepseek_v41/kv/vision_pieces_test.zig
+index 24cb2c9e..4f191052 100644
+--- a/zig/src/families/deepseek_v41/kv/vision_pieces_test.zig
++++ b/zig/src/families/deepseek_v41/kv/vision_pieces_test.zig
+@@ -479,8 +479,16 @@ test "vision pieces: no marks: a final save inside an image moves before it; saf
+     try t.expectEqual(@as(usize, 0), p2.n_cuts);
+ }
+ 
+-test "vision pieces: marks: the planner ends a piece at a mark, the round's budget to the others" {
+-    var p = sched.Planner.init(t.allocator, .{ .rows = 2048, .sessions = true });
++test "vision pieces: marks: the default decode budget splits the last piece before the snapshot" {
++    try checkPlannerMarks(.{ .rows = 2048, .sessions = true }, true);
++}
++
++test "vision pieces: marks: uncapped decoding reaches the snapshot in one last piece" {
++    try checkPlannerMarks(.{ .rows = 2048, .decode_rows = 0, .sessions = true }, false);
++}
++
++fn checkPlannerMarks(settings: sched.Settings, capped: bool) !void {
++    var p = sched.Planner.init(t.allocator, settings);
+     defer p.deinit();
+     try p.seqs.append(t.allocator, .{ .key = 1, .n = 6147, .submitted = 0, .done = 4096, .save_at = sched.snapshotPoint(6147) });
+     try p.seqs.append(t.allocator, .{ .key = 2, .n = 33, .submitted = 1, .done = 0, .save_at = null });
+@@ -493,10 +501,23 @@ test "vision pieces: marks: the planner ends a piece at a mark, the round's budg
+     try t.expectEqual(@as(usize, 2), out.items.len);
+     try t.expectEqual(sched.Piece{ .key = 2, .start = 0, .end = 32, .save = false }, out.items[0]);
+     try t.expectEqual(sched.Piece{ .key = 1, .start = 4096, .end = 4608, .save = false }, out.items[1]);
++    try t.expectEqualSlices(usize, &.{2}, finals.items);
++    // Key 2 is now decoding, so the planner applies the configured per-round cap.
+     try p.plan(null, &out, &finals);
++    try t.expectEqual(@as(usize, 1), out.items.len);
+     try t.expectEqual(sched.Piece{ .key = 1, .start = 4608, .end = 5120, .save = false }, out.items[0]);
++    if (capped) {
++        try p.plan(null, &out, &finals);
++        try t.expectEqual(@as(usize, 1), out.items.len);
++        try t.expectEqual(sched.Piece{ .key = 1, .start = 5120, .end = 5632, .save = false }, out.items[0]);
++    }
++    try p.plan(null, &out, &finals);
++    try t.expectEqual(@as(usize, 1), out.items.len);
++    try t.expectEqual(sched.Piece{ .key = 1, .start = if (capped) 5632 else 5120, .end = 6144, .save = true }, out.items[0]);
+     try p.plan(null, &out, &finals);
+-    try t.expectEqual(sched.Piece{ .key = 1, .start = 5120, .end = 6144, .save = true }, out.items[0]);
++    try t.expectEqual(@as(usize, 1), out.items.len);
++    try t.expectEqual(sched.Piece{ .key = 1, .start = 6144, .end = 6146, .save = false }, out.items[0]);
++    try t.expectEqualSlices(usize, &.{1}, finals.items);
+ }
+ 
+ test "vision pieces: marks: a piece passes its marks in order, its own end once" {
+-- 
+2.43.0
+

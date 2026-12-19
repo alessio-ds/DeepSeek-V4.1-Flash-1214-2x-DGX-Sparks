@@ -1,0 +1,195 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: krunkosaurus <krunkosaurus@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 21:48:45 +0200
+Subject: [PATCH] dsv41: 0099 give the oldest prefill an optional share
+ (TF_DSV41_PREFILL_OLDEST_PCT)
+
+Fixes #238 (from PR #239, krunkosaurus).
+---
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ zig/src/families/deepseek_v41/kv/sched.zig    | 120 +++++++++++++++++-
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ 3 files changed, 121 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index a77d1371..cf820207 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 124, 74, 45, 54 }, counts);
++    try t.expectEqual([4]usize{ 124, 75, 45, 54 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kv/sched.zig b/zig/src/families/deepseek_v41/kv/sched.zig
+index 03f6da1c..712b9229 100644
+--- a/zig/src/families/deepseek_v41/kv/sched.zig
++++ b/zig/src/families/deepseek_v41/kv/sched.zig
+@@ -170,6 +170,7 @@ pub const Floor = struct {
+ pub const Settings = struct {
+     rows: u64 = 2048, // TF_DSV41_PREFILL_ROWS: rows of prompt a round (the forward's segment)
+     decode_rows: u64 = 512, // TF_DSV41_PREFILL_DECODE_ROWS: cap rows/round while decoders are active (0: uncapped)
++    oldest_pct: u64 = 0, // TF_DSV41_PREFILL_OLDEST_PCT: reserve for the oldest prefill, 0 disables it
+     short: u64 = 512, // TF_DSV41_BATCH_SHORT: prompts with at most this many tokens left go every round
+     share: f64 = 0.5, // TF_DSV41_PREFILL_SHARE
+     long_prompt: u64 = 32768, // TF_DSV41_LONG_PROMPT / TF_DSV41_PREFILL_CONCURRENT (0: no limit)
+@@ -184,6 +185,10 @@ pub const Settings = struct {
+         var s: Settings = .{};
+         if (try envInt("TF_DSV41_PREFILL_ROWS")) |v| s.rows = v;
+         if (try envInt("TF_DSV41_PREFILL_DECODE_ROWS")) |v| s.decode_rows = v;
++        if (try envInt("TF_DSV41_PREFILL_OLDEST_PCT")) |pct| {
++            if (pct > 100) return error.BadSettings;
++            s.oldest_pct = pct;
++        }
+         if (try envInt("TF_DSV41_BATCH_SHORT")) |v| s.short = v;
+         if (try envFloat("TF_DSV41_PREFILL_SHARE")) |v| s.share = v;
+         if (try envInt("TF_DSV41_LONG_PROMPT")) |v| s.long_prompt = v;
+@@ -499,12 +504,35 @@ pub const Planner = struct {
+                 return la < lb or (la == lb and a.submitted < b.submitted);
+             }
+         }.less);
++        // Reserve a minimum for the oldest prompt when eligible. Spend slack
++        // on the usual shortest-first pass, including on that arrival itself.
++        // A session cut may make even a very long prompt need only a few rows.
++        var oldest: ?*Seq = null;
++        var reserved: u64 = 0;
++        if (p.s.oldest_pct != 0 and waiting.items.len > 1 and budget != 0) {
++            var first = waiting.items[0];
++            for (waiting.items[1..]) |candidate| {
++                if (candidate.submitted < first.submitted) first = candidate;
++            }
++            if (first != waiting.items[0] and (allow or first.n - 1 - first.done <= p.s.short)) {
++                const fraction: u64 = @intCast(@as(u128, budget) * p.s.oldest_pct / 100);
++                const share = @min(budget, @max(grid, fraction / grid * grid));
++                reserved = pieceEnd(first.done, first.target(), share, grid) - first.done;
++                oldest = first;
++            }
++        }
+         for (waiting.items) |x| {
+             const left = x.n - 1 - x.done;
+             if (budget == 0) break;
+             if (decoding and p.fair.rounds == 0) continue;
+             if (left > p.s.short and !allow) continue;
+-            const end = pieceEnd(x.done, x.target(), budget, grid);
++            if (x == oldest) reserved = 0;
++            const spend = budget -| reserved;
++            if (spend == 0) continue;
++            const end = pieceEnd(x.done, x.target(), spend, grid);
++            // pieceEnd normally guarantees one grid step, even if it would
++            // consume the rows that this round has set aside for the oldest.
++            if (reserved != 0 and end - x.done > spend) continue;
+             const save = x.save_at != null and end == x.save_at.?;
+             try out.append(p.gpa, .{ .key = x.key, .start = x.done, .end = end, .save = save, .run = !x.damaged });
+             // a piece is at least one grid step and may overrun the budget: saturating to 0 ends the round
+@@ -625,3 +653,93 @@ test {
+     _ = @import("sched_test.zig");
+     _ = @import("sched_crash_test.zig");
+ }
++
++test "oldest share also uses the unclaimed part of a round after short requests" {
++    var p = Planner.init(std.testing.allocator, .{ .rows = 1024, .oldest_pct = 25 });
++    defer p.deinit();
++    var out: std.ArrayList(Piece) = .empty;
++    defer out.deinit(p.gpa);
++    var finals: std.ArrayList(usize) = .empty;
++    defer finals.deinit(p.gpa);
++    try p.seqs.append(p.gpa, .{ .key = 1, .n = 206770, .submitted = 1, .done = 0, .save_at = null });
++    try p.seqs.append(p.gpa, .{ .key = 2, .n = 17, .submitted = 2, .done = 0, .save_at = null });
++    try p.plan(null, &out, &finals);
++    try std.testing.expectEqualSlices(usize, &.{2}, finals.items);
++    try std.testing.expectEqual(@as(u64, 1008), p.seqs.items[0].done);
++    try std.testing.expectEqual(@as(usize, 2), out.items.len);
++    p.ended(2);
++    try p.seqs.append(p.gpa, .{ .key = 3, .n = 30000, .submitted = 3, .done = 0, .save_at = null });
++    try p.plan(null, &out, &finals);
++    try std.testing.expectEqualSlices(Piece, &.{
++        .{ .key = 3, .start = 0, .end = 768, .save = false },
++        .{ .key = 1, .start = 1008, .end = 1264, .save = false },
++    }, out.items);
++}
++
++test "an admitted long prompt keeps making progress beside a rolling set of shorter turns" {
++    const t = std.testing;
++    for ([_]u64{ 0, 25 }) |pct| {
++        var p = Planner.init(t.allocator, .{ .oldest_pct = pct, .rows = 1024 });
++        defer p.deinit();
++        var out: std.ArrayList(Piece) = .empty;
++        defer out.deinit(p.gpa);
++        var finals: std.ArrayList(usize) = .empty;
++        defer finals.deinit(p.gpa);
++        try p.seqs.append(p.gpa, .{ .key = 1, .n = 206770, .submitted = 1, .done = 0, .save_at = null });
++        var next: usize = 2;
++        var finished: usize = 0;
++        var turn: usize = 0;
++        while (turn < 808 and !p.seqs.items[0].decoding) : (turn += 1) {
++            while (p.seqs.items.len < 4) : (next += 1) {
++                try p.seqs.append(p.gpa, .{ .key = next, .n = 16385, .submitted = @floatFromInt(next), .done = 0, .save_at = null });
++            }
++            const before = p.seqs.items[0].done;
++            try p.plan(null, &out, &finals);
++            const after = p.seqs.items[0].done;
++            if (pct == 0) try t.expectEqual(before, after) else try t.expect(after - before >= 256 or after == 206769);
++            for (finals.items) |k| if (k != 1) {
++                p.ended(k);
++                finished += 1;
++            };
++            p.after(0.25, 0);
++        }
++        try t.expect(finished > 30);
++        try t.expectEqual(@as(u64, if (pct == 0) 0 else 206769), p.seqs.items[0].done);
++    }
++}
++
++test "oldest reservation respects mark cuts, save points and decode fairness" {
++    var p = Planner.init(std.testing.allocator, .{ .rows = 1024, .oldest_pct = 25, .decode_rows = 512 });
++    defer p.deinit();
++    var out: std.ArrayList(Piece) = .empty;
++    defer out.deinit(p.gpa);
++    var finals: std.ArrayList(usize) = .empty;
++    defer finals.deinit(p.gpa);
++    try p.seqs.append(p.gpa, .{ .key = 1, .n = 206770, .submitted = 1, .done = 0, .save_at = 176 });
++    try p.seqs.append(p.gpa, .{ .key = 2, .n = 30000, .submitted = 2, .done = 0, .save_at = null });
++    try p.seqs.append(p.gpa, .{ .key = 3, .n = 9, .submitted = 3, .done = 8, .save_at = null, .decoding = true });
++    p.setCuts(1, &.{48});
++    p.fair.rounds = 0;
++    try p.plan(null, &out, &finals);
++    try std.testing.expectEqual(@as(usize, 0), out.items.len);
++    p.after(0.125, 0.01);
++    try p.plan(null, &out, &finals);
++    try std.testing.expectEqual(@as(usize, 0), out.items.len);
++    p.after(0, 0.25);
++    try p.plan(null, &out, &finals);
++    try std.testing.expectEqualSlices(Piece, &.{
++        .{ .key = 2, .start = 0, .end = 464, .save = false },
++        .{ .key = 1, .start = 0, .end = 48, .save = false },
++    }, out.items);
++    p.after(0.125, 0.25);
++    try p.plan(null, &out, &finals);
++    try std.testing.expectEqualSlices(Piece, &.{
++        .{ .key = 2, .start = 464, .end = 848, .save = false },
++        .{ .key = 1, .start = 48, .end = 176, .save = true },
++    }, out.items);
++    try std.testing.expectEqual(null, p.seqs.items[0].save_at);
++    p.ended(1);
++    p.after(0.125, 0.25);
++    try p.plan(null, &out, &finals);
++    try std.testing.expectEqualSlices(Piece, &.{.{ .key = 2, .start = 848, .end = 1360, .save = false }}, out.items);
++}
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 4ce27447..8ec73002 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -112,6 +112,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_KV_SPLIT_UNION_MIB", .scope = .dsv41, .kind = .u64, .max = std.math.maxInt(i64) >> 20, .forms = "a whole MiB count from 0 to 8796093022207" },
+     .{ .name = "TF_DSV41_PREFILL_ROWS", .scope = .dsv41, .kind = .u64, .trim = " ", .forms = "a whole unsigned 64-bit row count" },
+     .{ .name = "TF_DSV41_PREFILL_DECODE_ROWS", .scope = .dsv41, .kind = .u64, .trim = " ", .forms = "a whole unsigned 64-bit row count (cap prefill rows per round while decoders are active; 0 disables)" },
++    .{ .name = "TF_DSV41_PREFILL_OLDEST_PCT", .scope = .dsv41, .kind = .u64, .trim = " ", .max = 100, .forms = "an integer percentage from 0 to 100 (minimum share for the oldest prefill, 0 disables)" },
+     .{ .name = "TF_DSV41_INDEX_BUDGET_MIB", .scope = .dsv41, .kind = .u64, .trim = " ", .min = 1, .max = 4096, .forms = "a whole MiB count from 1 to 4096" },
+     .{ .name = "TF_DSV41_BATCH_SHORT", .scope = .dsv41, .kind = .u64, .trim = " ", .forms = "a whole unsigned 64-bit token count" },
+     .{ .name = "TF_DSV41_LONG_PROMPT", .scope = .dsv41, .kind = .u64, .trim = " ", .min = 1, .forms = "a whole token count of at least 1" },
+-- 
+2.43.0
+

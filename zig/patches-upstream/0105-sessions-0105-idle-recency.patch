@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: krunkosaurus <krunkosaurus@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 21:49:37 +0200
+Subject: [PATCH] sessions: 0105 preserve idle chat LRU order for a hot shared
+ prefix
+
+From PR #245 (krunkosaurus).
+---
+ zig/src/sessions/store.zig                |  5 +++-
+ zig/src/sessions/store_residency_test.zig | 30 +++++++++++++++++++++++
+ 2 files changed, 34 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/sessions/store.zig b/zig/src/sessions/store.zig
+index 4bec3456..40004b88 100644
+--- a/zig/src/sessions/store.zig
++++ b/zig/src/sessions/store.zig
+@@ -477,7 +477,10 @@ pub const Store = struct {
+     const Chat = struct { leaf: u32, recency: u64 };
+ 
+     fn chatLess(_: void, a: Chat, b: Chat) bool {
+-        return a.recency < b.recency or (a.recency == b.recency and a.leaf < b.leaf);
++        // A shared prefix can give several chats the same recency. enforce
++        // visits leaves oldest first and std.mem.sort is stable, so preserve
++        // that order on a tie. A reused entry id says nothing about age.
++        return a.recency < b.recency;
+     }
+ 
+     /// A chat is live while a slot maps its leaf's first page.
+diff --git a/zig/src/sessions/store_residency_test.zig b/zig/src/sessions/store_residency_test.zig
+index 456d527b..5bd373e2 100644
+--- a/zig/src/sessions/store_residency_test.zig
++++ b/zig/src/sessions/store_residency_test.zig
+@@ -127,3 +127,33 @@ test "Residency rollback: promotion rollback respects a file evicted by a commit
+ test "Residency rollback: promotion rollback preserves a file still in the Disk registry" {
+     try run(false);
+ }
++
++test "idle chats with a hot shared prefix evict the least recently used leaf" {
++    var pool = try pm.Pool.init(a, .{ .families = &fams, .page = 4 }, 64, 1, 0);
++    defer pool.deinit();
++    var host = try ps.HostPool.init(a, &pool);
++    defer host.deinit();
++    var bounds: [4]Bound = @splat(.{});
++    var s = try sm.Store.init(a, std.testing.io, &pool, host.store(), null, .{ .chats = 1 });
++    defer s.deinit();
++    const slot = try pool.newSlot(8);
++    defer _ = slot.releaseAll() catch {};
++    var ids: [4]u32 = undefined;
++    for ([_][]const i32{ &.{1}, &.{ 1, 2 }, &.{ 1, 3 }, &.{ 1, 4 } }, 0..) |tokens, i| {
++        // Revisit the first sibling. A new request then restores the shared
++        // prefix. The next save can only keep one of the two idle siblings.
++        if (i == 3) {
++            _ = try s.restoreRam(ids[1], slot);
++            _ = try slot.releaseAll();
++            _ = try s.restoreRam(ids[0], slot);
++        }
++        try slot.ensure(tokens.len);
++        ids[i] = (try s.save(slot, bounds[i].value(), tokens, 7, 0)).?;
++        _ = try slot.releaseAll();
++    }
++    try std.testing.expectEqual(@as(u32, 2), s.resident().chats);
++    try std.testing.expectEqual(@as(usize, 0), bounds[0].released); // shared
++    try std.testing.expectEqual(@as(usize, 0), bounds[1].released); // revisited
++    try std.testing.expectEqual(@as(usize, 1), bounds[2].released); // oldest
++    try std.testing.expectEqual(@as(usize, 0), bounds[3].released); // new
++}
+-- 
+2.43.0
+

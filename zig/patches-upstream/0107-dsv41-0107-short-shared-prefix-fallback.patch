@@ -1,0 +1,70 @@
+From 0dad9aba0fc9dc4bcea1bfc89c52a99752c0f78f Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 00:55:42 +0200
+Subject: [PATCH 107/110] dsv41: 0107 reuse an earlier shared system boundary
+ when the end mark is too close
+
+---
+ zig/src/families/deepseek_v41/kv/marks.zig | 35 +++++++++++++++++++++-
+ 1 file changed, 34 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/families/deepseek_v41/kv/marks.zig b/zig/src/families/deepseek_v41/kv/marks.zig
+index 2c5f1d5d..bdc93ac9 100644
+--- a/zig/src/families/deepseek_v41/kv/marks.zig
++++ b/zig/src/families/deepseek_v41/kv/marks.zig
+@@ -56,7 +56,7 @@ pub fn systemLen(h: Hints) u64 {
+ pub fn plan(n: u64, at: u64, limit: u64, final: ?u64, h: Hints, r: Rules, out: *[max_cuts]u64) []const u64 {
+     var k: usize = 0;
+     const end: u64 = final orelse (@min(limit, n) / r.grid * r.grid);
+-    var cand: [3]?u64 = .{ null, null, null };
++    var cand: [4]?u64 = @splat(null);
+     const sys = systemLen(h);
+     if (sys > 0) {
+         // the last message start strictly inside the system block: its last system message's own start
+@@ -66,6 +66,17 @@ pub fn plan(n: u64, at: u64, limit: u64, final: ?u64, h: Hints, r: Rules, out: *
+         };
+         cand[0] = last_in;
+         cand[1] = sys;
++        // Short user turns can put the end of a long system block too close
++        // to the final save. Try the deepest earlier shared prefix supplied
++        // by the server only after the usual marks, including rewind.
++        if (sys <= limit and sys / r.grid * r.grid > end -| r.gap) {
++            var earlier: u64 = 0;
++            for (h.shared) |x| {
++                const cut = @as(u64, x) / r.grid * r.grid;
++                if (cut <= end -| r.gap) earlier = @max(earlier, cut);
++            }
++            if (earlier > 0) cand[3] = earlier;
++        }
+     }
+     if (n >= r.rewind_min and end > r.gap) {
+         var rewind: ?u64 = if (end >= r.tail) end - r.tail else null;
+@@ -161,3 +172,25 @@ test "marks stay inside the snapshotable part, past the resume, apart from each
+     // never below session_min, never at or past the final save
+     try t.expectEqualSlices(u64, &.{3984}, plan(4000, 0, 3999, 3984, .{ .starts = &.{ 1, 40, 3990 }, .shared = &.{40} }, .{}, &buf));
+ }
++
++test "short turns keep a shared system prefix before the final save" {
++    var buf: [max_cuts]u64 = undefined;
++    // 3,260 system rows plus a short variable user turn. The server
++    // supplies system_len - 2048, system_len - 512, system_len.
++    const block: Hints = .{ .shared = &.{ 1212, 2748, 3260 } };
++    try t.expectEqualSlices(u64, &.{ 2736, 3408 }, plan(3421, 0, 3420, 3408, block, .{}, &buf));
++    try t.expectEqualSlices(u64, &.{ 2736, 3456 }, plan(3465, 0, 3464, 3456, block, .{}, &buf));
++    // Keep the full system mark when it fits, including exact gap equality.
++    try t.expectEqualSlices(u64, &.{ 3248, 3760 }, plan(3762, 0, 3761, 3760, block, .{}, &buf));
++    // The former mark is not a new save when we already resumed there.
++    try t.expectEqualSlices(u64, &.{3408}, plan(3421, 2736, 3420, 3408, block, .{}, &buf));
++    try t.expectEqualSlices(u64, &.{3408}, plan(3421, 0, 3420, 3408, block, .{ .max = 0 }, &buf));
++    // Respect an earlier image boundary and never invent a shared cut.
++    try t.expectEqualSlices(u64, &.{3200}, plan(3421, 0, 3200, 3200, block, .{}, &buf));
++    try t.expectEqualSlices(u64, &.{3408}, plan(3421, 0, 3420, 3408, .{ .shared = &.{3260} }, .{}, &buf));
++    const unordered: Hints = .{ .shared = &.{ 3260, 2748, 1212 } };
++    try t.expectEqualSlices(u64, &.{ 2736, 3408 }, plan(3421, 0, 3420, 3408, unordered, .{}, &buf));
++    // The default rewind mark must win a conflict with the fallback.
++    const long: Hints = .{ .shared = &.{ 1680, 3216, 3728 } };
++    try t.expectEqualSlices(u64, &.{ 3072, 4096 }, plan(4097, 0, 4096, 4096, long, .{}, &buf));
++}
+-- 
+2.43.0
+

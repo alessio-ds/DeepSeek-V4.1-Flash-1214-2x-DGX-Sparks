@@ -392,3 +392,148 @@ memguard_stop() {
     worker "$i" "[ -x $MEMGUARD_REMOTE_DIR/memguard.sh ] && $MEMGUARD_REMOTE_DIR/memguard.sh stop $MEMGUARD_REMOTE_DIR/memguard.pid; true" 2>/dev/null || true
   done
 }
+
+# Bounded local docker helper so a hung daemon cannot stall lifecycle probes indefinitely.
+# Pass DOCKER_TIMEOUT_S to override the default 15s client timeout (e.g. for docker stop -t 30).
+_docker_bounded() {
+  local limit=${DOCKER_TIMEOUT_S:-15}
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$limit" docker "$@"
+  else
+    docker "$@"
+  fi
+}
+
+# Resilient local container wait: distinguishes transient docker-wait/daemon errors from confirmed exit.
+# Prints the container's numeric exit code on stdout (1 if confirmed missing) and returns 0.
+container_wait_code() {
+  local target=$1 poll_s=${2:-2} out state running code list_out rc tmpout="" cpid="" is_hex=0 cid cname found
+  [[ "$target" =~ ^[0-9a-f]{12,64}$ ]] && is_hex=1
+  tmpout=$(mktemp "${TMPDIR:-/tmp}/dsv41-wait.XXXXXX") || tmpout=""
+  trap '[[ -n "$cpid" ]] && { kill "$cpid" 2>/dev/null || true; wait "$cpid" 2>/dev/null || true; }; [[ -n "$tmpout" ]] && rm -f -- "$tmpout"; exit 130' INT TERM
+  while :; do
+    out=""
+    if [[ -n "$tmpout" ]]; then
+      : > "$tmpout"
+      docker wait "$target" > "$tmpout" 2>/dev/null & cpid=$!
+      rc=0; wait "$cpid" 2>/dev/null || rc=$?; cpid=""
+      (( rc == 0 )) && out=$(cat "$tmpout" 2>/dev/null || true)
+      if (( rc == 0 )) && [[ "$out" =~ ^[0-9]+$ ]]; then
+        rm -f -- "$tmpout"
+        trap - INT TERM
+        echo "$out"
+        return 0
+      fi
+    fi
+    if state=$(_docker_bounded inspect -f '{{.State.Running}} {{.State.ExitCode}}' "$target" 2>/dev/null); then
+      read -r running code <<< "$state"
+      if [[ "$running" == false && "$code" =~ ^[0-9]+$ ]]; then
+        [[ -n "$tmpout" ]] && rm -f -- "$tmpout"
+        trap - INT TERM
+        echo "$code"
+        return 0
+      fi
+      if [[ "$running" == true ]]; then
+        [[ -n "$tmpout" ]] && warn "docker wait for $target returned unexpectedly while container is still running; retrying"
+        sleep "$poll_s" & cpid=$!; wait "$cpid" 2>/dev/null || true; cpid=""
+        continue
+      fi
+    fi
+    rc=0
+    list_out=$(_docker_bounded ps -a --no-trunc --format '{{.ID}} {{.Names}}' 2>/dev/null) || rc=$?
+    if (( rc == 0 )); then
+      found=0
+      while IFS=' ' read -r cid cname _; do
+        [[ -n "$cid" ]] || continue
+        if [[ "$cid" == "$target" || "$cname" == "$target" ]] || { (( is_hex )) && [[ "$cid" == "$target"* ]]; }; then
+          found=1
+          break
+        fi
+      done <<< "$list_out"
+      if (( ! found )); then
+        [[ -n "$tmpout" ]] && rm -f -- "$tmpout"
+        trap - INT TERM
+        echo 1
+        return 0
+      fi
+    fi
+    warn "transient error waiting on container $target; retrying"
+    sleep "$poll_s" & cpid=$!; wait "$cpid" 2>/dev/null || true; cpid=""
+  done
+}
+
+# Single-SSH tri-state probe for worker rank container: prints running | stopped | missing | unknown.
+# Spawns ssh directly as a tracked child so SIGTERM terminates the underlying SSH process immediately.
+worker_container_state() {
+  local i=$1 c=$2 q remote_cmd out="" tmp="" spid="" rc=0
+  [[ -z "${WORKER_DOWN[$i]:-}" ]] || { echo unknown; return 0; }
+  printf -v q '%q' "$c"
+  tmp=$(mktemp "${TMPDIR:-/tmp}/dsv41-wstate.XXXXXX") || { echo unknown; return 0; }
+  trap '[[ -n "$spid" ]] && { kill "$spid" 2>/dev/null || true; wait "$spid" 2>/dev/null || true; }; rm -f -- "$tmp"; exit 130' INT TERM
+  remote_cmd="
+    _d() { if command -v timeout >/dev/null 2>&1; then timeout 15 docker \"\$@\"; else docker \"\$@\"; fi; }
+    if s=\$(_d inspect -f '{{.State.Running}}' $q 2>/dev/null); then
+      case \"\$s\" in
+        true)  echo running; exit 0 ;;
+        false) echo stopped; exit 0 ;;
+        *)     echo unknown; exit 0 ;;
+      esac
+    fi
+    if names=\$(_d ps -a --format '{{.Names}}' 2>/dev/null); then
+      found=0
+      while IFS= read -r name; do
+        if [[ \"\$name\" == $q ]]; then
+          found=1
+          break
+        fi
+      done <<< \"\$names\"
+      if (( found )); then
+        echo unknown
+      else
+        echo missing
+      fi
+    else
+      echo unknown
+    fi
+  "
+  ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 "$(worker_host "$i")" \
+    "bash -c $(printf '%q' "$remote_cmd")" > "$tmp" 2>/dev/null & spid=$!
+  wait "$spid" 2>/dev/null || rc=$?
+  spid=""
+  (( rc == 0 )) && out=$(cat "$tmp" 2>/dev/null || true)
+  rm -f -- "$tmp"
+  trap - INT TERM
+  case "$out" in
+    running|stopped|missing|unknown) echo "$out" ;;
+    *) echo unknown ;;
+  esac
+}
+
+# Protocol-level health check from rank 0 to the vision sidecar (4-byte LE JSON frame + 8-byte LE payload len).
+vision_ready() {
+  python3 - "$1" <<'PY' >/dev/null 2>&1
+import json, socket, struct, sys
+
+def recv_exact(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("short read")
+        buf.extend(chunk)
+    return bytes(buf)
+
+host, port = sys.argv[1].rsplit(":", 1)
+with socket.create_connection((host, int(port)), timeout=2) as s:
+    s.settimeout(2)
+    req = b'{"ping":true}'
+    s.sendall(struct.pack("<I", len(req)) + req)
+    (hdr_len,) = struct.unpack("<I", recv_exact(s, 4))
+    if hdr_len > 65536:
+        raise ValueError("oversized pong header")
+    hdr = json.loads(recv_exact(s, hdr_len))
+    (payload_len,) = struct.unpack("<Q", recv_exact(s, 8))
+    if hdr.get("ok") is not True or payload_len != 0:
+        raise ValueError("unexpected pong")
+PY
+}

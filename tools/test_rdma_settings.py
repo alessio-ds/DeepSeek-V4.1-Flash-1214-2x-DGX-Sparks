@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise launcher RDMA limits before it can contact either Spark."""
+"""Exercise current RoCE settings without contacting either Spark."""
 import os
 from pathlib import Path
 import shutil
@@ -11,30 +11,24 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class RdmaSettingsTest(unittest.TestCase):
-    def test_bounds_before_worker_setup(self):
+    def test_rank_transport_settings(self):
         with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            (root / "scripts").mkdir()
-            for name in ("start.sh", "scripts/config.sh", "scripts/nodes.sh", "scripts/port.sh", "scripts/memavail.sh"):
-                shutil.copy2(ROOT / name, root / name)
-            env = {"PATH": os.environ["PATH"], "HOME": folder, "ABLIT": "0", "IMAGE": "rdma-settings-test"}
-            cases = [
-                ({"RDMA_IDLE_S": "0", "RDMA_NAP_US": "1"}, "WORKER is not set"),
-                ({"RDMA_IDLE_S": "3600", "RDMA_NAP_US": "1000000"}, "WORKER is not set"),
-                ({"RDMA_IDLE_S": "3600.1"}, "RDMA_IDLE_S is 0 to 3600"),
-                ({"RDMA_IDLE_S": "99999999999999999999999999"}, "RDMA_IDLE_S is 0 to 3600"),
-                ({"RDMA_NAP_US": "0"}, "RDMA_NAP_US is 1 to 1000000"),
-                ({"RDMA_NAP_US": "1000001"}, "RDMA_NAP_US is 1 to 1000000"),
-                ({"RDMA_NAP_US": "99999999999999999999999999"}, "RDMA_NAP_US is 1 to 1000000"),
-            ]
-            for settings, message in cases:
-                with self.subTest(settings=settings):
+            scripts = Path(folder) / "scripts"
+            scripts.mkdir()
+            shutil.copy2(ROOT / "scripts/config.sh", scripts)
+            for chunk in ["0", "128"]:
+                with self.subTest(chunk=chunk):
+                    env = dict(PATH=os.environ["PATH"], HOME=folder, IMAGE="mock", ROCE_CHUNKED_KB=chunk,
+                               ROCE_BLOCKS="4", ROCE_CPU="3", PLAN_TIMEOUT="75")
                     result = subprocess.run(
-                        ["bash", str(root / "start.sh")], env=env | settings,
-                        capture_output=True, text=True, timeout=10,
-                    )
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn(message, result.stderr)
+                        ["bash", "-euc", 'source scripts/config.sh; dsv41_engine_env args; printf "%s\\n" "${args[@]}"'],
+                        env=env, cwd=folder, capture_output=True, text=True, timeout=10, check=True)
+                    lines = result.stdout.splitlines()
+                    for value in ("TF_TP_WORLD=2", "TF_COMM_BACKEND=roce", "TF_TP_PLAN_LINK=rdma",
+                                  "TF_TP_ROCE_CPU=3", "TF_TP_ROCE_BLOCKS=4", "TF_TP_PLAN_TIMEOUT=75"):
+                        self.assertEqual(lines.count(value), 1, value)
+                    self.assertEqual([s for s in lines if s.startswith("TF_TP_ROCE_CHUNKED_KB=")],
+                                     [] if chunk == "0" else ["TF_TP_ROCE_CHUNKED_KB=128"])
 
 
 if __name__ == "__main__":

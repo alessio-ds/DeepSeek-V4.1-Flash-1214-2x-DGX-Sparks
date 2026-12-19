@@ -1,0 +1,369 @@
+From f20e74e2e4725cb6a6c98b2fc59ab500a84daf81 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 21:49:36 +0200
+Subject: [PATCH 100/106] server: 0100 recover DSML missing string= attribute
+ and preserve valid sibling invokes
+
+Fixes #176. Accepts DSML parameters omitting the string= attribute (parsing finite JSON when valid, else string) in both whole and streaming parsers, and isolates per-invoke parameter parse errors so a malformed sibling invoke no longer discards valid invokes in the same block.
+---
+ zig/src/server/tool_dsml.zig             | 101 ++++++++++++++++-------
+ zig/src/server/tool_dsml_reply_test.zig  |  99 ++++++++++++++++++++++
+ zig/src/server/tool_dsml_stream.zig      |  27 ++++--
+ zig/src/server/tool_dsml_stream_test.zig |   2 +-
+ zig/src/server/tool_stream.zig           |  15 +++-
+ 5 files changed, 204 insertions(+), 40 deletions(-)
+
+diff --git a/zig/src/server/tool_dsml.zig b/zig/src/server/tool_dsml.zig
+index 116d2d5c..296f6269 100644
+--- a/zig/src/server/tool_dsml.zig
++++ b/zig/src/server/tool_dsml.zig
+@@ -86,7 +86,76 @@ fn allSpace(s: []const u8) bool {
+     return reply_text.pyStrip(s).len == 0;
+ }
+ 
+-/// Every invoke of a block's inside in spelling ``sp``, or Invalid when anything in it is not a well-formed invoke.
++/// Strict finiteness check for inferred JSON values: rejects NaN and +/-Infinity (including numeric overflow like 1e400).
++pub fn allFiniteFloats(v: Value) bool {
++    return switch (v) {
++        .float => |f| std.math.isFinite(f),
++        .array => |items| for (items) |item| {
++            if (!allFiniteFloats(item)) break false;
++        } else true,
++        .object => |obj| for (obj.values()) |item| {
++            if (!allFiniteFloats(item)) break false;
++        } else true,
++        else => true,
++    };
++}
++
++const ParamKind = enum { string, typed, inferred };
++
++/// Parses the parameters inside a single DSML ``<invoke>`` body; returns null if any parameter is malformed.
++fn parseInvokeBody(a: Allocator, body: []const u8, sp: *const Spelling) Allocator.Error!?*json.Object {
++    const arguments = try json.newObject(a);
++    var p: usize = 0;
++    var kept: usize = 0;
++    var residue: std.ArrayList(u8) = .empty;
++    while (find(body, sp.param_open, p)) |ps| {
++        p = ps + 1;
++        const ns = ps + sp.param_open.len;
++        const nq = std.mem.indexOfScalarPos(u8, body, ns, '"') orelse continue;
++        const flag = body[nq..];
++        const kind: ParamKind = if (std.mem.startsWith(u8, flag, "\" string=\"true\">"))
++            .string
++        else if (std.mem.startsWith(u8, flag, "\" string=\"false\">"))
++            .typed
++        else if (std.mem.startsWith(u8, flag, "\">"))
++            .inferred
++        else
++            continue;
++        const flag_len: usize = switch (kind) {
++            .string => "\" string=\"true\">".len,
++            .typed => "\" string=\"false\">".len,
++            .inferred => "\">".len,
++        };
++        const v_start = nq + flag_len;
++        const pe = find(body, sp.param_close, v_start) orelse continue;
++        const value = body[v_start..pe];
++        try residue.appendSlice(a, body[kept..ps]);
++        kept = pe + sp.param_close.len;
++        p = kept;
++        switch (kind) {
++            .string => try arguments.put(a, body[ns..nq], .{ .string = value }),
++            .typed => switch (try json.parseText(a, value)) {
++                .ok => |v| {
++                    if (!tool_params.finiteJson(value) or !tool_params.finiteDecoded(v)) return null;
++                    try arguments.put(a, body[ns..nq], v);
++                },
++                .err => return null,
++            },
++            .inferred => switch (try json.parseText(a, value)) {
++                .ok => |v| {
++                    if (!tool_params.finiteJson(value) or !allFiniteFloats(v)) return null;
++                    try arguments.put(a, body[ns..nq], v);
++                },
++                .err => try arguments.put(a, body[ns..nq], .{ .string = value }),
++            },
++        }
++    }
++    try residue.appendSlice(a, body[kept..]);
++    if (!allSpace(residue.items)) return null;
++    return arguments;
++}
++
++/// Every invoke of a block's inside in spelling ``sp``, or Invalid when any invoke or outer markup is malformed.
+ pub fn calls(a: Allocator, block: []const u8, sp: *const Spelling) Error![]Call {
+     var out: std.ArrayList(Call) = .empty;
+     var at: usize = 0;
+@@ -101,35 +170,7 @@ pub fn calls(a: Allocator, block: []const u8, sp: *const Spelling) Error![]Call
+         at = e + sp.invoke_close.len;
+         pos = at;
+         const body = block[q + 2 .. e];
+-        const arguments = try json.newObject(a);
+-        var p: usize = 0;
+-        var kept: usize = 0;
+-        var residue: std.ArrayList(u8) = .empty;
+-        while (find(body, sp.param_open, p)) |ps| {
+-            p = ps + 1;
+-            const ns = ps + sp.param_open.len;
+-            const nq = std.mem.indexOfScalarPos(u8, body, ns, '"') orelse continue;
+-            const flag = body[nq..];
+-            const is_string = std.mem.startsWith(u8, flag, "\" string=\"true\">");
+-            if (!is_string and !std.mem.startsWith(u8, flag, "\" string=\"false\">")) continue;
+-            const v_start = nq + (if (is_string) "\" string=\"true\">".len else "\" string=\"false\">".len);
+-            const pe = find(body, sp.param_close, v_start) orelse continue;
+-            const value = body[v_start..pe];
+-            try residue.appendSlice(a, body[kept..ps]);
+-            kept = pe + sp.param_close.len;
+-            p = kept;
+-            if (is_string) {
+-                try arguments.put(a, body[ns..nq], .{ .string = value });
+-            } else switch (try json.parseText(a, value)) {
+-                .ok => |v| {
+-                    if (!tool_params.finiteJson(value) or !tool_params.finiteDecoded(v)) return error.Invalid;
+-                    try arguments.put(a, body[ns..nq], v);
+-                },
+-                .err => return error.Invalid,
+-            }
+-        }
+-        try residue.appendSlice(a, body[kept..]);
+-        if (!allSpace(residue.items)) return error.Invalid;
++        const arguments = (try parseInvokeBody(a, body, sp)) orelse return error.Invalid;
+         try out.append(a, .{ .name = reply_text.pyStrip(block[name_start..q]), .arguments = .{ .object = arguments } });
+     }
+     if (out.items.len == 0 or !allSpace(block[at..])) return error.Invalid;
+diff --git a/zig/src/server/tool_dsml_reply_test.zig b/zig/src/server/tool_dsml_reply_test.zig
+index b1e1730c..89bce3f5 100644
+--- a/zig/src/server/tool_dsml_reply_test.zig
++++ b/zig/src/server/tool_dsml_reply_test.zig
+@@ -150,3 +150,102 @@ test "a DSML block that breaks after its header: the whole reply keeps it as tex
+     try std.testing.expectEqualStrings("stop", seen[1].finish);
+     try std.testing.expectEqualStrings(seen[0].content, seen[1].content);
+ }
++
++test "DSML parameter omitting string= parses finite JSON or string, whole and streamed (#176)" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const body = try chatBody(a, t.tools_text, ",\"max_tokens\":2000");
++    for (spellings) |*sp| {
++        const first = try t.invoke(a, sp, "lookup", &.{ .{ "__labels__", false, "{\"running\":\"Searching\",\"completed\":\"Done\"}" }, .{ "q", true, "first" } });
++        const second = try std.mem.concat(a, u8, &.{
++            sp.invoke_open,  "lookup\">\n",
++            sp.param_open,   "__labels__\">{\"running\":\"Second\",\"completed\":\"Done\"}",
++            sp.param_close,  "\n",
++            sp.param_open,   "q\">plain text",
++            sp.param_close,  "\n",
++            sp.invoke_close,
++        });
++        const seen = try agree(a, try t.block(a, sp, &.{ first, second }), body);
++        try std.testing.expectEqual(@as(usize, 2), seen.calls);
++        try std.testing.expectEqualStrings("{\"__labels__\":{\"running\":\"Searching\",\"completed\":\"Done\"},\"q\":\"first\"}{\"__labels__\":{\"running\":\"Second\",\"completed\":\"Done\"},\"q\":\"plain text\"}", seen.args);
++        try std.testing.expectEqualStrings("tool_calls", seen.finish);
++    }
++}
++
++test "DSML malformed parameter in sibling invoke rejects whole block without duplicating streamed calls (#176)" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const body = try chatBody(a, t.tools_text, ",\"max_tokens\":2000");
++    const sp = &spellings[1];
++    const good = try t.invoke(a, sp, "lookup", &.{.{ "q", true, "valid" }});
++    const bad_colon = try std.mem.concat(a, u8, &.{ sp.invoke_open, "lookup\">", sp.param_open, "__labels__\": {\"running\":\"x\"}", sp.param_close, sp.invoke_close });
++    const bad_flag = try std.mem.concat(a, u8, &.{ sp.invoke_open, "lookup\">", sp.param_open, "q\" string=\"yes\">x", sp.param_close, sp.invoke_close });
++    for ([_][]const u8{ bad_colon, bad_flag }) |bad| {
++        const seen = try both(a, try t.block(a, sp, &.{ good, bad }), body, false);
++        try std.testing.expectEqual(@as(usize, 0), seen[0].calls);
++        try std.testing.expectEqualStrings("stop", seen[0].finish);
++        // Streaming must NOT re-emit the already-streamed valid call after sibling rejection.
++        try std.testing.expectEqual(@as(usize, 2), seen[1].calls);
++        try std.testing.expectEqualStrings("{\"q\":\"valid\"}", seen[1].args);
++        try std.testing.expectEqualStrings("stop", seen[1].finish);
++    }
++}
++
++test "DSML inferred numeric overflow (1e400) is rejected whole and streamed (#176)" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const body = try chatBody(a, t.tools_text, ",\"max_tokens\":2000");
++    const sp = &spellings[1];
++    for ([_][]const u8{ "1e400", "{\"nested\":[1e400]}" }) |bad_val| {
++        const inv = try std.mem.concat(a, u8, &.{ sp.invoke_open, "lookup\">", sp.param_open, "n\">", bad_val, sp.param_close, sp.invoke_close });
++        const seen = try both(a, try t.block(a, sp, &.{inv}), body, false);
++        try std.testing.expectEqual(@as(usize, 0), seen[0].calls);
++        try std.testing.expectEqualStrings("stop", seen[0].finish);
++        try std.testing.expectEqualStrings("stop", seen[1].finish);
++    }
++}
++
++test "DSML cross-chunk rollback on inferred NaN/1e400 never expands empty output list or forgets flushed calls (#176)" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const sp = &spellings[1];
++    const tools = (try json.parse(a, t.tools_text)).ok.array;
++    // Case 1: block 1 completes, block 2 begins with inferred NaN in chunk 1, closes in chunk 2.
++    {
++        var streamer = try @import("tool_stream.zig").Streamer.init(a, tools);
++        const first_block = try t.block(a, sp, &.{try t.invoke(a, sp, "lookup", &.{.{ "q", true, "ok" }})});
++        const chunk1 = try std.mem.concat(a, u8, &.{ first_block, sp.open, sp.invoke_open, "lookup\">", sp.param_open, "n\">NaN" });
++        var out1: std.ArrayList(json.Value) = .empty;
++        try streamer.feed(chunk1, &out1);
++        try std.testing.expect(out1.items.len > 0);
++        const chunk2 = try std.mem.concat(a, u8, &.{ chunk1, sp.param_close, sp.invoke_close, sp.close });
++        var out2: std.ArrayList(json.Value) = .empty;
++        try streamer.feed(chunk2, &out2);
++        try std.testing.expectEqual(@as(usize, 0), out2.items.len);
++        try std.testing.expectEqual(@as(usize, 0), out2.capacity);
++        try std.testing.expect(streamer.streamed);
++        try std.testing.expect(streamer.state == .abort);
++    }
++    // Case 2: single block emits valid invoke 0 in chunk 1 (streamed_start=false), then hits inferred 1e400 in chunk 2.
++    // streamed MUST stay true so final response handling never replays invoke 0.
++    {
++        var streamer = try @import("tool_stream.zig").Streamer.init(a, tools);
++        const good = try t.invoke(a, sp, "lookup", &.{.{ "q", true, "ok" }});
++        const chunk1 = try std.mem.concat(a, u8, &.{ sp.open, good, sp.invoke_open, "lookup\">", sp.param_open, "n\">1e400" });
++        var out1: std.ArrayList(json.Value) = .empty;
++        try streamer.feed(chunk1, &out1);
++        try std.testing.expect(out1.items.len > 0);
++        try std.testing.expect(streamer.streamed);
++        const chunk2 = try std.mem.concat(a, u8, &.{ chunk1, sp.param_close, sp.invoke_close, sp.close });
++        var out2: std.ArrayList(json.Value) = .empty;
++        try streamer.feed(chunk2, &out2);
++        try std.testing.expectEqual(@as(usize, 0), out2.items.len);
++        try std.testing.expect(streamer.streamed);
++        try std.testing.expectEqual(@as(i64, 1), streamer.index);
++        try std.testing.expect(streamer.state == .abort);
++    }
++}
+diff --git a/zig/src/server/tool_dsml_stream.zig b/zig/src/server/tool_dsml_stream.zig
+index ce15b976..21eafc2e 100644
+--- a/zig/src/server/tool_dsml_stream.zig
++++ b/zig/src/server/tool_dsml_stream.zig
+@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
+ 
+ const string_flag = "\" string=\"true\">";
+ const json_flag = "\" string=\"false\">";
++const bare_flag = "\">";
+ 
+ /// What the Streamer does after the DSML state machine ran: go on, wait for text, or parse the block at its closer.
+ pub const Next = enum { more, wait, rejected, invalid, outside };
+@@ -26,8 +27,11 @@ pub const Dsml = struct {
+     name: []const u8 = "", // the open invoke's offered name
+     sent: usize = 0, // the block's headers that went out
+     typed: bool = false, // the open value is JSON (``string="false"``)
++    inferred: bool = false, // the open value omitted ``string=...``: finite JSON if valid, else string
+     value_sent: usize = 0, // the open value's next byte to send
+     output_start: usize = 0, // deltas belonging to earlier blocks stay if this one is invalid
++    emitted_end: usize = 0, // end of `out` after the previous feed() while in this DSML block
++    flushed: bool = false, // true once deltas from this block were already flushed on an earlier chunk
+     index_start: i64 = -1,
+     streamed_start: bool = false,
+ };
+@@ -52,7 +56,7 @@ pub fn cut(s: anytype, text: []const u8, out: *std.ArrayList(Value)) Allocator.E
+     if (d.stage != .value) return;
+     const end = text.len - closerTail(text[@min(d.from, text.len)..], d.sp);
+     try sendValue(s, text, end, out);
+-    if (d.typed) try send(s, out, try s.a.dupe(u8, s.buffer.items)); // the value's JSON never closed
++    if (d.typed or d.inferred) try send(s, out, try s.a.dupe(u8, s.buffer.items)); // the value never closed
+     s.pos = end;
+ }
+ 
+@@ -133,14 +137,17 @@ fn key(s: anytype, text: []const u8, out: *std.ArrayList(Value)) Allocator.Error
+     d.at = at;
+     const flag = text[at..];
+     const typed = std.mem.startsWith(u8, flag, json_flag);
+-    if (!typed and !std.mem.startsWith(u8, flag, string_flag)) {
+-        return if (std.mem.startsWith(u8, string_flag, flag) or std.mem.startsWith(u8, json_flag, flag)) .wait else .rejected;
++    const is_string = std.mem.startsWith(u8, flag, string_flag);
++    const inferred = !typed and !is_string and std.mem.startsWith(u8, flag, bare_flag);
++    if (!typed and !is_string and !inferred) {
++        return if (std.mem.startsWith(u8, string_flag, flag) or std.mem.startsWith(u8, json_flag, flag) or std.mem.startsWith(u8, bare_flag, flag)) .wait else .rejected;
+     }
+     const quoted = try json.quote(s.a, text[d.from..at], .{ .ascii = false });
+-    try send(s, out, try std.mem.concat(s.a, u8, &.{ if (s.args_open) "," else "{", quoted, if (typed) ":" else ":\"" }));
++    try send(s, out, try std.mem.concat(s.a, u8, &.{ if (s.args_open) "," else "{", quoted, if (typed or inferred) ":" else ":\"" }));
+     s.args_open = true;
+     d.typed = typed;
+-    d.from = at + (if (typed) json_flag.len else string_flag.len);
++    d.inferred = inferred;
++    d.from = at + (if (typed) json_flag.len else if (is_string) string_flag.len else bare_flag.len);
+     d.at = d.from;
+     d.value_sent = d.from;
+     s.buffer.clearRetainingCapacity();
+@@ -169,6 +176,14 @@ fn value(s: anytype, text: []const u8, out: *std.ArrayList(Value)) Allocator.Err
+         };
+         if (!tool_params.finiteJson(s.buffer.items) or !tool_params.finiteDecoded(v)) return .invalid;
+         try send(s, out, try json.stringify(s.a, v, .{ .ascii = false, .compact = true }));
++    } else if (d.inferred) {
++        switch (try json.parseText(s.a, s.buffer.items)) {
++            .ok => |v| {
++                if (!tool_params.finiteJson(s.buffer.items) or !tool_dsml.allFiniteFloats(v)) return .invalid;
++                try send(s, out, try json.stringify(s.a, v, .{ .ascii = false, .compact = true }));
++            },
++            .err => try send(s, out, try json.quote(s.a, s.buffer.items, .{ .ascii = false })),
++        }
+     } else try send(s, out, "\"");
+     d.at = e + d.sp.param_close.len;
+     d.stage = .params;
+@@ -184,7 +199,7 @@ fn send(s: anytype, out: *std.ArrayList(Value), piece: []const u8) Allocator.Err
+ fn sendValue(s: anytype, text: []const u8, end: usize, out: *std.ArrayList(Value)) Allocator.Error!void {
+     const d = &s.dsml;
+     if (end <= d.value_sent) return;
+-    if (d.typed) try s.buffer.appendSlice(s.a, text[d.value_sent..end]) else try send(s, out, try s.esc(text[d.value_sent..end]));
++    if (d.typed or d.inferred) try s.buffer.appendSlice(s.a, text[d.value_sent..end]) else try send(s, out, try s.esc(text[d.value_sent..end]));
+     d.value_sent = end;
+ }
+ 
+diff --git a/zig/src/server/tool_dsml_stream_test.zig b/zig/src/server/tool_dsml_stream_test.zig
+index 468b77be..e1270f0e 100644
+--- a/zig/src/server/tool_dsml_stream_test.zig
++++ b/zig/src/server/tool_dsml_stream_test.zig
+@@ -221,7 +221,7 @@ pub fn lateBreaks(a: Allocator, sp: *const Spelling) ![]const []const u8 {
+     var out: std.ArrayList([]const u8) = .empty;
+     for ([_][]const []const u8{
+         &.{ sp.open, sp.invoke_open, "lookup\">", sp.param_open, "q\" string=\"yes\">a", sp.param_close, sp.invoke_close, sp.close },
+-        &.{ sp.open, sp.invoke_open, "lookup\">", sp.param_open, "q\">a", sp.param_close, sp.invoke_close, sp.close },
++        &.{ sp.open, sp.invoke_open, "lookup\">", sp.param_open, "q\" string=>a", sp.param_close, sp.invoke_close, sp.close },
+         &.{ sp.open, sp.invoke_open, "lookup\">", sp.param_open, "n\" string=\"false\">{oops", sp.param_close, sp.param_open, "q", q, "b", sp.param_close, sp.invoke_close, sp.close },
+         &.{ sp.open, sp.invoke_open, "lookup\">", sp.param_open, "q", q, "<tool_call><function=lookup></function></tool_call>" }, // never closed
+         &.{ first, sp.close }, // the block closed with its invoke open
+diff --git a/zig/src/server/tool_stream.zig b/zig/src/server/tool_stream.zig
+index 22ff0f9b..b721b566 100644
+--- a/zig/src/server/tool_stream.zig
++++ b/zig/src/server/tool_stream.zig
+@@ -140,6 +140,13 @@ pub const Streamer = struct {
+ 
+     /// The deltas the reply's ``text`` (its whole answer so far) adds.
+     pub fn feed(s: *Streamer, text: []const u8, out: *std.ArrayList(Value)) Allocator.Error!void {
++        if (s.state == .dsml and out.items.len < s.dsml.emitted_end) {
++            if (s.dsml.sent > 0) s.dsml.flushed = true;
++            s.dsml.output_start = out.items.len;
++        }
++        defer if (s.state == .dsml) {
++            s.dsml.emitted_end = out.items.len;
++        };
+         while (s.state != .abort) {
+             const rest = text[@min(s.pos, text.len)..];
+             switch (s.state) {
+@@ -481,9 +488,11 @@ pub const Streamer = struct {
+             .wait => return false,
+             .outside => return true,
+             .invalid => {
+-                out.items.len = s.dsml.output_start;
+-                s.index = s.dsml.index_start;
+-                s.streamed = s.dsml.streamed_start;
++                out.items.len = @min(out.items.len, s.dsml.output_start);
++                if (!s.dsml.flushed) {
++                    s.index = s.dsml.index_start;
++                    s.streamed = s.dsml.streamed_start;
++                }
+                 s.state = .abort;
+                 return false;
+             },
+-- 
+2.43.0
+

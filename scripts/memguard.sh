@@ -10,8 +10,8 @@
 # Usage: memguard.sh start <container> <floor GiB> <log file> <pid file> [hold seconds [hard floor GiB]]
 #                                                       (replaces a guard already running for the pid file)
 #        memguard.sh stop <pid file>
-# The engine keeps its own reserve (TENSORFOLD_MEMORY_RESERVE_GIB, 12.2 GiB by default) free, so a healthy rank stays well
-# above a floor of a few GiB; only something else eating into the reserve (or a reserve set too low) trips this.
+# The engine has its own runtime floors (FLOOR_HARD_GIB / GRAPH_FLOOR_GIB / PF_WS_FLOOR_GIB), so a healthy rank stays
+# above MEMGUARD_GIB; this watchdog is the last-resort safeguard against unified-memory lockups.
 set -u
 
 stamp() { date '+%Y-%m-%d %H:%M:%S'; }
@@ -30,16 +30,37 @@ stop_guard() {
 # a sleep a signal ends at once (a plain sleep holds the guard's exit handler back until it is over)
 nap() { sleep "$1" & wait $!; }
 
+meminfo_summary() {
+  awk '
+    /^(MemTotal|MemFree|MemAvailable|Buffers|Cached|Mapped|Dirty|Writeback|AnonPages|Shmem|Slab|SReclaimable|SUnreclaim|Unevictable|Mlocked|SwapFree):/ {
+      k = $1; sub(/:$/, "", k)
+      printf "%s%s=%dMiB", (n++ ? " " : ""), k, int($2 / 1024)
+    }
+    END { if (n) printf "\n" }
+  ' "${MEMGUARD_MEMINFO:-/proc/meminfo}" 2>/dev/null
+}
+
 run_guard() {
-  local c=$1 floor_kb hard_kb log=$3 pidfile=$4 hold_us a snap now since=0 low_min=0 hard_low=0 floor_gib=$2 hold=${5:-4} hard_gib=${6:-1}
+  # EPOCHREALTIME uses the locale's decimal separator. Strip a literal dot
+  # below and parse the fractional GiB and second settings in the same locale.
+  export LC_ALL=C
+  local c=$1 floor_kb hard_kb log=$3 pidfile=$4 hold_us a snap="" memsnap="" host now since=0 low_min=0 hard_low=0 floor_gib=$2 hold=${5:-4} hard_gib=${6:-1} trigger elapsed_ms kill_rc fail_streak=0
   floor_kb=$(awk -v g="$floor_gib" 'BEGIN {printf "%d", g * 1048576}')
   hard_kb=$(awk -v g="$hard_gib" 'BEGIN {printf "%d", g * 1048576}')
   hold_us=$(awk -v h="$hold" 'BEGIN {printf "%d", h * 1000000}')
-  snap=$(mktemp "${TMPDIR:-/tmp}/memguard-snap.XXXXXX") || snap=/dev/null
+  snap=$(mktemp "${TMPDIR:-/tmp}/memguard-snap.XXXXXX") || snap=""
+  memsnap=$(mktemp "${TMPDIR:-/tmp}/memguard-mem.XXXXXX") || memsnap=""
+  host=$(hostname 2>/dev/null || echo unknown)
   mkdir -p "$(dirname "$log")" "$(dirname "$pidfile")"
   echo $$ > "$pidfile"
-  trap '[[ "$(cat "$pidfile" 2>/dev/null)" == "$$" ]] && rm -f "$pidfile"; rm -f "$snap"; exit 0' TERM INT
-  echo "$(stamp) memguard: watching $c, floor $floor_gib GiB for $hold s, hard floor $hard_gib GiB (MemAvailable $(( $(avail_kb) / 1048576 )) GiB now)" >> "$log"
+  _mg_cleanup() {
+    [[ "$(cat "$pidfile" 2>/dev/null)" == "$$" ]] && rm -f -- "$pidfile"
+    [[ -z "$snap" ]] || rm -f -- "$snap"
+    [[ -z "$memsnap" ]] || rm -f -- "$memsnap"
+  }
+  trap '_mg_cleanup' EXIT
+  trap 'exit 0' TERM INT
+  echo "$(stamp) memguard: watching $c on $host, floor $floor_gib GiB for $hold s, hard floor $hard_gib GiB (MemAvailable $(( $(avail_kb) / 1048576 )) GiB now)" >> "$log"
   while nap 0.25; do
     a=$(avail_kb)
     now=${EPOCHREALTIME/./}
@@ -47,26 +68,39 @@ run_guard() {
       if (( since )); then
         echo "$(stamp) memguard: MemAvailable was under the $floor_gib GiB floor for $(( (now - since) / 1000 )) ms (lowest $(( low_min / 1024 )) MiB) and recovered: no kill" >> "$log"
       fi
-      since=0; hard_low=0; continue
+      since=0; hard_low=0; fail_streak=0; continue
     fi
     if (( ! since )); then since=$now; low_min=$a; fi
     (( a < low_min )) && low_min=$a
     if (( a < hard_kb )); then (( ++hard_low )); else hard_low=0; fi
     # the hard floor needs two samples (a single read can be a glitch), the soft floor needs HOLD seconds under it throughout
     if (( hard_low < 2 && now - since < hold_us )); then continue; fi
-    since=0; hard_low=0
+    if (( hard_low >= 2 )); then trigger=hard; else trigger=sustained; fi
+    elapsed_ms=$(( (now - since) / 1000 ))
     # Kill first, log afterwards: on a machine that is already thrashing every command ahead of the kill costs time. The
-    # process snapshot runs beside it (it shows who else holds the memory); docker kill fails when the container is not running.
-    ps -eo rss,pid,comm --sort=-rss 2>/dev/null | head -6 > "$snap" &
-    if timeout 20 docker kill "$c" >/dev/null 2>&1; then
-      wait
+    # process and meminfo snapshots run beside it (they capture pre-reclaim state); docker kill fails when the container is not running.
+    ps -eo rss,pid,comm --sort=-rss 2>/dev/null | head -6 > "${snap:-/dev/null}" &
+    meminfo_summary > "${memsnap:-/dev/null}" &
+    kill_rc=0
+    timeout 20 docker kill "$c" >/dev/null 2>&1 || kill_rc=$?
+    wait
+    if (( kill_rc == 0 )); then
+      since=0; hard_low=0; fail_streak=0
       {
-        echo "$(stamp) memguard: MemAvailable $(( a / 1024 )) MiB (lowest $(( low_min / 1024 )) MiB) was under the $floor_gib GiB floor for $hold s or under the $hard_gib GiB hard floor: killed container $c"
-        sed 's/^/    /' "$snap"
+        echo "$(stamp) memguard: trigger=$trigger host=$host container=$c sample=$(( a / 1024 ))MiB lowest=$(( low_min / 1024 ))MiB elapsed=${elapsed_ms}ms floor=${floor_gib}GiB/${hold}s hard=${hard_gib}GiB: killed container $c"
+        [[ -n "$memsnap" && -s "$memsnap" ]] && sed 's/^/    meminfo: /' "$memsnap"
+        [[ -n "$snap" && -s "$snap" ]] && sed 's/^/    /' "$snap"
       } >> "$log"
       nap 5
     else
-      wait
+      # Do NOT sleep 5s or reset pressure counters on a failed kill: retry immediately on the next sample while rate-limiting log lines.
+      (( ++fail_streak ))
+      if (( fail_streak == 1 || fail_streak % 20 == 0 )); then
+        {
+          echo "$(stamp) memguard: trigger=$trigger host=$host container=$c sample=$(( a / 1024 ))MiB lowest=$(( low_min / 1024 ))MiB elapsed=${elapsed_ms}ms floor=${floor_gib}GiB/${hold}s hard=${hard_gib}GiB: docker kill exited $kill_rc (attempt $fail_streak)"
+          [[ -n "$memsnap" && -s "$memsnap" ]] && sed 's/^/    meminfo: /' "$memsnap"
+        } >> "$log"
+      fi
     fi
   done
 }

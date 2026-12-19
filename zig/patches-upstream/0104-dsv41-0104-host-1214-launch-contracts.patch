@@ -1,0 +1,276 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: krunkosaurus <krunkosaurus@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 21:49:37 +0200
+Subject: [PATCH] dsv41: 0104 cover 69 missing 1214 SM121 CUDA launch contracts
+
+From PR #234 Part 2 (krunkosaurus).
+---
+ zig/src/core/contract/dsv41_1214_records.zig  | 110 ++++++++++++++++++
+ zig/src/core/contract/pending_132.zig         |   2 +-
+ zig/src/core/contract/registry.zig            |   1 +
+ zig/src/core/contract/registry_joins.zig      |   2 +-
+ .../deepseek_v41/catalog_geometry.zig         |  52 +++++++++
+ .../deepseek_v41/launch_bounds_test.zig       |  25 ++++
+ 6 files changed, 190 insertions(+), 2 deletions(-)
+ create mode 100644 zig/src/core/contract/dsv41_1214_records.zig
+
+diff --git a/zig/src/core/contract/dsv41_1214_records.zig b/zig/src/core/contract/dsv41_1214_records.zig
+new file mode 100644
+index 00000000..1d26f8d5
+--- /dev/null
++++ b/zig/src/core/contract/dsv41_1214_records.zig
+@@ -0,0 +1,110 @@
++//! Additional 1214 launches in the Spark recipe. The SM 121 measurements
++//! apply only to CUDA 13.3 (V13.3.73). Keep other compilers pending.
++//! Reproduce from the five recipe fatbins with cubin.images, release and
++//! kernels. On SM 121 that reader removes the 1 KiB driver reservation.
++//! dsv41_attn.fatbin  0d7220ef77df88cb740912a8fbe9f148af81e9f9a1479e92080c4e8e5691948d
++//! dsv41_glue.fatbin  c8f6ae2240f9cb43c798158986fb48d330c31e6ab37b7edd72c285b9ae352a07
++//! dsv41_pfdense_k10.fatbin  d872e2d65710368bef5f6cfbd60c6de205cb0c0a45939fc1faa2edc14c7810f6
++//! dsv41_pfdense_k12.fatbin  a6194e2ebeeec8477fd9696feb7102582dfb680365ab26a6e3a64dedcb844a55
++//! dsv41_sampling.fatbin  339beceeeef4b73d0a6f3ec89fc58ee2024fa5d1ca55e0c350307a1f22de1789
++const registry = @import("registry.zig");
++const limits = @import("limits.zig");
++
++const Entry = struct { launch: limits.CudaLaunch, measured: limits.Usage };
++
++fn entry(comptime image: []const u8, comptime symbol: []const u8, threads: u32, dynamic: u32, cluster: u32, opt_in: bool, regs: u32, static: u32, bound: u32) Entry {
++    return .{
++        .launch = .{ .name = image ++ " " ++ symbol, .image = image, .symbol = symbol, .threads = threads, .dynamic = dynamic, .cluster = cluster, .opt_in = opt_in, .min_sm = 121 },
++        .measured = .{ .regs = regs, .static = static, .bound = bound },
++    };
++}
++
++// Launch geometry from the wrappers, then registers, static bytes and the compiled thread bound.
++const entries = [_]Entry{
++    entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb0ELb0ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 0, 256),
++    entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb0ELb1ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 0, 256),
++    entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb1ELb0ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 0, 256),
++    entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb1ELb1ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 0, 256),
++    entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi4ELb0ELb0ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 0, 256),
++    entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi4ELb0ELb1ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 0, 256),
++    entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi4ELb1ELb0ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 0, 256),
++    entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi4ELb1ELb1ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 0, 256),
++    entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb0ELb0ELi18EEEvNS_4ArgsE", 256, 82432, 2, true, 144, 0, 256),
++    entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb0ELb1ELi18EEEvNS_4ArgsE", 256, 82432, 2, true, 144, 0, 256),
++    entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb1ELb0ELi18EEEvNS_4ArgsE", 256, 82432, 2, true, 144, 0, 256),
++    entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb1ELb1ELi18EEEvNS_4ArgsE", 256, 82432, 2, true, 144, 0, 256),
++    entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi4ELb0ELb0ELi18EEEvNS_4ArgsE", 256, 82432, 2, true, 144, 0, 256),
++    entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi4ELb0ELb1ELi18EEEvNS_4ArgsE", 256, 82432, 2, true, 144, 0, 256),
++    entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi4ELb1ELb0ELi18EEEvNS_4ArgsE", 256, 82432, 2, true, 148, 0, 256),
++    entry("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi4ELb1ELb1ELi18EEEvNS_4ArgsE", 256, 82432, 2, true, 148, 0, 256),
++    entry("dsv41_glue", "dsv41_ds_cands_part", 256, 0, 1, false, 36, 1052, 256),
++    entry("dsv41_glue", "dsv41_ds_cands_part_anchor", 256, 0, 1, false, 38, 1052, 256),
++    entry("dsv41_glue", "dsv41_ds_markov_anchor_scores", 256, 0, 1, false, 42, 16448, 256),
++    entry("dsv41_glue", "dsv41_ds_markov_scores_full", 256, 0, 1, false, 35, 4112, 256),
++    entry("dsv41_glue", "dsv41_ds_markov_pack_fp8", 256, 0, 1, false, 23, 0, 256),
++    entry("dsv41_glue", "dsv41_ds_markov_scores_full_fp8", 256, 0, 1, false, 33, 4112, 256),
++    entry("dsv41_glue", "dsv41_vision_fill", 256, 0, 1, false, 40, 0, 256),
++    entry("dsv41_glue", "dsv41_image_keep", 256, 0, 1, false, 12, 0, 256),
++    entry("dsv41_glue", "dsv41_image_split", 256, 0, 1, false, 40, 0, 256),
++    entry("dsv41_glue", "dsv41_image_merge", 256, 0, 1, false, 40, 0, 256),
++    entry("dsv41_glue", "dsv41_ds_compact_final", 256, 0, 1, false, 40, 0, 256),
++    entry("dsv41_glue", "dsv41_ds_cands_merge", 512, 0, 1, false, 20, 16384, 512),
++    entry("dsv41_glue", "dsv41_ds_cands_merge_markov", 512, 0, 1, false, 40, 18432, 512),
++    entry("dsv41_glue", "dsv41_iota_vis", 256, 0, 1, false, 20, 0, 256),
++    entry("dsv41_pfdense_k10", "tf_exl3_pfd_quant_e4m3", 256, 0, 1, false, 32, 128, 256),
++    entry("dsv41_pfdense_k10", "tf_exl3_pfd_rot_quant_e4m3", 256, 32768, 1, false, 32, 128, 256),
++    entry("dsv41_pfdense_k10", "tf_exl3_pfd_fp8_k10", 256, 43008, 1, true, 126, 0, 256),
++    entry("dsv41_pfdense_k10", "tf_exl3_pfd_fp8_lanes_k10", 256, 43008, 1, true, 126, 0, 256),
++    entry("dsv41_pfdense_k12", "tf_exl3_pfd_fp8_k12", 256, 45056, 1, true, 128, 0, 256),
++    entry("dsv41_pfdense_k12", "tf_exl3_pfd_fp8_lanes_k12", 256, 45056, 1, true, 126, 0, 256),
++    entry("dsv41_sampling", "dsv41_sampling_max_fin", 32, 0, 1, false, 40, 0, 32),
++    entry("dsv41_sampling", "dsv41_sampling_max_merge", 32, 0, 1, false, 48, 0, 32),
++    entry("dsv41_sampling", "dsv41_sampling_gumbel_chunk", 256, 0, 1, false, 52, 160, 256),
++    entry("dsv41_sampling", "dsv41_sampling_gumbel_fin", 32, 0, 1, false, 26, 0, 32),
++    entry("dsv41_sampling", "dsv41_sampling_gumbel_merge", 32, 0, 1, false, 39, 0, 32),
++    entry("dsv41_sampling", "dsv41_sampling_nucleus_choose", 256, 0, 1, false, 62, 32888, 256),
++    entry("dsv41_sampling", "dsv41_draft_chain", 128, 0, 1, false, 56, 5296, 128),
++    entry("dsv41_sampling", "dsv41_draft_chain_search", 256, 0, 1, false, 64, 12440, 256),
++    entry("dsv41_sampling", "dsv41_ds_gumbel_top2_chunk", 256, 0, 1, false, 60, 320, 256),
++    entry("dsv41_sampling", "dsv41_ds_gumbel_top2_fin", 32, 0, 1, false, 41, 0, 32),
++    entry("dsv41_sampling", "dsv41_ds_gumbel_top2_merge", 32, 0, 1, false, 38, 0, 32),
++    entry("dsv41_sampling", "dsv41_ds_conf_finalize", 256, 0, 1, false, 35, 32, 256),
++    entry("dsv41_sampling", "dsv41_ds_nuc64_chunk", 256, 0, 1, false, 74, 1516, 256),
++    entry("dsv41_sampling", "dsv41_ds_nuc64_fin", 512, 0, 1, false, 40, 16384, 512),
++    entry("dsv41_sampling", "dsv41_ds_nuc64_merge_v2", 128, 0, 1, false, 51, 2296, 128),
++    entry("dsv41_sampling", "dsv41_sampling_nuc_top_part", 256, 0, 1, false, 36, 1052, 256),
++    entry("dsv41_sampling", "dsv41_sampling_nuc_top_merge", 512, 0, 1, false, 22, 8192, 512),
++    entry("dsv41_sampling", "dsv41_sampling_stats_sum_fast", 256, 0, 1, false, 31, 64, 256),
++    entry("dsv41_sampling", "dsv41_sampling_stats_fin_pack", 32, 0, 1, false, 40, 0, 32),
++    entry("dsv41_sampling", "dsv41_sampling_nucleus_choose_packed", 256, 0, 1, false, 76, 32904, 256),
++    entry("dsv41_sampling", "dsv41_sampling_nuc_top_part_bf16", 256, 0, 1, false, 37, 1044, 256),
++    entry("dsv41_sampling", "dsv41_sampling_nuc_top_merge_bf16", 512, 0, 1, false, 18, 4096, 512),
++    entry("dsv41_sampling", "dsv41_sampling_top3_chunk", 256, 0, 1, false, 94, 480, 256),
++    entry("dsv41_sampling", "dsv41_sampling_top3_fin", 32, 0, 1, false, 57, 0, 32),
++    entry("dsv41_sampling", "dsv41_sampling_top3_merge", 32, 0, 1, false, 58, 0, 32),
++    entry("dsv41_sampling", "dsv41_sampling_top3_mass_chunk", 256, 0, 1, false, 58, 256, 256),
++    entry("dsv41_sampling", "dsv41_sampling_top3_mass_fin", 32, 0, 1, false, 46, 0, 32),
++    entry("dsv41_sampling", "dsv41_sampling_top3_certify", 32, 0, 1, false, 80, 0, 32),
++    entry("dsv41_sampling", "dsv41_sampling_emc_stats_max", 256, 0, 1, false, 39, 32, 256),
++    entry("dsv41_sampling", "dsv41_sampling_emc_stats_sum", 256, 0, 1, false, 38, 64, 256),
++    entry("dsv41_sampling", "dsv41_sampling_emc_stats_fin", 32, 0, 1, false, 42, 0, 32),
++    entry("dsv41_sampling", "dsv41_sampling_emc_gumbel_chunk", 256, 0, 1, false, 48, 1696, 256),
++    entry("dsv41_sampling", "dsv41_sampling_emc_nucleus_choose_packed", 256, 0, 1, false, 76, 34456, 256),
++};
++
++pub const records = blk: {
++    var out: [entries.len]registry.CudaRecord = undefined;
++    for (entries, &out) |e, *r| r.* = .{ .launch = e.launch, .usage = registry.none };
++    break :blk out;
++};
++
++pub const cuda_133 = blk: {
++    var out: [entries.len]registry.Override = undefined;
++    for (entries, &out) |e, *o| {
++        o.* = .{ .name = e.launch.name, .usage = registry.none };
++        for (limits.sms, &o.usage) |target, *u| {
++            if (target.sm == 121) u.* = e.measured;
++        }
++    }
++    break :blk out;
++};
+diff --git a/zig/src/core/contract/pending_132.zig b/zig/src/core/contract/pending_132.zig
+index da54ad85..9b606342 100644
+--- a/zig/src/core/contract/pending_132.zig
++++ b/zig/src/core/contract/pending_132.zig
+@@ -13,7 +13,7 @@ pub fn lookup(name: []const u8, release: limits.Nvcc) ?[limits.sms.len]limits.Us
+             if (std.mem.eql(u8, r.name, name)) return r.usage;
+     }
+     if (release.major == 13 and release.minor == 3) {
+-        for (@import("measurements/qwen_lanes_133.zig").records ++ @import("measurements/pending_133.zig").records ++ @import("measurements/uocr_133.zig").records) |r|
++        for (@import("measurements/qwen_lanes_133.zig").records ++ @import("measurements/pending_133.zig").records ++ @import("measurements/uocr_133.zig").records ++ @import("dsv41_1214_records.zig").cuda_133) |r|
+             if (std.mem.eql(u8, r.name, name)) return r.usage;
+     }
+     if (release.major < 13 or (release.major == 13 and release.minor < 2)) return null;
+diff --git a/zig/src/core/contract/registry.zig b/zig/src/core/contract/registry.zig
+index d59ffd1b..121c006a 100644
+--- a/zig/src/core/contract/registry.zig
++++ b/zig/src/core/contract/registry.zig
+@@ -493,6 +493,7 @@ pub const repetition_sampling = @import("repetition_sampling_records.zig");
+ pub const landed_cuda = joins.landed_cuda;
+ pub const all_cuda = joins.all_cuda;
+ pub const dsv41_pending = joins.dsv41_pending;
++pub const dsv41_1214 = @import("dsv41_1214_records.zig").records;
+ pub const sensenova_mhc = @import("sensenova_mhc_records.zig");
+ test {
+     _ = sensenova_mhc;
+diff --git a/zig/src/core/contract/registry_joins.zig b/zig/src/core/contract/registry_joins.zig
+index 91a02286..c91748ce 100644
+--- a/zig/src/core/contract/registry_joins.zig
++++ b/zig/src/core/contract/registry_joins.zig
+@@ -250,7 +250,7 @@ pub const dsv41_pending = @import("registry_union.zig").extra(
+     landed_cuda,
+     @import("dsv41_pending_1.zig").records ++
+         @import("dsv41_pending_2.zig").records,
+-);
++) ++ registry.dsv41_1214;
+ 
+ test {
+     _ = @import("mla_cuda_records.zig");
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index e4811f5c..d6f0de84 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -51,6 +51,22 @@ pub fn operators(f: dk.ops.Functions) void {
+     };
+     if (f.pick_merge) |fun| note(fun, 1024, 0, 1);
+     if (f.ds_accept_rows) |fun| note(fun, 32, 0, 1);
++    // Prompt FP8 projections use 256 threads. The fused rotation path caps K at 16384.
++    if (f.pfd_quant_e4m3) |fun| note(fun, 256, 0, 1);
++    if (f.pfd_rot_quant_e4m3) |fun| note(fun, 256, 16384 * 2, 1);
++    for (f.pfd_fp8, 0..) |row, i| for (row) |value| if (value) |fun| {
++        note(fun, 256, if (i == 0) 43008 else 45056, 1);
++    };
++    inline for (.{
++        "ds_cands_part",         "ds_cands_part_anchor", "ds_markov_anchor_scores",
++        "ds_markov_scores_full", "ds_markov_pack_fp8",   "ds_markov_scores_full_fp8",
++        "vision_fill",           "image_keep",           "image_split",
++        "image_merge",           "ds_compact_final",     "iota_vis",
++    }) |name| if (@field(f, name)) |fun| {
++        note(fun, 256, 0, 1);
++    };
++    if (f.ds_cands_merge) |fun| note(fun, 512, 0, 1);
++    if (f.ds_cands_merge_markov) |fun| note(fun, 512, 0, 1);
+ }
+ fn gm(f: dk.exl3.Gm) void {
+     note(f.f, f.threads, f.smem, 1);
+@@ -126,6 +142,42 @@ pub fn sampling(f: dk.sampling.Functions) void {
+         note(split.sum, 256, 0, 1);
+         note(split.fin, 32, 0, 1);
+     }
++    if (f.gpu_pick) |g| {
++        for ([_]cuda.Function{ g.max_fin, g.max_merge, g.gumbel_fin, g.gumbel_merge }) |fun| note(fun, 32, 0, 1);
++        note(g.gumbel_chunk, 256, 0, 1);
++        note(g.nucleus_choose, 256, 0, 1);
++    }
++    if (f.draft_chain_fn) |fun| note(fun, 128, 0, 1);
++    if (f.draft_chain_search_fn) |fun| note(fun, 256, 0, 1);
++    if (f.full_chain) |g| {
++        note(g.top2_chunk, 256, 0, 1);
++        note(g.top2_fin, 32, 0, 1);
++        note(g.top2_merge, 32, 0, 1);
++        note(g.conf_finalize, 256, 0, 1);
++    }
++    if (f.full_nuc) |g| {
++        note(g.nuc_chunk, 256, 0, 1);
++        note(g.nuc_fin, 512, 0, 1);
++        note(g.nuc_merge, 128, 0, 1);
++    }
++    if (f.nuc_fast) |g| {
++        note(g.top_part, 256, 0, 1);
++        note(g.top_merge, 512, 0, 1);
++        note(g.stats_sum, 256, 0, 1);
++        note(g.stats_fin_pack, 32, 0, 1);
++        note(g.choose_packed, 256, 0, 1);
++        if (g.top_part_bf16) |fun| note(fun, 256, 0, 1);
++        if (g.top_merge_bf16) |fun| note(fun, 512, 0, 1);
++    }
++    if (f.nuc_top3) |g| {
++        note(g.top3_chunk, 256, 0, 1);
++        note(g.mass_chunk, 256, 0, 1);
++        for ([_]cuda.Function{ g.top3_fin, g.top3_merge, g.mass_fin, g.certify }) |fun| note(fun, 32, 0, 1);
++    }
++    if (f.emc) |g| {
++        for ([_]cuda.Function{ g.stats_max, g.stats_sum, g.gumbel_chunk, g.nucleus_choose_packed }) |fun| note(fun, 256, 0, 1);
++        note(g.stats_fin, 32, 0, 1);
++    }
+ }
+ /// The release projections at their staged tiles' threads and shared bytes, the warp tiles and the glue.
+ pub fn release(f: dk.release.Functions) void {
+diff --git a/zig/src/families/deepseek_v41/launch_bounds_test.zig b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+index 84563f4d..4f307e48 100644
+--- a/zig/src/families/deepseek_v41/launch_bounds_test.zig
++++ b/zig/src/families/deepseek_v41/launch_bounds_test.zig
+@@ -89,3 +89,28 @@ test "DeepSeek bounds: L2 prefetch refuses excess threads before either driver l
+     }
+     try t.expectEqual(@as(usize, 4), Fake.calls);
+ }
++
++test "DeepSeek bounds: the 1214 additions carry measured SM 121 use only on 13.3" {
++    const reg = contract.registry;
++    const a = t.allocator;
++    var out: std.ArrayList(u8) = .empty;
++    defer out.deinit(a);
++    var checked: usize = 0;
++    for (reg.dsv41_1214) |r| {
++        const usage = reg.usageFor(r, .{ .major = 13, .minor = 3 });
++        try t.expectEqualDeep(reg.none, reg.usageFor(r, null));
++        for ([_]u32{ 0, 2, 4, 5 }) |minor| {
++            try t.expectEqualDeep(reg.none, reg.usageFor(r, .{ .major = 13, .minor = minor }));
++        }
++        for (contract.limits.sms, usage) |sm, u| {
++            if (sm.sm != 121) {
++                try t.expectEqual(@as(u32, 0), u.regs);
++                continue;
++            }
++            try t.expect(u.regs > 0 and u.bound > 0 and r.launch.threads > 0);
++            try t.expectEqual(@as(usize, 0), try contract.limits.cuda(r.launch, u, sm, &out, a));
++            checked += 1;
++        }
++    }
++    try t.expectEqual(@as(usize, 69), checked);
++}
+-- 
+2.43.0
+

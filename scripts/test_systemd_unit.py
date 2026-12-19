@@ -27,6 +27,86 @@ class UnitSyntaxTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+class SuperviseAdoptWaitTest(unittest.TestCase):
+    def test_adopted_container_survives_transient_docker_wait_error(self):
+        with tempfile.TemporaryDirectory(prefix="tf-supervise-") as folder:
+            root = Path(folder)
+            (root / "scripts").mkdir()
+            (root / "systemd").mkdir()
+            for rel in ("scripts/config.sh", "scripts/nodes.sh", "scripts/memavail.sh", "systemd/supervise.sh"):
+                shutil.copy2(ROOT / rel, root / rel)
+            (root / "scripts" / "local.sh").write_text("WORKER=user@192.0.2.2\nCONTAINER_NAME=tf-test-adopt\n")
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            state = root / "wait-calls"
+            # First `docker wait` fails transiently while container is still running; second returns 137.
+            (bin_dir / "docker").write_text(
+                "#!/usr/bin/env bash\n"
+                "case \"$1\" in\n"
+                "  info) exit 0 ;;\n"
+                "  inspect)\n"
+                "    if [[ \"$*\" == *ExitCode* ]]; then\n"
+                "      echo 'true 0'\n"
+                "    else\n"
+                "      echo 'true'\n"
+                "    fi\n"
+                "    exit 0 ;;\n"
+                "  wait)\n"
+                f"    n=$(cat '{state}' 2>/dev/null || echo 0)\n"
+                "    n=$((n + 1))\n"
+                f"    echo \"$n\" > '{state}'\n"
+                "    if (( n == 1 )); then exit 1; fi\n"
+                "    echo 137; exit 0 ;;\n"
+                "esac\n"
+                "exit 0\n"
+            )
+            (bin_dir / "docker").chmod(0o755)
+            # Replace sleep with instant no-op so retry completes immediately.
+            (bin_dir / "sleep").write_text("#!/bin/sh\nexit 0\n")
+            (bin_dir / "sleep").chmod(0o755)
+            env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", HOME=folder)
+            r = subprocess.run(["bash", str(root / "systemd" / "supervise.sh")],
+                               cwd=root, env=env, capture_output=True, text=True, timeout=10)
+            calls = state.read_text().strip() if state.exists() else ""
+        self.assertEqual(r.returncode, 137, r.stdout + r.stderr)
+        self.assertEqual(calls, "2")
+        self.assertIn("retrying", r.stderr)
+
+    def test_adopted_container_sigterm_exits_promptly_without_orphan_pipes(self):
+        import signal
+
+        with tempfile.TemporaryDirectory(prefix="tf-supervise-term-") as folder:
+            root = Path(folder)
+            (root / "scripts").mkdir()
+            (root / "systemd").mkdir()
+            for rel in ("scripts/config.sh", "scripts/nodes.sh", "scripts/memavail.sh", "systemd/supervise.sh"):
+                shutil.copy2(ROOT / rel, root / rel)
+            (root / "scripts" / "local.sh").write_text("WORKER=user@192.0.2.2\nCONTAINER_NAME=tf-test-adopt\n")
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            waiting = root / "waiting"
+            (bin_dir / "docker").write_text(
+                "#!/usr/bin/env bash\n"
+                "case \"$1\" in\n"
+                "  info) exit 0 ;;\n"
+                "  inspect) echo 'true'; exit 0 ;;\n"
+                f"  wait) touch '{waiting}'; exec sleep 30 ;;\n"
+                "esac\n"
+                "exit 0\n"
+            )
+            (bin_dir / "docker").chmod(0o755)
+            env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", HOME=folder)
+            with subprocess.Popen(["bash", str(root / "systemd" / "supervise.sh")],
+                                  cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as p:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not waiting.exists():
+                    time.sleep(0.05)
+                self.assertTrue(waiting.exists(), "supervise.sh never entered docker wait")
+                p.send_signal(signal.SIGTERM)
+                out, err = p.communicate(timeout=5)
+                self.assertEqual(p.returncode, 130, out + err)
+
+
 @unittest.skipUnless(os.environ.get("RUN_SYSTEMD_LIFECYCLE_TESTS") == "1",
                      "opt in to temporary user-manager lifecycle tests")
 class UnitLifecycleTest(unittest.TestCase):

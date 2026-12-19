@@ -19,8 +19,10 @@ Over it the reply is {"ok": false, "code": "too_many_rows", "error"} and encodin
 """
 
 import argparse
+from collections import OrderedDict
 import gc
 import hashlib
+import io
 import json
 import os
 import socket
@@ -52,6 +54,7 @@ p.add_argument("--max-bytes", type=int, default=32 << 20)  # per fetched image
 p.add_argument("--max-video-bytes", type=int, default=128 << 20)
 p.add_argument("--video-timeout-s", type=float, default=60)
 p.add_argument("--idle-unload-s", type=float, default=0)   # 0: keep the weights resident
+p.add_argument("--cache-mib", type=int, default=int(os.environ.get("VISION_EMBED_CACHE_MIB") or "0"))  # 0: disable CPU LRU
 a = p.parse_args()
 
 _repo_inf = os.path.join(os.path.dirname(os.path.abspath(__file__)), "inference")
@@ -97,7 +100,35 @@ assert args.vision_n_layers > 0
 _model = None
 _lock = threading.Lock()
 _video_lock = threading.Lock()
-_last = time.time()
+_last = time.monotonic()
+_cache = OrderedDict()  # sha256 digest -> (rows, hash_u64, grid, bf16_bytes)
+_cache_bytes = 0
+_cache_max_bytes = max(0, a.cache_mib) << 20
+
+
+def _cache_clear():
+    """Drop all cached embeddings (caller holds `_lock`)."""
+    global _cache_bytes
+    _cache.clear()
+    _cache_bytes = 0
+
+
+def _cache_put(key, entry):
+    """Store an encoded image span in the bounded CPU LRU cache (caller holds `_lock`)."""
+    global _cache_bytes
+    if _cache_max_bytes <= 0:
+        return
+    size = len(entry[3])
+    if size > _cache_max_bytes:
+        return
+    old = _cache.pop(key, None)
+    if old is not None:
+        _cache_bytes -= len(old[3])
+    while _cache and _cache_bytes + size > _cache_max_bytes:
+        _, ev = _cache.popitem(last=False)
+        _cache_bytes -= len(ev[3])
+    _cache[key] = entry
+    _cache_bytes += size
 
 
 def log(*x):
@@ -296,16 +327,34 @@ def row_limit(req):
 
 
 def handle(req):
+    global _last
     recs = req.get("images") or []
     if not recs or len(recs) > a.max_images:
         raise ValueError("between 1 and %d images per request" % a.max_images)
     limit, total = row_limit(req), 0
     out, blobs = [], []
+    did_cuda = False
     with _lock:
         try:
             for k, r in enumerate(recs, 1):
                 t0 = time.time()
                 raw = fetch(r)
+                h = hashlib.sha256(raw).digest()
+                cached = _cache.get(h) if _cache_max_bytes > 0 else None
+                if cached is not None:
+                    rows, hash_u64, g, blob = cached
+                    total += rows
+                    if total > limit:
+                        raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
+                                          % (limit, k, len(recs), total))
+                    _cache.move_to_end(h)
+                    ms = 1e3 * (time.time() - t0)
+                    blobs.append(blob)
+                    out.append({"rows": rows, "hash": hash_u64, "grid": g, "ms": round(ms, 1),
+                                "bytes": len(raw)})
+                    log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows) in {ms:.0f} ms (cached)")
+                    continue
+                did_cuda = True
                 patches, types, grid = measure(raw)
                 total += types.numel()
                 if total > limit:  # stop here, before the ViT runs on this image: it and the rest are never encoded
@@ -315,17 +364,30 @@ def handle(req):
                 assert span.shape[0] == types.numel(), (span.shape, types.numel())
                 torch.cuda.synchronize()
                 ms = 1e3 * (time.time() - t0)
-                blobs.append(span.view(torch.int16).cpu().numpy().tobytes())
+                blob = span.view(torch.int16).cpu().numpy().tobytes()
                 rows = span.shape[0]
                 del patches, types, span
-                h = hashlib.sha256(raw).digest()
-                out.append({"rows": rows, "hash": int.from_bytes(h[:8], "little"), "grid": g, "ms": round(ms, 1),
+                hash_u64 = int.from_bytes(h[:8], "little")
+                _cache_put(h, (rows, hash_u64, g, blob))
+                blobs.append(blob)
+                out.append({"rows": rows, "hash": hash_u64, "grid": g, "ms": round(ms, 1),
                             "bytes": len(raw)})
                 log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows) in {ms:.0f} ms")
         finally:
-            gc.collect()
-            torch.cuda.empty_cache()
-    return out, b"".join(blobs)
+            if did_cuda:
+                gc.collect()
+                torch.cuda.empty_cache()
+            _last = time.monotonic()
+    return out, blobs
+
+
+def send_reply(sock, hdr, blobs=()):
+    j = json.dumps(hdr).encode()
+    payload_len = sum(len(b) for b in blobs)
+    sock.sendall(struct.pack("<I", len(j)) + j + struct.pack("<Q", payload_len))
+    for blob in blobs:
+        if blob:
+            sock.sendall(blob)
 
 
 def recv_exact(s, n):
@@ -338,43 +400,46 @@ def recv_exact(s, n):
     return bytes(b)
 
 
+def handle_frame(s):
+    try:
+        (n,) = struct.unpack("<I", recv_exact(s, 4))
+    except ConnectionError:
+        return False
+    if n > (256 << 20):
+        return False
+    blobs = ()
+    try:
+        req = json.loads(recv_exact(s, n))
+        if req == {"ping": True}:
+            # Never take the encoder or decoder locks or extend the idle unload timer.
+            pong = b'{"ok":true}'
+            s.sendall(struct.pack("<I", len(pong)) + pong + struct.pack("<Q", 0))
+            return True
+        if "videos" in req:
+            try:
+                hdr = {"ok": True, "videos": decode_videos(req)}
+            except MediaError:
+                raise
+            except Exception as e:  # noqa: BLE001  (not one of our refusals: its text stays in the log)
+                log("video error:", repr(e))
+                raise MediaError("the video could not be processed") from e
+        else:
+            imgs, blobs = handle(req)
+            hdr = {"ok": True, "images": imgs}
+    except Exception as e:  # noqa: BLE001  (the error goes back to the client as a 400)
+        log("error:", repr(e))
+        hdr, blobs = {"ok": False, "error": str(e)[:500]}, ()
+        if isinstance(e, TooManyRows):
+            hdr["code"] = "too_many_rows"
+    send_reply(s, hdr, blobs)
+    return True
+
+
 class H(socketserver.BaseRequestHandler):
     def handle(self):
-        global _last
         s = self.request
-        while True:
-            try:
-                (n,) = struct.unpack("<I", recv_exact(s, 4))
-            except ConnectionError:
-                return
-            if n > (256 << 20):
-                return
-            try:
-                req = json.loads(recv_exact(s, n))
-                if req == {"ping": True}:
-                    # Never take the encoder or decoder locks or extend the idle unload timer.
-                    pong = b'{"ok":true}'
-                    s.sendall(struct.pack("<I", len(pong)) + pong + struct.pack("<Q", 0))
-                    continue
-                if "videos" in req:
-                    try:
-                        hdr, data = {"ok": True, "videos": decode_videos(req)}, b""
-                    except MediaError:
-                        raise
-                    except Exception as e:  # noqa: BLE001  (not one of our refusals: its text stays in the log)
-                        log("video error:", repr(e))
-                        raise MediaError("the video could not be processed") from e
-                else:
-                    imgs, data = handle(req)
-                    hdr = {"ok": True, "images": imgs}
-            except Exception as e:  # noqa: BLE001  (the error goes back to the client as a 400)
-                log("error:", repr(e))
-                hdr, data = {"ok": False, "error": str(e)[:500]}, b""
-                if isinstance(e, TooManyRows):
-                    hdr["code"] = "too_many_rows"
-            _last = time.time()
-            j = json.dumps(hdr).encode()
-            s.sendall(struct.pack("<I", len(j)) + j + struct.pack("<Q", len(data)) + data)
+        while handle_frame(s):
+            pass
 
 
 class S(socketserver.ThreadingMixIn, socketserver.TCPServer):
@@ -382,21 +447,58 @@ class S(socketserver.ThreadingMixIn, socketserver.TCPServer):
     daemon_threads = True
 
 
-def unloader():
+def maybe_unload_idle():
     global _model
+    with _lock:
+        if _model is not None and time.monotonic() - _last > a.idle_unload_s:
+            _model = None
+            _cache_clear()
+            gc.collect()
+            torch.cuda.empty_cache()
+            log("idle: weights unloaded")
+            return True
+    return False
+
+
+def unloader():
     while a.idle_unload_s > 0:
         time.sleep(30)
-        with _lock:
-            if _model is not None and time.time() - _last > a.idle_unload_s:
-                _model = None
-                torch.cuda.empty_cache()
-                log("idle: weights unloaded")
+        maybe_unload_idle()
 
 
-if __name__ == "__main__":
+def warmup():
+    """Exercise the encoder and host copy without a client request or a cached response."""
+    buf = io.BytesIO()
+    Image.new("RGB", (640, 480)).save(buf, format="PNG")
+    span, _ = encode(*measure(buf.getvalue()))
+    torch.cuda.synchronize()
+    span.view(torch.int16).cpu().numpy().tobytes()
+    return span.shape[0]
+
+
+def main():
+    global _last
     if os.environ.get("VISION_PRELOAD", "0") == "1":
         load()
+        with _lock:
+            _last = time.monotonic()
+        if os.environ.get("VISION_WARMUP", "0") == "1":
+            from concurrent.futures import ThreadPoolExecutor
+
+            # Like a request, run on a short-lived thread. Propagate failures before binding.
+            t0 = time.monotonic()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                rows = pool.submit(warmup).result()
+            gc.collect()
+            torch.cuda.empty_cache()
+            with _lock:
+                _last = time.monotonic()
+            log(f"vision warmup complete: {rows} rows in {_last - t0:.2f} s")
     threading.Thread(target=unloader, daemon=True).start()
     srv = S((a.host, a.port), H)
     log(f"listening on {a.host}:{a.port}")
     srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

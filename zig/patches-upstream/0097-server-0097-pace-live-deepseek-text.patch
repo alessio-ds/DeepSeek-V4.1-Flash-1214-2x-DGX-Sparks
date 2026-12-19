@@ -1,0 +1,176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: krunkosaurus <krunkosaurus@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 21:48:45 +0200
+Subject: [PATCH] server: 0097 preserve queued bursts and tool-call boundaries
+ during SSE pacing
+
+From PR #231 (krunkosaurus).
+---
+ zig/src/server/chat_generation.zig | 11 +++++--
+ zig/src/server/keepalive_test.zig  | 12 +++++++
+ zig/src/server/unread_test.zig     | 52 ++++++++++++++++++++++++++++--
+ 3 files changed, 70 insertions(+), 5 deletions(-)
+
+diff --git a/zig/src/server/chat_generation.zig b/zig/src/server/chat_generation.zig
+index 7f1f6caa..5109cba7 100644
+--- a/zig/src/server/chat_generation.zig
++++ b/zig/src/server/chat_generation.zig
+@@ -311,6 +311,7 @@ pub const Generation = struct {
+             else => @TypeOf(gone),
+         };
+         const m = g.box;
++        const pcfg = paceCfg();
+         while (true) {
+             m.mutex.lockUncancelable(m.io);
+             var chunk: ?[]u32 = null;
+@@ -333,6 +334,8 @@ pub const Generation = struct {
+             } else {
+                 m.cond.waitTimeout(m.io, &m.mutex, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } }) catch {};
+             }
++            // Once more tokens or the finish are queued we would never wait. Keep the original delta.
++            const draining = m.finished or g.chunk_index < m.chunks.items.len;
+             const progress = if (g.return_progress) m.progress else null; // read with the chunk: it precedes its tokens
+             m.mutex.unlock(m.io);
+             if (progress) |p| if (p.done > g.progress_done) try g.showProgress(p);
+@@ -372,9 +375,11 @@ pub const Generation = struct {
+             const tokens = chunk orelse continue;
+             if (g.reason == null) {
+                 const now_p = nowNs(g.srv.io);
+-                const pcfg = paceCfg();
+-                const can_pace = pcfg.enabled and tokens.len > 1 and g.sink != null and g.sink.?.tokens == null and
+-                    g.liveRows() == null and g.srv.text.vtable.format != .kimi and !@import("chat_inkling2.zig").enabled(g.srv);
++                // Keep engine boundaries for tool parsers and non-native templates.
++                const can_pace = pcfg.enabled and !draining and tokens.len > 1 and
++                    g.srv.text.native_deepseek and g.tools.len == 0 and
++                    g.sink != null and g.sink.?.tokens == null and g.liveRows() == null and
++                    g.srv.text.vtable.format != .kimi and !@import("chat_inkling2.zig").enabled(g.srv);
+                 if (g.pace_last_ns) |prev| {
+                     const step_ms = std.math.clamp(@as(f64, @floatFromInt(@max(0, now_p - prev))) / 1e6, 5.0, 200.0);
+                     const per_tok = step_ms / @as(f64, @floatFromInt(tokens.len));
+diff --git a/zig/src/server/keepalive_test.zig b/zig/src/server/keepalive_test.zig
+index b8974a44..72f07b6e 100644
+--- a/zig/src/server/keepalive_test.zig
++++ b/zig/src/server/keepalive_test.zig
+@@ -47,6 +47,11 @@ test "a silent engine's stream gets keepalives before its first token (chat: SSE
+     var slow: d.Slow = .{ .gpa = gpa, .io = io };
+     var x: d.Served = .{};
+     const t = try d.start(gpa, io, &env, &slow, &tt, &x);
++    var joined = false;
++    defer if (!joined) {
++        posix.raise(.TERM) catch {};
++        t.join();
++    };
+     const port = d.listen_port.load(.acquire);
+ 
+     const chat = try d.request(a, io, port, "POST", "/v1/chat/completions", try d.chatBody(a, "@wait", true));
+@@ -75,6 +80,7 @@ test "a silent engine's stream gets keepalives before its first token (chat: SSE
+ 
+     try posix.raise(.TERM);
+     t.join();
++    joined = true;
+     try testing.expectEqual(@as(u8, 0), x.code);
+ }
+ 
+@@ -97,6 +103,11 @@ test "TF_SSE_KEEPALIVE_DELTA=1: a chat stream's keepalives are empty content del
+     var slow: d.Slow = .{ .gpa = gpa, .io = io };
+     var x: d.Served = .{};
+     const t = try d.start(gpa, io, &env, &slow, &tt, &x);
++    var joined = false;
++    defer if (!joined) {
++        posix.raise(.TERM) catch {};
++        t.join();
++    };
+     const port = d.listen_port.load(.acquire);
+ 
+     const chat = try d.request(a, io, port, "POST", "/v1/chat/completions", try d.chatBody(a, "@wait", true));
+@@ -114,5 +125,6 @@ test "TF_SSE_KEEPALIVE_DELTA=1: a chat stream's keepalives are empty content del
+ 
+     try posix.raise(.TERM);
+     t.join();
++    joined = true;
+     try testing.expectEqual(@as(u8, 0), x.code);
+ }
+diff --git a/zig/src/server/unread_test.zig b/zig/src/server/unread_test.zig
+index cdc1ad1f..7b6e618f 100644
+--- a/zig/src/server/unread_test.zig
++++ b/zig/src/server/unread_test.zig
+@@ -11,6 +11,8 @@ const TestText = @import("stream_preflight_test.zig").TestText;
+ const Script = struct {
+     unread: ?*const std.atomic.Value(u32) = null,
+     watched: bool = false,
++    mode: enum { both, queued, finished, tools, other, live } = .both,
++    pending: ?struct { sink: api.Sink, id: api.Id } = null,
+ 
+     fn engine(s: *Script) api.Engine {
+         return .{ .ctx = s, .vtable = &.{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory } };
+@@ -24,7 +26,11 @@ const Script = struct {
+         s.watched = req.unread != null;
+         sink.event(sink.ctx, id, &.{ .prefilled = 0 });
+         sink.event(sink.ctx, id, &.{ .tokens = &.{ 'h', 'i' } });
+-        sink.event(sink.ctx, id, &.{ .tokens = &.{ ' ', 'x' } });
++        if (s.mode == .both or s.mode == .queued) sink.event(sink.ctx, id, &.{ .tokens = &.{ ' ', 'x' } });
++        if (s.mode != .both and s.mode != .finished) {
++            s.pending = .{ .sink = sink, .id = id };
++            return;
++        }
+         sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .length } });
+     }
+     fn cancel(_: *anyopaque, _: api.Id) void {}
+@@ -51,7 +57,14 @@ const Output = struct {
+ };
+ 
+ const Gone = struct {
+-    pub fn check(_: @This()) bool {
++    script: ?*Script = null,
++
++    pub fn check(g: @This()) bool {
++        // Finish after the mailbox snapshot to exercise the live path without timers.
++        if (g.script) |s| if (s.pending) |p| {
++            s.pending = null;
++            p.sink.event(p.sink.ctx, p.id, &.{ .finished = .{ .reason = .length } });
++        };
+         return false;
+     }
+ };
+@@ -74,3 +87,38 @@ test "slow readers: a streamed reply's tokens count as unread until written, and
+     _ = try chat.run(srv, &cx, .{ .id = "whole", .prompt = .{ .text = "prompt" }, .max_tokens = 4, .fields = .{ .object = try json.newObject(a) } }, null, Gone{});
+     try std.testing.expect(!script.watched);
+ }
++
++test "slow readers: only pace live native DeepSeek text, preserving tool and finished bursts" {
++    const gpa = std.testing.allocator;
++    var script: Script = .{};
++    var text: TestText = .{};
++    var arena = std.heap.ArenaAllocator.init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var cx: Cx = .{ .a = a };
++    const tools = (try json.parse(a, "[{\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"parameters\":{\"type\":\"object\"}}}]")).ok.array;
++    const setting = if (std.c.getenv("TF_SSE_PACE")) |val| std.mem.span(val) else "1";
++    const pace = std.mem.eql(u8, setting, "1");
++    for ([_]@TypeOf(script.mode){ .queued, .finished, .tools, .other, .live }) |mode| {
++        if (mode == .live and !pace and !std.mem.eql(u8, setting, "0")) continue;
++        script.mode = mode;
++        var tokenizer = text.text();
++        tokenizer.native_deepseek = mode != .other;
++        const srv = try server.Server.init(gpa, std.testing.io, script.engine(), tokenizer, .{ .served_name = "test", .model_ids = &.{"test"}, .enable_thinking = false }, null);
++        defer srv.deinit();
++        var out: Output = .{ .script = &script };
++        _ = try chat.run(srv, &cx, .{
++            .id = "streamed",
++            .prompt = .{ .text = "prompt" },
++            .max_tokens = 4,
++            .tools = if (mode == .tools) tools else &.{},
++            .fields = .{ .object = try json.newObject(a) },
++        }, .{ .ctx = &out, .call = Output.emit }, Gone{ .script = &script });
++        const expected: []const u32 = switch (mode) {
++            .both, .queued => &.{ 4, 2 },
++            .live => if (pace) &.{ 2, 2 } else &.{2},
++            .tools, .finished, .other => &.{2},
++        };
++        try std.testing.expectEqualSlices(u32, expected, out.counts[0..out.n]);
++    }
++}
+-- 
+2.43.0
+

@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: colum <git@volf.co>
+Date: Thu, 17 Dec 2026 21:48:45 +0200
+Subject: [PATCH] dsv41: 0098 publish prediction capability in
+ engine_capabilities
+
+From PR #228 Part A (volfco).
+---
+ zig/src/core/engine_capabilities.zig | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/zig/src/core/engine_capabilities.zig b/zig/src/core/engine_capabilities.zig
+index 887e5958..b6b293c7 100644
+--- a/zig/src/core/engine_capabilities.zig
++++ b/zig/src/core/engine_capabilities.zig
+@@ -15,6 +15,7 @@ pub const Capability = enum {
+     penalties,
+     repetition_penalty,
+     prompt_logprobs,
++    prediction,
+     prompt_cache,
+     cache_salt,
+     confidential_keep,
+-- 
+2.43.0
+

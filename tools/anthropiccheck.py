@@ -9,10 +9,11 @@ import http.client
 import json
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 sys.dont_write_bytecode = True           # no tools/__pycache__ from importing client
-from client import API_URL, MODEL, open_url  # noqa: E402
+from client import API_URL, MODEL, _api_key, open_url  # noqa: E402
 
 MESSAGES = API_URL + "/v1/messages"
 COUNT = MESSAGES + "/count_tokens"
@@ -38,6 +39,32 @@ def check(name: str, ok: bool, detail: str) -> None:
     print(f"{name}: {'ok' if ok else 'FAIL'} ({detail})", flush=True)
     if not ok:
         fails.append(name)
+
+
+def post_chunked(url: str, raw: bytes, headers: dict, api_key: str = "", timeout: float = 600) -> tuple[int, bytes]:
+    """POST raw bytes with Transfer-Encoding: chunked over HTTP or HTTPS matching url's scheme."""
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"unsupported URL for chunked request: {url}")
+    conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    conn = conn_cls(parsed.hostname, port, timeout=timeout)
+    try:
+        conn.putrequest("POST", path)
+        for k, v in headers.items():
+            conn.putheader(k, v)
+        conn.putheader("Transfer-Encoding", "chunked")
+        if api_key:
+            conn.putheader("Authorization", f"Bearer {api_key}")
+        conn.endheaders()
+        conn.send(f"{len(raw):x}\r\n".encode() + raw + b"\r\n0\r\n\r\n")
+        resp = conn.getresponse()
+        return resp.status, resp.read()
+    finally:
+        conn.close()
 
 
 def main() -> None:
@@ -114,19 +141,11 @@ def main() -> None:
 
     raw = json.dumps({"model": MODEL, "max_tokens": 32, "temperature": 0,
                       "messages": [{"role": "user", "content": "Say exactly: chunked ok"}]}).encode()
-    host, _, port = API_URL.split("://")[1].partition(":")
-    conn = http.client.HTTPConnection(host, port or 8888, timeout=600)
-    conn.putrequest("POST", "/v1/messages")
-    for k, v in HEADERS.items():
-        conn.putheader(k, v)
-    conn.putheader("Transfer-Encoding", "chunked")
-    conn.endheaders()
-    conn.send(f"{len(raw):x}\r\n".encode() + raw + b"\r\n0\r\n\r\n")
-    resp = conn.getresponse()
-    msg4 = json.loads(resp.read() or b"{}")
+    status4, body4 = post_chunked(MESSAGES, raw, HEADERS, api_key=_api_key(), timeout=600)
+    msg4 = json.loads(body4 or b"{}")
     texts4 = " ".join(b.get("text", "") for b in blocks(msg4, "text"))
-    check("chunked body", resp.status == 200 and "chunked ok" in texts4,
-          f"{resp.status} {texts4.strip()[:40]!r}")
+    check("chunked body", status4 == 200 and "chunked ok" in texts4,
+          f"{status4} {texts4.strip()[:40]!r}")
 
     print("anthropiccheck: " + ("all ok" if not fails else f"FAILED {', '.join(fails)}"), flush=True)
     sys.exit(1 if fails else 0)

@@ -1,0 +1,158 @@
+From 3716d0358ada2882fcaa328272134185a4c73af5 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 00:55:43 +0200
+Subject: [PATCH 109/110] dsv41: 0109 raise CUDA index top-k MAXEPT 31 -> 45
+ (184,320 keys) and update SM121 contracts
+
+---
+ zig/kernels/cuda/deepseek_v41/topk_cuda.cu    |  2 +-
+ zig/src/core/contract/dsv41_pending_2.zig     |  4 +-
+ zig/src/families/deepseek_v41/block_index.zig |  8 ++--
+ .../families/deepseek_v41/kernels_shapes.zig  |  2 +-
+ zig/src/families/deepseek_v41/rows_test.zig   | 41 +++++++++++++++++--
+ 5 files changed, 46 insertions(+), 11 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/topk_cuda.cu b/zig/kernels/cuda/deepseek_v41/topk_cuda.cu
+index f633f78e..0fbbe62f 100644
+--- a/zig/kernels/cuda/deepseek_v41/topk_cuda.cu
++++ b/zig/kernels/cuda/deepseek_v41/topk_cuda.cu
+@@ -16,7 +16,7 @@
+ namespace dsv41_topk {
+ namespace cg = cooperative_groups;
+ 
+-constexpr int NT = 512, NW = NT / 32, MAXCL = 8, MAXEPT = 31;
++constexpr int NT = 512, NW = NT / 32, MAXCL = 8, MAXEPT = 45;  // 184,320 keys at MAXCL (odd ept); dynamic 92,160 B + static 3,232 B <= 101,376 B
+ constexpr unsigned FULL = 0xffffffffu;
+ 
+ struct Job {
+diff --git a/zig/src/core/contract/dsv41_pending_2.zig b/zig/src/core/contract/dsv41_pending_2.zig
+index fab01726..25477c5a 100644
+--- a/zig/src/core/contract/dsv41_pending_2.zig
++++ b/zig/src/core/contract/dsv41_pending_2.zig
+@@ -106,8 +106,8 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi4ELb0ELb1ELi20EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi4ELb0ELb1ELi20EEEvNS_4ArgsE", .threads = 256, .dynamic = 100864, .cluster = 4, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 88, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi4ELb1ELb0ELi20EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi4ELb1ELb0ELi20EEEvNS_4ArgsE", .threads = 256, .dynamic = 100864, .cluster = 4, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 88, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_attn _ZN10dsv41_attn12split_kernelILi4ELb1ELb1ELi20EEEvNS_4ArgsE", .image = "dsv41_attn", .symbol = "_ZN10dsv41_attn12split_kernelILi4ELb1ELb1ELi20EEEvNS_4ArgsE", .threads = 256, .dynamic = 100864, .cluster = 4, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 88, .static = 0, .bound = 256 } }, .later_pending = true, .geometry_pending = false },
+-    .{ .launch = .{ .name = "dsv41_topk _ZN10dsv41_topk11topk_kernelENS_4ArgsE", .image = "dsv41_topk", .symbol = "_ZN10dsv41_topk11topk_kernelENS_4ArgsE", .threads = 512, .dynamic = 63488, .cluster = 8, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 64, .static = 3232, .bound = 512 } }, .later_pending = true, .geometry_pending = false },
+-    .{ .launch = .{ .name = "dsv41_topk_b _ZN10dsv41_topk13topk_b_kernelENS_4ArgsE", .image = "dsv41_topk_b", .symbol = "_ZN10dsv41_topk13topk_b_kernelENS_4ArgsE", .threads = 512, .dynamic = 63488, .cluster = 8, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 72, .static = 3232, .bound = 512 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_topk _ZN10dsv41_topk11topk_kernelENS_4ArgsE", .image = "dsv41_topk", .symbol = "_ZN10dsv41_topk11topk_kernelENS_4ArgsE", .threads = 512, .dynamic = 92160, .cluster = 8, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 64, .static = 3232, .bound = 512 } }, .later_pending = true, .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_topk_b _ZN10dsv41_topk13topk_b_kernelENS_4ArgsE", .image = "dsv41_topk_b", .symbol = "_ZN10dsv41_topk13topk_b_kernelENS_4ArgsE", .threads = 512, .dynamic = 92160, .cluster = 8, .opt_in = true, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 72, .static = 3232, .bound = 512 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_mhc _ZN9dsv41_mhc15boundary_kernelILb1ELi2ELb1ELb0ELb0ELb0EEEvNS_4ArgsE", .image = "dsv41_mhc", .symbol = "_ZN9dsv41_mhc15boundary_kernelILb1ELi2ELb1ELb0ELb0ELb0EEEvNS_4ArgsE", .threads = 128, .dynamic = 2048, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 113, .static = 20496, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_mhc _ZN9dsv41_mhc15boundary_kernelILb1ELi2ELb1ELb0ELb1ELb0EEEvNS_4ArgsE", .image = "dsv41_mhc", .symbol = "_ZN9dsv41_mhc15boundary_kernelILb1ELi2ELb1ELb0ELb1ELb0EEEvNS_4ArgsE", .threads = 128, .dynamic = 2048, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 125, .static = 21392, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_mhc _ZN9dsv41_mhc15boundary_kernelILb0ELi1ELb1ELb0ELb0ELb0EEEvNS_4ArgsE", .image = "dsv41_mhc", .symbol = "_ZN9dsv41_mhc15boundary_kernelILb0ELi1ELb1ELb0ELb0ELb0EEEvNS_4ArgsE", .threads = 128, .dynamic = 2048, .cluster = 1, .opt_in = false, .min_sm = 121 }, .usage = .{ .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 0, .static = 0, .bound = 0 }, .{ .regs = 80, .static = 20496, .bound = 128 } }, .later_pending = true, .geometry_pending = false },
+diff --git a/zig/src/families/deepseek_v41/block_index.zig b/zig/src/families/deepseek_v41/block_index.zig
+index 217d3638..85f4f384 100644
+--- a/zig/src/families/deepseek_v41/block_index.zig
++++ b/zig/src/families/deepseek_v41/block_index.zig
+@@ -8,8 +8,8 @@ const Arg = calls.Arg;
+ const Emitter = block.Emitter;
+ const Norm = block.Emitter.Norm;
+ 
+-/// attn_cuda's MAX_EPT: past 8 CTAs x 512 threads x 31 entries a selection runs the Triton dtopk instead.
+-const topk_max_ept: i64 = 31;
++/// attn_cuda's MAX_EPT: past 8 CTAs x 512 threads x 45 entries (184,320 keys) a selection runs the Triton dtopk instead.
++const topk_max_ept: i64 = 45;
+ 
+ /// topk.plan: (cluster CTAs, entries a thread) for `nk` entries.
+ fn topkPlan(nk: i64, cl_in: ?i64) [2]i64 {
+@@ -211,7 +211,7 @@ pub fn topkOf(e: *Emitter, L: u32, scores: Arg, cand: Arg, nk: i64, ratio: i64,
+     const k: i64 = e.cfg.index_topk;
+     const pl = topkPlan(nk, null);
+     if (pl[1] > topk_max_ept) {
+-        // past attn_cuda's plan limit (8 x 512 x 31 entries): Triton _dtopk with counts, then candidate blocks
++        // past attn_cuda's plan limit (8 x 512 x 45 entries): Triton _dtopk with counts, then candidate blocks
+         if (reindex) return error.Unsupported;
+         try e.triton(dtopk, .{ n, 1, 1 }, &.{
+             .{ .name = "S", .arg = scores },             .{ .name = "s_stride", .arg = .{ .i = scores.t.stride[0] } },
+@@ -229,7 +229,7 @@ pub fn topkOf(e: *Emitter, L: u32, scores: Arg, cand: Arg, nk: i64, ratio: i64,
+         const nb = std.math.divCeil(i64, nk, cbs) catch unreachable;
+         const bp = topkPlan(nb, null);
+         if (bp[1] > topk_max_ept) {
+-            // past 8 x 512 x 31 blocks too (positions past ~1,015,808): dtopk.blocks (_dtopk mode 2, no counts)
++            // past 8 x 512 x 45 blocks too (positions past ~1,474,560): dtopk.blocks (_dtopk mode 2, no counts)
+             const cb: i64 = e.cfg.candidate_blocks;
+             return e.triton(dtopk, .{ n, 1, 1 }, &.{
+                 .{ .name = "S", .arg = scores },              .{ .name = "s_stride", .arg = .{ .i = scores.t.stride[0] } },
+diff --git a/zig/src/families/deepseek_v41/kernels_shapes.zig b/zig/src/families/deepseek_v41/kernels_shapes.zig
+index dc9ec650..e2e9d731 100644
+--- a/zig/src/families/deepseek_v41/kernels_shapes.zig
++++ b/zig/src/families/deepseek_v41/kernels_shapes.zig
+@@ -113,7 +113,7 @@ pub const attn = struct {
+ pub const topk = struct {
+     pub const NT = 512;
+     pub const MAXCL = 8;
+-    pub const MAXEPT = 31;
++    pub const MAXEPT = 45; // 8 x 512 x 45 = 184,320 keys (odd ept; dynamic smem 92,160 B + static 3,232 B <= 101,376 B)
+ 
+     pub const Job = extern struct { s: u64 = 0, ss: i64 = 0, cand: u64 = 0, cs: i64 = 0, out: u64 = 0, os: i64 = 0, cnt: u64 = 0, nk: c_int = 0, k: c_int = 0, mode: c_int = 0, ept: c_int = 0 };
+     pub const Args = extern struct { job: [2]Job, pos: u64 = 0, pos64: c_int = 0, ratio: c_int = 0, bs: c_int = 0 };
+diff --git a/zig/src/families/deepseek_v41/rows_test.zig b/zig/src/families/deepseek_v41/rows_test.zig
+index 62507687..17a03578 100644
+--- a/zig/src/families/deepseek_v41/rows_test.zig
++++ b/zig/src/families/deepseek_v41/rows_test.zig
+@@ -273,7 +273,7 @@ test "row mode: split KV's dense exchange reads the stacked split table; a union
+ 
+ // -- 1M context, 4 slots, the served knobs ----
+ 
+-/// The reference attention plan's entries a thread (512 threads, MAX_CL 8, 4096 a CTA); past 31 dtopk runs instead.
++/// The reference attention plan's entries a thread (512 threads, MAX_CL 8, 4096 a CTA); past 45 dtopk runs instead.
+ fn pyEpt(nk: i64) i64 {
+     const cl = @max(1, @min(8, std.math.divCeil(i64, nk, 4096) catch unreachable));
+     var ept = @max(1, std.math.divCeil(i64, nk, cl * 512) catch unreachable);
+@@ -304,12 +304,12 @@ fn pyExpect(cfg: *const Config, R: i64, end: i64, budget: i64) Counts {
+             if (cand) x.block_keys += nb;
+             x.counts += 1;
+             if (nb > 1) x.blocks += nb;
+-        } else if (pyEpt(nvis) <= 31) {
++        } else if (pyEpt(nvis) <= 45) {
+             x.topk += 1; // attn_cuda.select (select_blocks: both jobs in one launch)
+         } else {
+             x.dtopk += 1; // dtopk.select
+             if (cand) {
+-                if (pyEpt(std.math.divCeil(i64, nvis, cfg.candidate_block_size) catch unreachable) <= 31) x.topk += 1 else x.dtopk += 1;
++                if (pyEpt(std.math.divCeil(i64, nvis, cfg.candidate_block_size) catch unreachable) <= 45) x.topk += 1 else x.dtopk += 1;
+             }
+         }
+     }
+@@ -603,3 +603,38 @@ test {
+     _ = @import("forms_inplace.zig"); // TF_DSV41_FORMS_INPLACE's binding
+     _ = @import("ex_stacks.zig"); // TF_DSV41_EX_STACKS's pairs and binding
+ }
++
++test "index top-k MAXEPT=45 keeps 126,977..184,320 keys in CUDA and falls back to dtopk at 184,321" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const w = try widths(a);
++    const cfg: Config = .{};
++    var backbone: [40]u32 = undefined;
++    for (&backbone, 0..) |*l, i| l.* = @intCast(i);
++    const o = servedOptions(1 << 20);
++    const pts = o.pool.?.pts;
++
++    const topk = @import("dsv41_kernels").ops.topk;
++    try testing.expectEqual(@as(usize, 45), topk.MAXEPT);
++    try testing.expectEqual(@as(u32, 92_160), topk.smem(topk.MAXEPT));
++
++    const cases = [_]struct { end: i64, expect_dtopk: bool }{
++        .{ .end = 126_976, .expect_dtopk = false },
++        .{ .end = 126_977, .expect_dtopk = false },
++        .{ .end = 184_320, .expect_dtopk = false },
++        .{ .end = 184_321, .expect_dtopk = true },
++    };
++    for (cases) |tc| {
++        const one = try block.emit(a, &cfg, &w, o, &backbone, 1, tc.end - 1, true);
++        const rows = try rowmode.transform(a, one, 1, .{ .slots = S, .rmax = rmax, .pts = pts });
++        const n = try checkProgram(one, rows, 1, pts);
++        try expectSelections(n, pyExpect(&cfg, 1, tc.end, o.index_budget));
++        if (tc.expect_dtopk) {
++            try testing.expect(n.dtopk > 0);
++        } else {
++            try testing.expectEqual(@as(usize, 0), n.dtopk);
++            try testing.expect(n.topk > 0);
++        }
++    }
++}
+-- 
+2.43.0
+
