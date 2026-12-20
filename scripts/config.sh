@@ -246,6 +246,17 @@ VISION_MAX_IMAGES="${VISION_MAX_IMAGES:-50}"
 VISION_MAX_ROWS="${VISION_MAX_ROWS:-40000}"
 VISION_CONTAINER="${VISION_CONTAINER:-dsv41-vision}"
 VISION_MALLOC_TUNING="${VISION_MALLOC_TUNING:-1}"
+# Engine host/device memory reclaim defaults (zero speed/quality loss; all overridable):
+#   ENGINE_MALLOC_TUNING=1 : glibc MALLOC_* on engine containers so ~1.4 GiB boot scratch returns to Linux
+#   ARENA=pack             : pack permanent boot GPU buffers into 1 contiguous mapping (2 MiB slack vs ~3600 cuMemAlloc)
+#   EX_STACKS=1            : read routed+shared expert suh/svh stacks in place (~0.45 GiB saved)
+#   STREAM_LAZY=1          : allocate 256 MiB 1M-ctx stream top-k scratch only while streaming prefills run
+#   ENGINE_NCCL_TRIM=1     : cap NCCL from 128 NET/IB connections (1.15 GiB shmem) to 8 (4 ch x 2 MiB); Simple proto under RoCE
+ENGINE_MALLOC_TUNING="${ENGINE_MALLOC_TUNING:-1}"
+ENGINE_NCCL_TRIM="${ENGINE_NCCL_TRIM:-1}"
+ARENA="${ARENA:-${TF_DSV41_ARENA:-pack}}"
+EX_STACKS="${EX_STACKS:-${TF_DSV41_EX_STACKS:-1}}"
+STREAM_LAZY="${STREAM_LAZY:-${TF_DSV41_STREAM_LAZY:-1}}"
 VISION_EMBED_CACHE_MIB="${VISION_EMBED_CACHE_MIB:-0}"
 VISION_IDLE_UNLOAD_S="${VISION_IDLE_UNLOAD_S:-$([[ "$VISION_ON_WORKER" == 1 ]] && echo 60 || echo 0)}"
 VISION_WAIT="${VISION_WAIT:-300}"
@@ -610,6 +621,18 @@ dsv41_engine_env() {
   [[ -z "${ROCE_EXT_VERBS:-${TF_TP_ROCE_EXT_VERBS:-}}" ]] || _out+=("TF_TP_ROCE_EXT_VERBS=${ROCE_EXT_VERBS:-$TF_TP_ROCE_EXT_VERBS}")
   [[ -z "${ROCE_INLINE:-${TF_TP_ROCE_INLINE:-}}" ]] || _out+=("TF_TP_ROCE_INLINE=${ROCE_INLINE:-$TF_TP_ROCE_INLINE}")
   [[ -z "${L2PF_SKIP_IX:-${TF_DSV41_L2PF_SKIP_IX:-}}" ]] || _out+=("TF_DSV41_L2PF_SKIP_IX=${L2PF_SKIP_IX:-$TF_DSV41_L2PF_SKIP_IX}")
+  [[ -z "${TF_DSV41_BOOT_TRACE:-}" ]] || _out+=("TF_DSV41_BOOT_TRACE=$TF_DSV41_BOOT_TRACE")
+  [[ -z "$ARENA" || "$ARENA" == 0 || "$ARENA" == off ]] || _out+=("TF_DSV41_ARENA=$ARENA")
+  [[ "$EX_STACKS" != 1 ]] || _out+=("TF_DSV41_EX_STACKS=1")
+  [[ "$STREAM_LAZY" != 1 ]] || _out+=("TF_DSV41_STREAM_LAZY=1")
+  if [[ "$ENGINE_NCCL_TRIM" == 1 ]]; then
+    [[ -n "${NCCL_MAX_NCHANNELS:-}" ]] || _out+=("NCCL_MAX_NCHANNELS=4")
+    [[ -n "${NCCL_BUFFSIZE:-}" ]] || _out+=("NCCL_BUFFSIZE=2097152")
+    [[ -n "${NCCL_PROTO:-}" || "$COMM_BACKEND" != roce ]] || _out+=("NCCL_PROTO=Simple")
+  fi
+  if [[ "$ENGINE_MALLOC_TUNING" == 1 ]]; then
+    _out+=("MALLOC_ARENA_MAX=2" "MALLOC_MMAP_THRESHOLD_=131072" "MALLOC_TRIM_THRESHOLD_=131072")
+  fi
 }
 
 # Compatibility stubs for stop.sh (formerly scripts/port.sh)

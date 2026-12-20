@@ -26,6 +26,12 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # DRAFT_GRAPHS_MAX=              # optional cap on DSpark draft graphs (unset: engine default 64; 0 disables)
 # POST_BOOT_GIB=1.5              # startup check also reserves memory that grows once after startup (unset: 0)
 # MEMGUARD_GIB=2.0
+# Engine memory reclaim defaults (all 1/pack by default; set 0 to opt out):
+# ENGINE_NCCL_TRIM=1             # cap NCCL to 4 ch x 2 MiB (Simple proto under RoCE), saving ~1.13 GiB shmem/Spark
+# ENGINE_MALLOC_TUNING=1         # glibc MALLOC_ARENA_MAX=2 / 128 KiB thresholds on engine ranks (~1.4 GiB heap reclaimed)
+# ARENA=pack                     # pack ~3,090 permanent boot GPU buffers into 1 contiguous mapping
+# EX_STACKS=1                    # read routed+shared expert suh/svh stacks in place (~0.55 GiB GPU RAM saved/Spark)
+# STREAM_LAZY=1                  # allocate 256 MiB 1M-ctx stream top-k scratch only during streaming prefills
 
 # Optional prompt segment size in rows. Leave unset for the engine default.
 # Use multiples of 16 from 32 to 2048 (4096 only with PF_4K=1).

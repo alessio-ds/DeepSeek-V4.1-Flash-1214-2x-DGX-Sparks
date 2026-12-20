@@ -69,7 +69,7 @@ class VisionMalloc(unittest.TestCase):
             for setting in (None, "0", "1"):
                 with self.subTest(host=host, setting=setting):
                     opts = {} if setting is None else {"VISION_MALLOC_TUNING": setting}
-                    p, calls = self.launch(VISION_ON_WORKER=str(int(host == "worker")), **opts)
+                    p, calls = self.launch(VISION_ON_WORKER=str(int(host == "worker")), ENGINE_MALLOC_TUNING="0", **opts)
                     self.assertEqual(p.returncode, 42, p.stdout + p.stderr)
                     self.assertEqual(len(calls), 3)
                     vision, *ranks = calls
@@ -80,8 +80,62 @@ class VisionMalloc(unittest.TestCase):
                     self.assertEqual(settings, [expected_preload] + (TUNING if setting != "0" else []))
                     self.assertFalse(any("MALLOC_" in s for cmd in ranks for s in cmd))
 
+    def test_engine_malloc_and_memory_reclaim_defaults(self):
+        p, calls = self.launch(VISION="0")
+        self.assertEqual(p.returncode, 42, p.stdout + p.stderr)
+        self.assertEqual(len(calls), 2)
+        expected = [
+            "TF_DSV41_ARENA=pack",
+            "TF_DSV41_EX_STACKS=1",
+            "TF_DSV41_STREAM_LAZY=1",
+            "NCCL_MAX_NCHANNELS=4",
+            "NCCL_PROTO=Simple",
+            "NCCL_BUFFSIZE=2097152",
+            *TUNING,
+        ]
+        for cmd in calls:
+            envs = [cmd[i + 1] for i, s in enumerate(cmd) if s == "-e"]
+            for item in expected:
+                self.assertIn(item, envs)
+
+    def test_engine_memory_reclaim_opt_outs_and_nccl_backend(self):
+        p, calls = self.launch(
+            VISION="0",
+            ENGINE_MALLOC_TUNING="0",
+            ENGINE_NCCL_TRIM="0",
+            ARENA="0",
+            EX_STACKS="0",
+            STREAM_LAZY="0",
+            COMM_BACKEND="nccl",
+        )
+        self.assertEqual(p.returncode, 42, p.stdout + p.stderr)
+        self.assertEqual(len(calls), 2)
+        for cmd in calls:
+            envs = [cmd[i + 1] for i, s in enumerate(cmd) if s == "-e"]
+            for prefix in ("MALLOC_", "TF_DSV41_ARENA=", "TF_DSV41_EX_STACKS=", "TF_DSV41_STREAM_LAZY=",
+                           "NCCL_MAX_NCHANNELS=", "NCCL_PROTO=", "NCCL_BUFFSIZE="):
+                self.assertFalse(any(e.startswith(prefix) for e in envs), f"unexpected {prefix} in {envs}")
+
+    def test_nccl_backend_keeps_proto_unset_when_trim_on(self):
+        p, calls = self.launch(VISION="0", COMM_BACKEND="nccl")
+        self.assertEqual(p.returncode, 42, p.stdout + p.stderr)
+        self.assertEqual(len(calls), 2)
+        for cmd in calls:
+            envs = [cmd[i + 1] for i, s in enumerate(cmd) if s == "-e"]
+            self.assertIn("NCCL_MAX_NCHANNELS=4", envs)
+            self.assertIn("NCCL_BUFFSIZE=2097152", envs)
+            self.assertFalse(any(e.startswith("NCCL_PROTO=") for e in envs))
+
+    def test_explicit_nccl_override_not_duplicated(self):
+        p, calls = self.launch(VISION="0", NCCL_MAX_NCHANNELS="8", NCCL_BUFFSIZE="4194304")
+        self.assertEqual(p.returncode, 42, p.stdout + p.stderr)
+        for cmd in calls:
+            envs = [cmd[i + 1] for i, s in enumerate(cmd) if s == "-e"]
+            self.assertEqual([e for e in envs if e.startswith("NCCL_MAX_NCHANNELS=")], ["NCCL_MAX_NCHANNELS=8"])
+            self.assertEqual([e for e in envs if e.startswith("NCCL_BUFFSIZE=")], ["NCCL_BUFFSIZE=4194304"])
+
     def test_text_only(self):
-        p, calls = self.launch(VISION="0", VISION_MALLOC_TUNING="1")
+        p, calls = self.launch(VISION="0", VISION_MALLOC_TUNING="1", ENGINE_MALLOC_TUNING="0")
         self.assertEqual(p.returncode, 42, p.stdout + p.stderr)
         self.assertEqual(len(calls), 2)
         self.assertFalse(any("MALLOC_" in s for cmd in calls for s in cmd))
@@ -92,6 +146,12 @@ class VisionMalloc(unittest.TestCase):
         self.assertIn("VISION_MALLOC_TUNING must be", p.stderr)
         self.assertEqual(calls, [])
 
+    def test_invalid_engine_malloc_setting_before_start(self):
+        p, calls = self.launch(ENGINE_MALLOC_TUNING="maybe")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("ENGINE_MALLOC_TUNING must be", p.stderr)
+        self.assertEqual(calls, [])
+
     def test_dry_run_shows_sidecar_settings_without_launching(self):
         p, calls = self.launch(local="VISION_MALLOC_TUNING=1\n", DRY_RUN="1")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -100,7 +160,7 @@ class VisionMalloc(unittest.TestCase):
             self.assertIn(pair, p.stdout + p.stderr)
 
     def test_dry_run_disables_tuning_when_zero(self):
-        p, calls = self.launch(local="VISION_MALLOC_TUNING=0\n", DRY_RUN="1")
+        p, calls = self.launch(local="VISION_MALLOC_TUNING=0\nENGINE_MALLOC_TUNING=0\n", DRY_RUN="1")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(calls, [])
         for pair in TUNING:

@@ -15,7 +15,7 @@ Serve **DeepSeek-V4.1-Flash** (`EXL3 1.7.1`, `mul1` codebook, `2.92 bpw`; or the
 
 - **API:** OpenAI-compatible & Anthropic Messages at `http://<head>:8888/v1` (thinking on/off, tool calling, OpenAI `prediction` copy-drafting, 1214 `tokenize_prompt` control-token boundaries, **vision up to 50 images + video (`video_url`)**, DSpark speculative decoding).
 - **Engine:** Upstream [ashhart/TensorFold](https://github.com/ashhart/TensorFold) (`83b5b7f1`, Zig 0.17.0, `sm_121`) + 117 CUDA/Zig patches (`zig/patches-upstream/0001`–`0118`), TP=2 (one rank per Spark) + GPU vision/video sidecar (`dsv41-vision` on rank 0).
-- **Total KV Cache:** **1,572,864 tokens (1.5M) shared FP8 MLA KV pool** (`fp8_bf16`, `1,790 B/token`, `2.62 GiB/rank`, replicated `KV_SPLIT=0`) with **1,048,576 tokens (1M) native max context per stream** across up to **4 concurrent streams** (`PARALLEL=4`), leaving `~5.2–6.3 GiB` free RAM per Spark after load (including GPU vision sidecar).
+- **Total KV Cache:** **1,572,864 tokens (1.5M) shared FP8 MLA KV pool** (`fp8_bf16`, `1,790 B/token`, `2.62 GiB/rank`, replicated `KV_SPLIT=0`) with **1,048,576 tokens (1M) native max context per stream** across up to **4 concurrent streams** (`PARALLEL=4`), leaving **`~7.8–11.5 GiB` free RAM per Spark after load** (including GPU vision sidecar, with `v1.5.2` memory reclaim defaults).
 - **Versions:** `main` / tag `v1214` serves **DeepSeek-V4.1-Flash-1214** (`mul1` EXL3); for the older **1017** checkpoint (`mcg` EXL3), use `git checkout v1017` (or branch `1017`).
 - **One command:** `./start.sh` prepares and starts both ranks; `./stop.sh` stops both cleanly.
 
@@ -62,7 +62,7 @@ Measured on 2× NVIDIA DGX Spark (`spark5` + `spark6`, dual-rail 200 GbE RoCEv2,
 
 ## Requirements
 
-- **Two DGX Sparks** (GB10, 128 GB unified memory each): ~99 GiB EXL3 weights + ~4.4 GiB FP8 KV pool per Spark (~6.2 GiB free RAM after load).
+- **Two DGX Sparks** (GB10, 128 GB unified memory each): ~99 GiB EXL3 weights + ~2.62 GiB FP8 KV pool per Spark (`~7.8–11.5 GiB` free RAM after load with `v1.5.2` defaults).
 - **Matched GPU clocks** on both Sparks (`nvidia-smi -lgc 0,2200`).
 - **Direct ConnectX-7 QSFP link** with IPv4 addresses on both PCIe twin interfaces (dual-rail RoCEv2, GID 3).
 - **Key-based SSH** from head (`spark5`) to worker (`spark6`), Docker with NVIDIA Container Toolkit on both, and local NVMe storage for weights + packed Engram shards on both Sparks.
@@ -121,6 +121,47 @@ does not identify which part of the vision path caused it.
 
 ---
 
+## Updating to v1.5.2 (Memory Reclaim Defaults)
+
+All five `v1.5.2` engine memory reclaim fixes and the `#284` vision streaming/lazy-load fix are **enabled by default** and require **no Docker/Zig image rebuild** and **no `scripts/local.sh` edits** (reclaiming **`~3.5–5.2 GiB` per Spark** / `~7–10 GiB` cluster-wide with zero quality or speed loss).
+
+### 1. Pull and restart
+
+```bash
+cd DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks
+git pull
+./start.sh restart
+```
+
+> **Note:** If you are upgrading from **before `v1.5.1`** (older patches than `0118`), `./start.sh restart` will automatically trigger `./scripts/prepare.sh` to rebuild the engine image. If you are already on `v1.5.1`, `./start.sh restart` skips the build completely and only restarts both containers + the vision sidecar.
+
+### 2. Check `scripts/local.sh` for conflicting overrides (if any)
+
+If you previously added manual overrides in `scripts/local.sh`, make sure none of these disable the new defaults:
+
+- `ENGINE_NCCL_TRIM=0` (default `1` — caps NCCL from 128 to 8 NET/IB connections, saving `~1.13 GiB` shmem/Spark)
+- `ENGINE_MALLOC_TUNING=0` (default `1` — returns `~1.4 GiB` of temporary boot heap back to Linux on both ranks)
+- `ARENA=0` / `TF_DSV41_ARENA=0` (default `pack` — packs `~3,090` permanent boot GPU buffers into 1 contiguous mapping)
+- `EX_STACKS=0` / `TF_DSV41_EX_STACKS=0` (default `1` — reads 258 expert `suh`/`svh` stacks in place, saving `0.55 GiB` GPU RAM/Spark)
+- `STREAM_LAZY=0` / `TF_DSV41_STREAM_LAZY=0` (default `1` — releases `256 MiB` 1M-context stream top-k scratch when not streaming long prefills)
+- Explicit `NCCL_MAX_NCHANNELS`, `NCCL_BUFFSIZE`, or `NCCL_PROTO` in your shell/`local.sh` override the corresponding `ENGINE_NCCL_TRIM` default cleanly.
+
+### 3. Verify all fixes are active after restart
+
+```bash
+docker logs dsv41-1017-exl3-tf 2>&1 | grep -E "NCCL transport|expert stacks|device arena:|boot growth"
+```
+
+Expected output on each rank:
+- `NCCL transport ... NET/IB (8 connections)` *(was `128 connections`)*
+- `expert stacks (TF_DSV41_EX_STACKS): 258 stacks read in place, 0.55 GiB not allocated`
+- `device arena: ... 3090 boot buffers packed, ... in 1 mapping(s)`
+- `boot growth ... worst serving point` *(~`+2.3 GiB` higher `MemAvailable` per Spark vs `v1.5.1`)*
+
+To opt out of any individual fix for A/B debugging, set its variable to `0` in `scripts/local.sh` (e.g. `ENGINE_NCCL_TRIM=0` or `ARENA=0`) and run `./start.sh restart`.
+
+---
+
 ## Main Settings
 
 Settings load in order: environment → `scripts/local.sh` → `.env` → defaults in [`scripts/config.sh`](scripts/config.sh).
@@ -156,6 +197,11 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 | `GRAPH_FLOOR_GIB`, `PF_WS_FLOOR_GIB` | `3.5` / `3.0` | Minimum available memory for new CUDA graph captures (`max(3.5, FLOOR_HARD_GIB+0.0625, PF_WS_FLOOR_GIB+0.125)`) and projected remaining memory for optional 4K/TBO workspace allocations (`max(3.0, FLOOR_HARD_GIB)`); other serving allocations can still reduce available memory below these thresholds |
 | `GRAPHS_MAX`, `PROGRAMS_MAX`, `DRAFT_GRAPHS_MAX` | `24` / `64` / unset (`64`) | Per-cache limits on CUDA row/decode graph keys (`24` keys = up to `48` split graphs; `0` disables), host program arenas (`64`; `0` unlimited), and optional DSpark draft graphs (`0` disables) |
 | `POST_BOOT_GIB` | unset (`0`) | Optional reserve (`TF_DSV41_POST_BOOT_GIB`) for post-boot memory growth (CUDA graphs, host programs, Engram cache, held sessions); checked in the post-boot admission check (`idle - POST_BOOT_GIB - SERVE_DIP_GIB >= FLOOR_HARD_GIB`) |
+| `ENGINE_NCCL_TRIM` | `1` | `1` (default) caps NCCL from 128 to 8 NET/IB connections (`NCCL_MAX_NCHANNELS=4`, `NCCL_BUFFSIZE=2097152`, and `NCCL_PROTO=Simple` under `COMM_BACKEND=roce`), reclaiming `~1.13 GiB` shmem/Spark (`0` disables; explicit `NCCL_*` env vars override) |
+| `ENGINE_MALLOC_TUNING` | `1` | `1` (default) passes glibc `MALLOC_ARENA_MAX=2`, `MALLOC_MMAP_THRESHOLD_=131072`, `MALLOC_TRIM_THRESHOLD_=131072` to both engine containers so `~1.4 GiB` of boot weight/RoPE scratch returns to Linux (`0` disables) |
+| `ARENA` | `pack` | `TF_DSV41_ARENA=pack` (default) packs all permanent boot GPU buffers into 1 contiguous mapping (`0.9–2.1 MiB` slack); set `0` to disable |
+| `EX_STACKS` | `1` | `TF_DSV41_EX_STACKS=1` (default) reads 258 routed+shared expert `suh`/`svh` stacks in place, saving `0.55 GiB` GPU RAM/Spark (`0` disables) |
+| `STREAM_LAZY` | `1` | `TF_DSV41_STREAM_LAZY=1` (default) allocates the `256 MiB` 1M-context stream top-k scratch only while streaming prefills run and releases it afterward (`0` disables) |
 | `SPARK_ATTIC`, `SPARK_ATTIC_MIB` | `auto`, `auto` | Optional [spark-attic](https://github.com/bertholomus/spark-attic) GB10 display carveout (`auto` borrows unused display memory per rank whenever `atticd` is ready; `1` requires it on both ranks; `0` disables it) |
 | `HOST`, `PORT`, `SERVED_NAME` | `0.0.0.0`, `8888`, `DeepSeek-V4.1-Flash-1214` | API bind address and served model name |
 
