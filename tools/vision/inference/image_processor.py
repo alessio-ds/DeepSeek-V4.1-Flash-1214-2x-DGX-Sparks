@@ -112,14 +112,40 @@ def plan_image_grid(width: int, height: int, args):
     return safe_resize(height, width, best_height, best_width, p, args.vision_downsample_ratio, args.vision_max_n_token)
 
 
+def _open_rgb_image(raw: bytes) -> Image.Image:
+    try:
+        with Image.open(io.BytesIO(raw)) as source:
+            # Camera orientation changes both the patch order and the grid dimensions.
+            image = ImageOps.exif_transpose(source)
+            return image.convert("RGB") if image.mode != "RGB" else image.copy()
+    except OSError as orig_err:
+        if not raw.startswith(b"\xff\xd8"):
+            raise
+        try:
+            import importlib.util
+            from pathlib import Path
+
+            helper = Path(__file__).resolve().parent.parent / "jpeg_recovery.py"
+            if not helper.is_file():
+                raise orig_err
+            spec = importlib.util.spec_from_file_location("jpeg_recovery", helper)
+            if spec is None or spec.loader is None:
+                raise orig_err
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            recovered = mod.recover_truncated_jpeg(raw)
+            if recovered is None:
+                raise orig_err
+            with Image.open(io.BytesIO(recovered), formats=["PNG"]) as source:
+                return source.convert("RGB") if source.mode != "RGB" else source.copy()
+        except Exception:
+            raise orig_err from None
+
+
 def load_image(record, args):
     """Load and transform one image record into ViT patches."""
     p = args.vision_patch_size
-    with Image.open(io.BytesIO(load_image_bytes(record))) as source:
-        # Camera orientation changes both the patch order and the grid dimensions.
-        image = ImageOps.exif_transpose(source)
-        if image.mode != "RGB":
-            image = image.convert("RGB")
+    image = _open_rgb_image(load_image_bytes(record))
     n_llm_h, n_llm_w, best_height, best_width = plan_image_grid(image.width, image.height, args)
     n_vit_h, n_vit_w = best_height // p, best_width // p
     if args.vision_max_wh_ratio is not None and image.width >= args.vision_max_wh_ratio * image.height:

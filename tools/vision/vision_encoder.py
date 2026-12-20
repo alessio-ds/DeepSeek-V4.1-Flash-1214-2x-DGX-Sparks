@@ -135,8 +135,29 @@ def log(*x):
     print(time.strftime("%H:%M:%S"), *x, flush=True)
 
 
+def _drop_page_cache(path):
+    """Advise the kernel to drop read-once safetensors shard pages from unified-memory page cache."""
+    fadvise = getattr(os, "posix_fadvise", None)
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    if fadvise is None or dontneed is None:
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            fadvise(fd, 0, 0, dontneed)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
 def load():
-    """ViT, aligner and the three delimiter vectors, bf16 on the GPU (the reference's dtypes)."""
+    """ViT, aligner and the three delimiter vectors, bf16 on the GPU (the reference's dtypes).
+
+    Streams tensors one-by-one into pre-allocated GPU parameters so CPU RAM never holds a second
+    full copy of the ~1 GiB vision weights alongside the GPU copy on unified-memory GB10 hosts,
+    and advises the kernel to drop read-once safetensors shard pages afterward.
+    """
     global _model
     if _model is not None:
         return _model
@@ -145,21 +166,43 @@ def load():
     t0 = time.time()
     idx = json.load(open(os.path.join(a.model, "model.safetensors.index.json")))["weight_map"]
     want = [k for k in idx if k.startswith(("vision.", "aligner.", "image_"))]
-    sd = {}
-    for f in sorted({idx[k] for k in want}):
-        with safe_open(os.path.join(a.model, f), framework="pt", device="cpu") as h:
-            for k in want:
-                if idx[k] == f:
-                    sd[k] = h.get_tensor(k)
     torch.set_default_dtype(torch.bfloat16)
     torch.set_default_device("cuda")  # as generate.py: the RoPE tables (get_vision_cos_sin) are made on it
     vit, aligner = ViT(args), Aligner(args)
-    vit.load_state_dict({k[len("vision."):]: v for k, v in sd.items() if k.startswith("vision.")}, strict=True)
-    aligner.load_state_dict({k[len("aligner."):]: v for k, v in sd.items() if k.startswith("aligner.")}, strict=True)
+    targets = {f"vision.{k}": v for k, v in vit.state_dict().items()}
+    targets.update({f"aligner.{k}": v for k, v in aligner.state_dict().items()})
+    delim_keys = ("image_start", "image_newline", "image_end")
+    expected = set(targets) | set(delim_keys)
+    found = set(want)
+    missing = sorted(expected - found)
+    unexpected = sorted(found - expected)
+    if missing or unexpected:
+        raise RuntimeError(f"vision checkpoint keys mismatch: missing={missing[:5]}, unexpected={unexpected[:5]}")
+    delim = {}
+    loaded = 0
+    for f in sorted({idx[k] for k in want}):
+        shard_path = os.path.join(a.model, f)
+        with safe_open(shard_path, framework="pt", device="cpu") as h:
+            for k in want:
+                if idx[k] != f:
+                    continue
+                t = h.get_tensor(k)
+                if k in targets:
+                    dst = targets[k]
+                    if tuple(t.shape) != tuple(dst.shape):
+                        raise RuntimeError(f"vision tensor {k} shape mismatch: {tuple(t.shape)} vs {tuple(dst.shape)}")
+                    with torch.no_grad():
+                        dst.copy_(t, non_blocking=False)
+                else:
+                    delim[k] = t.to("cuda", torch.bfloat16)
+                del t
+                loaded += 1
+        _drop_page_cache(shard_path)
     vit.eval(), aligner.eval()
-    delim = {k: sd[k].to("cuda", torch.bfloat16) for k in ("image_start", "image_newline", "image_end")}
+    gc.collect()
+    torch.cuda.empty_cache()
     _model = (vit, aligner, delim)
-    log(f"loaded {len(sd)} tensors in {time.time() - t0:.1f} s; cuda allocated {torch.cuda.memory_allocated() / 2**30:.2f} GiB")
+    log(f"loaded {loaded} tensors in {time.time() - t0:.1f} s; cuda allocated {torch.cuda.memory_allocated() / 2**30:.2f} GiB")
     return _model
 
 

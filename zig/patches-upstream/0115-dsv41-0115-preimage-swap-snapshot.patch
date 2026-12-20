@@ -1,0 +1,498 @@
+From: jds1-ai <jds1-ai@users.noreply.github.com>
+Subject: [PATCH] dsv41: 0115 preserve pre-image text snapshot on image swap (#265)
+
+diff --git a/zig/src/families/deepseek_v41/kv/vision_pieces.zig b/zig/src/families/deepseek_v41/kv/vision_pieces.zig
+index b38e01ce4..24bbc6ecb 100644
+--- a/zig/src/families/deepseek_v41/kv/vision_pieces.zig
++++ b/zig/src/families/deepseek_v41/kv/vision_pieces.zig
+@@ -182,14 +182,133 @@ pub const Plan = struct {
+         return if (m > at and m >= r.min and p.keeps(m)) m else null;
+     }
+ 
+-    /// TF_DSV41_SESSION_MARKS=0 in pieces: no marks, but a final save inside an image (vetoed by `keeps`) becomes
+-    /// the one cut, moved before its image as `setMarks` moves it.
++    /// Appends a grid-aligned pre-image cut at `text_end` into `cuts[0..n_cuts]` (returning the new length)
++    /// when `pre` is past `at`, at least `r.min`, strictly before `limit` (if any), outside `spans`, and not
++    /// within `r.gap` after an already-kept earlier cut (`x < pre and pre - x < r.gap`).
++    pub fn appendPreImageCut(
++        cuts: []u64,
++        n_cuts: usize,
++        text_end: u64,
++        at: u64,
++        limit: ?u64,
++        spans: []const [2]u64,
++        r: marks.Rules,
++    ) usize {
++        const pre = text_end / r.grid * r.grid;
++        if (pre <= at or pre < r.min or insideOf(spans, pre) != null) return n_cuts;
++        if (at > 0 and pre - at < r.gap) return n_cuts;
++        if (limit) |lim| if (pre >= lim) return n_cuts;
++        for (cuts[0..n_cuts]) |x| {
++            if (x == pre) return n_cuts;
++            if (x < pre and pre - x < r.gap) return n_cuts;
++        }
++        if (n_cuts >= cuts.len) return n_cuts;
++        cuts[n_cuts] = pre;
++        return n_cuts + 1;
++    }
++
++    pub const WholePrefillCuts = struct {
++        kept: usize,
++        saved_final: bool,
++    };
++
++    fn savePointFor(n: u64, at: u64, r: marks.Rules) ?u64 {
++        const s = if (n > 0) (n - 1) / r.grid * r.grid else 0;
++        return if (s > at and s >= r.min) s else null;
++    }
++
++    /// Pure whole-prefill cut planner matching `target.zig`: computes `save_at`, runs `marks.plan` when
++    /// `session_marks` is enabled, merges/moves cuts via `mergeCuts` (including `appendPreImageCut` for
++    /// content-keyed image prompts), and reports both `kept` and `saved_final`.
++    pub fn planWholePrefillCuts(
++        has_sessions: bool,
++        session_marks: bool,
++        has_images: bool,
++        text_fallback: bool,
++        n: u64,
++        at: u64,
++        prefill_end: u64,
++        text_end: u64,
++        spans: []const [2]u64,
++        hints: marks.Hints,
++        r: marks.Rules,
++        out: *[marks.max_cuts]u64,
++    ) WholePrefillCuts {
++        if (!has_sessions) return .{ .kept = 0, .saved_final = false };
++        const save_at: ?u64 = if (text_fallback) blk: {
++            const s_at = savePointFor(text_end + 1, at, r) orelse break :blk null;
++            break :blk if (s_at <= prefill_end) s_at else null;
++        } else savePointFor(n, at, r);
++        var cut_buf: [marks.max_cuts]u64 = undefined;
++        const cuts: []const u64 = if (session_marks) blk: {
++            const limit: u64 = if (text_fallback) @min(text_end, prefill_end) else prefill_end;
++            break :blk marks.plan(n, at, limit, save_at, hints, r, &cut_buf);
++        } else if (save_at) |s_at| blk: {
++            cut_buf[0] = s_at;
++            break :blk cut_buf[0..1];
++        } else &.{};
++        const add_pre = has_images and !text_fallback;
++        const pre_limit: ?u64 = if (save_at) |s_at| @min(s_at, prefill_end + 1) else prefill_end + 1;
++        const kept = mergeCuts(cuts, spans, at, r.min, add_pre, text_end, pre_limit, r, out);
++        const saved_final = save_at != null and kept > 0 and out[kept - 1] == backOf(spans, save_at.?, r.grid);
++        return .{ .kept = kept, .saved_final = saved_final };
++    }
++
++    /// Merges whole-prefill cuts from `marks.plan` / `save_at` with an optional pre-image cut:
++    /// moves each cut out of `spans` via `backOf`, drops cuts `<= at` or `< session_min`,
++    /// optionally appends `pre = text_end / r.grid * r.grid` via `appendPreImageCut`,
++    /// sorts ascending, and deduplicates into `out`, returning the kept count.
++    pub fn mergeCuts(
++        cuts: []const u64,
++        spans: []const [2]u64,
++        at: u64,
++        session_min: u64,
++        add_pre: bool,
++        text_end: u64,
++        limit: ?u64,
++        r: marks.Rules,
++        out: *[marks.max_cuts]u64,
++    ) usize {
++        var sorted_buf: [marks.max_cuts]u64 = undefined;
++        var n_sorted: usize = 0;
++        for (cuts) |c0| {
++            const c = backOf(spans, c0, r.grid);
++            if (c <= at or c < session_min or n_sorted >= sorted_buf.len) continue;
++            sorted_buf[n_sorted] = c;
++            n_sorted += 1;
++        }
++        if (add_pre) {
++            n_sorted = appendPreImageCut(&sorted_buf, n_sorted, text_end, at, limit, spans, r);
++        }
++        std.mem.sort(u64, sorted_buf[0..n_sorted], {}, std.sort.asc(u64));
++        var kept: usize = 0;
++        var last_cut: u64 = at;
++        for (sorted_buf[0..n_sorted]) |c| {
++            if (c <= last_cut) continue;
++            out[kept] = c;
++            kept += 1;
++            last_cut = c;
++        }
++        return kept;
++    }
++
++    fn addCut(p: *Plan, c: u64) void {
++        for (p.cuts[0..p.n_cuts]) |x| if (x == c) return;
++        if (p.n_cuts >= p.cuts.len) return;
++        p.cuts[p.n_cuts] = c;
++        p.n_cuts += 1;
++    }
++
++    /// TF_DSV41_SESSION_MARKS=0 in pieces: pre-image cut when `hasImages()`, plus a final save moved before an
++    /// image it falls inside (`keptFinal`).
+     pub fn setFinal(p: *Plan, at: u64, final: ?u64, r: marks.Rules) void {
+         p.n_cuts = 0;
+-        const fin = p.keptFinal(at, final, r) orelse return;
+-        if (fin == final.?) return;
+-        p.cuts[0] = fin;
+-        p.n_cuts = 1;
++        const fin = p.keptFinal(at, final, r);
++        if (p.hasImages()) {
++            p.n_cuts = appendPreImageCut(&p.cuts, p.n_cuts, p.text_end, at, fin, p.spans, r);
++        }
++        if (fin) |f| if (final == null or f != final.?) p.addCut(f);
++        std.mem.sort(u64, p.cuts[0..p.n_cuts], {}, std.sort.asc(u64));
+     }
+ 
+     /// 0090's marks for a prompt of `n` rows resumed at `at`, as the whole prefill plans them (target.zig `prefill`):
+@@ -219,9 +338,9 @@ pub const Plan = struct {
+             p.cuts[p.n_cuts] = c;
+             p.n_cuts += 1;
+         }
+-        if (moved) {
+-            p.cuts[p.n_cuts] = fin.?;
+-            p.n_cuts += 1;
++        if (moved) p.addCut(fin.?);
++        if (p.hasImages()) {
++            p.n_cuts = appendPreImageCut(&p.cuts, p.n_cuts, p.text_end, at, fin, p.spans, r);
+         }
+         std.mem.sort(u64, p.cuts[0..p.n_cuts], {}, std.sort.asc(u64));
+     }
+diff --git a/zig/src/families/deepseek_v41/kv/vision_pieces_test.zig b/zig/src/families/deepseek_v41/kv/vision_pieces_test.zig
+index 4f1910526..dcce05d2c 100644
+--- a/zig/src/families/deepseek_v41/kv/vision_pieces_test.zig
++++ b/zig/src/families/deepseek_v41/kv/vision_pieces_test.zig
+@@ -257,7 +257,8 @@ test "vision pieces: marks: the next question resumes at the system block, never
+         const p1 = try vp.Plan.init(a, q1.ids, &q1.images, try requestKey(a, q1.ids, &q1.images, &.{1}), .{});
+         _ = try w.serve(q1.ids, &p1, 2048);
+         const p2 = try vp.Plan.init(a, q2.ids, &q2.images, try requestKey(a, q2.ids, &q2.images, &.{1}), .{});
+-        try t.expectEqual(@as(u64, 0), (try w.serve(q2.ids, &p2, 2048)).cached);
++        // Mode M1: even without marks, the pre-image prefix (19,520) survives when the post-image question changes
++        try t.expectEqual(@as(u64, sys / 16 * 16), (try w.serve(q2.ids, &p2, 2048)).cached);
+         // the same request again resumes at its own save
+         const p1b = try vp.Plan.init(a, q1.ids, &q1.images, try requestKey(a, q1.ids, &q1.images, &.{1}), .{});
+         try t.expectEqual(sched.snapshotPoint(n), (try w.serve(q1.ids, &p1b, 2048)).cached);
+@@ -373,7 +374,8 @@ test "vision pieces: marks: a cut after a whole image stays; the same picture wi
+     const p1 = try vp.Plan.init(a, q1, &images, try servedKey(a, q1, &images, &.{29362}), .{});
+     const r1 = try w.serveMarked(q1, &p1, 2048, .{});
+     // the rewind point end - 1,024 = 4,960 is past the image's end (4,799): kept where it stands
+-    try t.expectEqualSlices(u64, &.{sched.snapshotPoint(n) - 1024}, r1.cuts);
++    // Mode M1: pre-image cut (4080) is preserved alongside the post-image rewind cut (4960)
++    try t.expectEqualSlices(u64, &.{ 4080, sched.snapshotPoint(n) - 1024 }, r1.cuts);
+     const p2 = try vp.Plan.init(a, q2, &images, try servedKey(a, q2, &images, &.{29362}), .{});
+     const r2 = try w.serveMarked(q2, &p2, 2048, .{});
+     try t.expectEqual(@as(u64, sched.snapshotPoint(n) - 1024), r2.cached);
+@@ -429,25 +431,26 @@ test "vision pieces: a stored entry ending inside an image never resumes, whoeve
+     try t.expect(legacy.keeps(4096));
+     const hints: marks.Hints = .{ .shared = &.{2048} };
+     const ra = try w.serveMarked(ids, &legacy, 2048, hints);
+-    try t.expectEqualSlices(u64, &.{ 2048, 4096 }, ra.cuts);
++    try t.expectEqualSlices(u64, &.{ 2048, 4080, 4096 }, ra.cuts);
+     // B's first row word is A's: the words alone resume 4,096
+     const pb = try vp.Plan.init(a, ids, &images, try servedKey(a, ids, &images, &.{50013}), .{});
+     try t.expectEqual(@as(u64, 4096), (try w.find(pb.probe(ids))).?.pos);
+-    // with B's intervals: the entry at 2,048, the miss account the full lookup's shared rows
+-    try t.expectEqual(@as(u64, 2048), (try w.findIn(pb.probe(ids), pb.spans)).?.pos);
+-    try t.expectEqual(@as(u32, 2048), w.store.last.resumed);
++    // with B's intervals: skips the inside entry at 4,096 and resumes at the pre-image cut 4,080 (still <= 4,095)
++    try t.expectEqual(@as(u64, 4080), (try w.findIn(pb.probe(ids), pb.spans)).?.pos);
++    try t.expectEqual(@as(u32, 4080), w.store.last.resumed);
+     try t.expect(w.store.last.shared >= 4096);
+     const rb = try w.serveMarked(ids, &pb, 2048, hints);
+     try t.expect(rb.cached <= 4095);
+-    try t.expectEqual(@as(u64, 2048), rb.cached);
++    try t.expectEqual(@as(u64, 4080), rb.cached);
+     try t.expect(rb.read);
+     // A again with its intervals: its save after the image (5,120) still resumes
+     const pa = try vp.Plan.init(a, ids, &images, try servedKey(a, ids, &images, &.{29362}), .{});
+     try t.expectEqual(@as(u64, 5120), (try w.serveMarked(ids, &pa, 2048, hints)).cached);
+-    // only the inside entry stored: a miss
++    // only the inside entry stored: clear legacy.img_end so it acts as an image-unaware producer (no pre-image cut)
+     var w2: World = undefined;
+     try w2.init(a);
+     defer w2.deinit();
++    legacy.img_end = 0;
+     _ = try w2.serveMarked(ids, &legacy, 2048, .{});
+     try t.expect((try w2.findIn(pb.probe(ids), pb.spans)) == null);
+     try t.expectEqual(@as(u64, 0), (try w2.serveMarked(ids, &pb, 2048, .{})).cached);
+@@ -470,10 +473,13 @@ test "vision pieces: no marks: a final save inside an image moves before it; saf
+     try t.expectEqualSlices(u64, &.{4000}, r1.cuts); // 4,992 vetoed, moved to 4,000; no rewind mark
+     var p2 = try vp.Plan.init(a, ids, &images, try servedKey(a, ids, &images, &.{29362}), .{});
+     try t.expectEqual(@as(u64, 4000), (try w.serve(ids, &p2, 2048)).cached);
+-    // a final save outside every image: no cut
++    // a final save outside every image: keeps the pre-image cut when text_end >= session_min, no cut when < session_min
+     var q = try vp.Plan.init(a, ids, &[_]Img{.{ .at = 1000, .tokens = 100 }}, try servedKey(a, ids, &[_]Img{.{ .at = 1000, .tokens = 100 }}, &.{1}), .{});
+     q.setFinal(0, savePoint(n, 0), .{});
+-    try t.expectEqual(@as(usize, 0), q.n_cuts);
++    try t.expectEqualSlices(u64, &.{992}, q.cuts[0..q.n_cuts]);
++    var q_short = try vp.Plan.init(a, ids, &[_]Img{.{ .at = 33, .tokens = 100 }}, try servedKey(a, ids, &[_]Img{.{ .at = 33, .tokens = 100 }}, &.{1}), .{});
++    q_short.setFinal(0, savePoint(n, 0), .{});
++    try t.expectEqual(@as(usize, 0), q_short.n_cuts);
+     // moved to the resume point or below: no cut
+     p2.setFinal(4000, savePoint(n, 4000), .{});
+     try t.expectEqual(@as(usize, 0), p2.n_cuts);
+@@ -558,11 +564,11 @@ test "vision pieces: the same picture resumes across pieces, a different one nev
+     const r2 = try w.serve(turn, &p2, 128);
+     try t.expectEqual(@as(u64, sched.snapshotPoint(n)), r2.cached);
+     try t.expect(!r2.read);
+-    // a different picture of the same size: the same prompt ids, but no entry of picture 1 prefixes its key
++    // a different picture of the same size: may reuse only the pre-image text (80), never any row of picture 1
+     const p3 = try vp.Plan.init(a, turn, &images, try requestKey(a, turn, &images, &.{2}), .{});
+-    try t.expect((try w.find(p3.probe(turn))) == null);
++    try t.expectEqual(@as(u64, 80), (try w.find(p3.probe(turn))).?.pos);
+     const r3 = try w.serve(turn, &p3, 512);
+-    try t.expectEqual(@as(u64, 0), r3.cached);
++    try t.expectEqual(@as(u64, 80), r3.cached);
+     try t.expect(r3.read);
+     // picture 2's own entry now resumes picture 2 and still not picture 1
+     const own = (try w.find(p3.probe(turn))).?;
+@@ -615,3 +621,184 @@ test "vision pieces: without the content key nothing past the first image is loo
+     try t.expect(try vp.sessWord(0xffff_ffff) <= std.math.maxInt(i32));
+     try t.expect(vp.image_word > vp.vbase + (1 << 24));
+ }
++
++test "vision pieces: pre-image prefix survives image swap (#169 / #222)" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++
++    // Case R1 (#222): 2.2K user text + image A -> swap to image B (MARKS=0 and MARKS=1, no system block)
++    for ([_]bool{ false, true }) |marks_on| {
++        var w: World = undefined;
++        try w.init(a);
++        defer w.deinit();
++        const n: usize = 2182;
++        const ids = try textIds(a, n, 11);
++        const images = [_]Img{.{ .at = 1952, .tokens = 205 }};
++        const p1 = try vp.Plan.init(a, ids, &images, try requestKey(a, ids, &images, &.{1}), .{});
++        const r1 = if (marks_on) try w.serveMarked(ids, &p1, 512, .{}) else try w.serve(ids, &p1, 512);
++        try t.expectEqual(@as(u64, 0), r1.cached);
++        // Same-image replay must still resume full savePoint past the image
++        const p_same = try vp.Plan.init(a, ids, &images, try requestKey(a, ids, &images, &.{1}), .{});
++        const r_same = if (marks_on) try w.serveMarked(ids, &p_same, 512, .{}) else try w.serve(ids, &p_same, 512);
++        try t.expectEqual(sched.snapshotPoint(n), r_same.cached);
++        // Swap image A -> image B: must resume pre-image text prefix (1952)
++        const p2 = try vp.Plan.init(a, ids, &images, try requestKey(a, ids, &images, &.{2}), .{});
++        const r2 = if (marks_on) try w.serveMarked(ids, &p2, 512, .{}) else try w.serve(ids, &p2, 512);
++        try t.expectEqual(@as(u64, 1952), r2.cached);
++        try t.expect(vp.insideOf(p2.spans, r2.cached) == null);
++    }
++
++    // Case R2 (#169 B4): 7.5K user text + image A -> swap to image B (MARKS=0 and MARKS=1)
++    {
++        for ([_]bool{ false, true }) |marks_on| {
++            var w: World = undefined;
++            try w.init(a);
++            defer w.deinit();
++            const n: usize = 7765;
++            const ids = try textIds(a, n, 22);
++            const images = [_]Img{.{ .at = 7539, .tokens = 205 }};
++            const p1 = try vp.Plan.init(a, ids, &images, try requestKey(a, ids, &images, &.{1}), .{});
++            const r1 = if (marks_on) try w.serveMarked(ids, &p1, 512, .{}) else try w.serve(ids, &p1, 512);
++            if (marks_on) {
++                // MARKS=1 keeps both rewind (6736) and full pre-image cut (7536, recovering the 800 tokens)
++                try t.expectEqualSlices(u64, &.{ 6736, 7536 }, r1.cuts);
++            } else {
++                try t.expectEqualSlices(u64, &.{7536}, r1.cuts);
++            }
++            const p2 = try vp.Plan.init(a, ids, &images, try requestKey(a, ids, &images, &.{2}), .{});
++            const r2 = if (marks_on) try w.serveMarked(ids, &p2, 512, .{}) else try w.serve(ids, &p2, 512);
++            try t.expectEqual(@as(u64, 7536), r2.cached);
++            try t.expect(vp.insideOf(p2.spans, r2.cached) == null);
++        }
++    }
++
++    // Case R3 (#169 B5): two images A & B -> swap B to C (MARKS=0), single pre-first-image snapshot at 4032
++    {
++        var w: World = undefined;
++        try w.init(a);
++        defer w.deinit();
++        const n: usize = 6473;
++        const ids = try textIds(a, n, 33);
++        const images = [_]Img{ .{ .at = 4034, .tokens = 205 }, .{ .at = 6241, .tokens = 205 } };
++        const p1 = try vp.Plan.init(a, ids, &images, try requestKey(a, ids, &images, &.{ 1, 2 }), .{});
++        _ = try w.serve(ids, &p1, 512);
++        const p2 = try vp.Plan.init(a, ids, &images, try requestKey(a, ids, &images, &.{ 1, 3 }), .{});
++        const r2 = try w.serve(ids, &p2, 512);
++        try t.expectEqual(@as(u64, 4032), r2.cached);
++        try t.expect(vp.insideOf(p2.spans, r2.cached) == null);
++    }
++
++    // Case R4 (Safety / negative control): image-first (< session_min=64) must not invent a bogus cut
++    {
++        var w: World = undefined;
++        try w.init(a);
++        defer w.deinit();
++        const n: usize = 512;
++        const ids = try textIds(a, n, 44);
++        const images = [_]Img{.{ .at = 33, .tokens = 205 }};
++        const p1 = try vp.Plan.init(a, ids, &images, try requestKey(a, ids, &images, &.{1}), .{});
++        const r1 = try w.serve(ids, &p1, 512);
++        try t.expectEqualSlices(u64, &.{}, r1.cuts);
++        const p2 = try vp.Plan.init(a, ids, &images, try requestKey(a, ids, &images, &.{2}), .{});
++        const r2 = try w.serve(ids, &p2, 512);
++        try t.expectEqual(@as(u64, 0), r2.cached);
++    }
++
++    // Case R5 (RAM guard / appendPreImageCut): skip redundant pre-image cut within r.gap of an earlier mark
++    {
++        const n: usize = 21_000;
++        const ids = try textIds(a, n, 55);
++        const images = [_]Img{.{ .at = 19_540, .tokens = 205 }};
++        var p = try vp.Plan.init(a, ids, &images, try requestKey(a, ids, &images, &.{1}), .{});
++        defer p.deinit(a);
++        // sys=19_520 is kept (<= 20_992 - 512) and is 16 rows before pre=19_536 (< r.gap=512); must NOT add 19_536
++        p.setMarks(n, 0, savePoint(n, 0), .{ .shared = &.{19_520} }, .{});
++        try t.expectEqualSlices(u64, &.{19_520}, p.cuts[0..p.n_cuts]);
++        // Direct helper check (shared with target.zig whole-prefill): earlier cut blocks, later cut does not
++        var buf: [marks.max_cuts]u64 = undefined;
++        buf[0] = 19_520;
++        try t.expectEqual(@as(usize, 1), vp.Plan.appendPreImageCut(&buf, 1, 19_540, 0, 20_992, p.spans, .{}));
++        buf[0] = 19_968; // post-image cut > pre: must NOT suppress pre=19_536
++        try t.expectEqual(@as(usize, 2), vp.Plan.appendPreImageCut(&buf, 1, 19_540, 0, 20_992, p.spans, .{}));
++        try t.expectEqual(@as(u64, 19_536), buf[1]);
++        // Whole-prefill mergeCuts helper: backOf + appendPreImageCut + ascending sort + dedup
++        var merged: [marks.max_cuts]u64 = undefined;
++        const k1 = vp.Plan.mergeCuts(&.{ 2048, 19_968 }, p.spans, 0, 64, true, 19_540, 20_992, .{}, &merged);
++        try t.expectEqualSlices(u64, &.{ 2048, 19_536, 19_968 }, merged[0..k1]);
++        // Duplicate / inside-image cut collapses cleanly with pre=19_536; earlier cut within r.gap suppresses pre
++        const k2 = vp.Plan.mergeCuts(&.{ 19_544, 19_968 }, p.spans, 0, 64, true, 19_540, 20_992, .{}, &merged);
++        try t.expectEqualSlices(u64, &.{ 19_536, 19_968 }, merged[0..k2]);
++        const k3 = vp.Plan.mergeCuts(&.{ 19_520, 19_968 }, p.spans, 0, 64, true, 19_540, 20_992, .{}, &merged);
++        try t.expectEqualSlices(u64, &.{ 19_520, 19_968 }, merged[0..k3]);
++
++        // Warm-resume gap guard (at > 0): resuming at 7520 with text_end=7539 (pre=7536, 16 rows later < 512)
++        // skips the redundant 7536 snapshot across appendPreImageCut, setFinal, setMarks, and planWholePrefillCuts;
++        // contrast at=2048 (pre - at = 5488 >= 512) keeps 7536.
++        const nw: usize = 7765;
++        const w_ids = try textIds(a, nw, 66);
++        const w_imgs = [_]Img{.{ .at = 7539, .tokens = 205 }};
++        var pw = try vp.Plan.init(a, w_ids, &w_imgs, try requestKey(a, w_ids, &w_imgs, &.{1}), .{});
++        defer pw.deinit(a);
++        try t.expectEqual(@as(usize, 0), vp.Plan.appendPreImageCut(&buf, 0, 7539, 7520, savePoint(nw, 7520), pw.spans, .{}));
++        pw.setFinal(7520, savePoint(nw, 7520), .{});
++        try t.expectEqualSlices(u64, &.{}, pw.cuts[0..pw.n_cuts]);
++        pw.setMarks(nw, 7520, savePoint(nw, 7520), .{}, .{});
++        try t.expectEqualSlices(u64, &.{}, pw.cuts[0..pw.n_cuts]);
++        for ([_]bool{ false, true }) |marks_on| {
++            const wp_skip = vp.Plan.planWholePrefillCuts(true, marks_on, true, false, nw, 7520, nw - 1, 7539, pw.spans, .{}, .{}, &merged);
++            try t.expect(wp_skip.saved_final);
++            try t.expectEqualSlices(u64, &.{7760}, merged[0..wp_skip.kept]);
++        }
++        try t.expectEqual(@as(usize, 1), vp.Plan.appendPreImageCut(&buf, 0, 7539, 2048, savePoint(nw, 2048), pw.spans, .{}));
++        try t.expectEqual(@as(u64, 7536), buf[0]);
++        pw.setFinal(2048, savePoint(nw, 2048), .{});
++        try t.expectEqualSlices(u64, &.{7536}, pw.cuts[0..pw.n_cuts]);
++        pw.setMarks(nw, 2048, savePoint(nw, 2048), .{}, .{});
++        try t.expectEqualSlices(u64, &.{ 6736, 7536 }, pw.cuts[0..pw.n_cuts]);
++        const wp_keep0 = vp.Plan.planWholePrefillCuts(true, false, true, false, nw, 2048, nw - 1, 7539, pw.spans, .{}, .{}, &merged);
++        try t.expect(wp_keep0.saved_final);
++        try t.expectEqualSlices(u64, &.{ 7536, 7760 }, merged[0..wp_keep0.kept]);
++        const wp_keep1 = vp.Plan.planWholePrefillCuts(true, true, true, false, nw, 2048, nw - 1, 7539, pw.spans, .{}, .{}, &merged);
++        try t.expect(wp_keep1.saved_final);
++        try t.expectEqualSlices(u64, &.{ 6736, 7536, 7760 }, merged[0..wp_keep1.kept]);
++    }
++
++    // Case R6 (Whole-prefill caller coverage via planWholePrefillCuts, SESSION_MARKS=0 and SESSION_MARKS=1)
++    {
++        var out: [marks.max_cuts]u64 = undefined;
++        // R1 (n=2182, image=[1952, 2157))
++        const sp1 = [_][2]u64{.{ 1952, 2157 }};
++        for ([_]bool{ false, true }) |marks_on| {
++            const res = vp.Plan.planWholePrefillCuts(true, marks_on, true, false, 2182, 0, 2181, 1952, &sp1, .{}, .{}, &out);
++            try t.expect(res.saved_final);
++            try t.expectEqualSlices(u64, &.{ 1952, 2176 }, out[0..res.kept]);
++            // text_fallback=true: saves only before image (1952)
++            const fb = vp.Plan.planWholePrefillCuts(true, marks_on, true, true, 2182, 0, 2181, 1952, &sp1, .{}, .{}, &out);
++            try t.expect(fb.saved_final);
++            try t.expectEqualSlices(u64, &.{1952}, out[0..fb.kept]);
++        }
++        // Inside-image save_at (n=2100 -> save_at=2096 inside [1952, 2157)): moves back to 1952 and deduplicates
++        for ([_]bool{ false, true }) |marks_on| {
++            const inside = vp.Plan.planWholePrefillCuts(true, marks_on, true, false, 2100, 0, 2099, 1952, &sp1, .{}, .{}, &out);
++            try t.expect(inside.saved_final);
++            try t.expectEqualSlices(u64, &.{1952}, out[0..inside.kept]);
++        }
++        // R2 (n=7765, image=[7539, 7744))
++        const sp2 = [_][2]u64{.{ 7539, 7744 }};
++        const r2_0 = vp.Plan.planWholePrefillCuts(true, false, true, false, 7765, 0, 7764, 7539, &sp2, .{}, .{}, &out);
++        try t.expect(r2_0.saved_final);
++        try t.expectEqualSlices(u64, &.{ 7536, 7760 }, out[0..r2_0.kept]);
++        const r2_1 = vp.Plan.planWholePrefillCuts(true, true, true, false, 7765, 0, 7764, 7539, &sp2, .{}, .{}, &out);
++        try t.expect(r2_1.saved_final);
++        try t.expectEqualSlices(u64, &.{ 6736, 7536, 7760 }, out[0..r2_1.kept]);
++        // R3 (n=6473, two images [4034, 4239), [6241, 6446))
++        const sp3 = [_][2]u64{ .{ 4034, 4239 }, .{ 6241, 6446 } };
++        const r3_0 = vp.Plan.planWholePrefillCuts(true, false, true, false, 6473, 0, 6472, 4034, &sp3, .{}, .{}, &out);
++        try t.expect(r3_0.saved_final);
++        try t.expectEqualSlices(u64, &.{ 4032, 6464 }, out[0..r3_0.kept]);
++        const r3_1 = vp.Plan.planWholePrefillCuts(true, true, true, false, 6473, 0, 6472, 4034, &sp3, .{}, .{}, &out);
++        try t.expect(r3_1.saved_final);
++        try t.expectEqualSlices(u64, &.{ 4032, 5440, 6464 }, out[0..r3_1.kept]);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index 8ab00fd4f..ac9df0268 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -302,34 +302,24 @@ pub const GpuTarget = struct {
+             // the rows before the last token prefill; the last token is the pending row of the first verify window
+             const sp = pk.promptSplit(rest.len, .verify);
+             pf.state(t.f).taps_rows = 0; // a one-token prompt prefills nothing: no stale taps handed over
+-            // sessions: the prompt's snapshot at its replay point: its rows prefilled, an entry, then the rest
+-            const save_at: ?u64 = if (t.sessions == null) null else if (text_fallback) blk: {
+-                const s_at = ced.savePoint(text_end + 1, at) orelse break :blk null;
+-                break :blk if (s_at <= at + sp.prefill) s_at else null;
+-            } else ced.savePoint(eff_ids.len, at);
+-            // TF_DSV41_SESSION_MARKS: up to two more snapshots before it, at the system block's cuts and a rewind
+-            // point (kv/marks.zig); off, or no sessions: the save point alone, the calls as before
++            // sessions: plan the prompt's replay snapshot(s) via the shared pure whole-prefill helper
++            // (ced.savePoint + optional TF_DSV41_SESSION_MARKS + pre-image cut for content-keyed image prompts)
+             var cut_buf: [marks.max_cuts]u64 = undefined;
+-            const cuts: []const u64 = if (t.sessions != null and t.session_marks) blk: {
+-                const limit: u64 = if (text_fallback) @min(text_end, at + sp.prefill) else at + sp.prefill;
+-                break :blk marks.plan(eff_ids.len, at, limit, save_at, .{ .starts = hints.starts, .shared = hints.shared }, .{}, &cut_buf);
+-            } else if (save_at) |s_at| blk: {
+-                cut_buf[0] = s_at;
+-                break :blk cut_buf[0..1];
+-            } else &.{};
+-            // a cut inside an image moves to the grid row before it (as `Plan.setMarks` in pieces); none at or
+-            // before the resume point or a kept one, none under the smallest snapshot
+-            var kept: usize = 0;
+-            var last_cut: u64 = at;
+-            for (cuts) |c0| {
+-                const c = vp.backOf(spans, c0, ced.grid);
+-                if (c <= last_cut or c < ced.session_min) continue;
+-                cut_buf[kept] = c;
+-                kept += 1;
+-                last_cut = c;
+-            }
+-            const saved_final = save_at != null and kept > 0 and cut_buf[kept - 1] == vp.backOf(spans, save_at.?, ced.grid);
+-            const moved_cuts = cut_buf[0..kept];
++            const planned = vp.Plan.planWholePrefillCuts(
++                t.sessions != null,
++                t.session_marks,
++                imgs.len > 0,
++                text_fallback,
++                eff_ids.len,
++                at,
++                at + sp.prefill,
++                text_end,
++                spans,
++                .{ .starts = hints.starts, .shared = hints.shared },
++                .{ .grid = ced.grid, .min = ced.session_min },
++                &cut_buf,
++            );
++            const moved_cuts = cut_buf[0..planned.kept];
+             var from: usize = at;
+             for (moved_cuts) |s_at| {
+                 const cut: usize = @intCast(s_at);
+@@ -341,7 +331,7 @@ pub const GpuTarget = struct {
+                 from = cut;
+             }
+             try t.f.prefill(eff_ids[from .. at + sp.prefill]);
+-            const marked = moved_cuts.len - @intFromBool(saved_final);
++            const marked = moved_cuts.len - @intFromBool(planned.saved_final);
+             t.marks_saved += marked;
+             if (!quiet and marked > 0) std.log.scoped(.dsv41).info("sessions: slot {d} prompt {d} resumed {d}, snapshots at {any} ({d} marks so far)", .{ slot, eff_ids.len, at, moved_cuts, t.marks_saved });
+             // the decoder replay over the prompt's tail (full mode: nothing)

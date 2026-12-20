@@ -11,7 +11,7 @@ TensorFold
   https://github.com/ashhart/TensorFold (commit 83b5b7f186570f74066f31454b43f499d54a8628)
   Copyright 2026 TensorFold contributors. Apache License, Version 2.0. TensorFold's NOTICE reads: "TensorFold /
   Copyright 2026 TensorFold contributors / https://github.com/ashhart/TensorFold".
-  zig/Dockerfile builds upstream TensorFold and applies zig/patches-upstream/0001 to 0074 (Apache-2.0; code
+  zig/Dockerfile builds upstream TensorFold and applies zig/patches-upstream/0001 to 0118 (Apache-2.0; code
   modified and quoted as diff context stays under its authors' license).
 
 DeepSeek-V4.1-Flash (model, Engram tables, and reference vision/encoding code)
@@ -24,10 +24,14 @@ ExLlamaV3 (EXL3 quantization format and mul1 codebook)
   https://github.com/turboderp-org/exllamav3
   Written by turboderp. MIT License.
 
-DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks (vision/video sidecar)
-  https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks
-  Copyright 2026 MiaAI-Lab. Apache License, Version 2.0.
-  tools/vision/vision_encoder.py and tools/vision/video_frames.py are adapted from it.
+DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks & pico-dgx-ds4 (vision/video sidecar, truncated-JPEG recovery, fleet ops)
+  https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks (Apache License, Version 2.0 / MIT)
+  https://github.com/Picom-code/pico-dgx-ds4 (MIT License)
+  tools/vision/vision_encoder.py, tools/vision/video_frames.py, scripts/fleet-doctor.py, and
+  scripts/weights-integrity.py are adapted from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks.
+  tools/vision/jpeg_recovery.py (and truncated-JPEG recovery in tools/vision/inference/image_processor.py)
+  is ported from Picom-code/pico-dgx-ds4 PR #13 (commit f8ef193) by @Suoriks (MIT License).
+  scripts/hang-capture.sh is adapted from Picom-code/pico-dgx-ds4 commit 6ffc606 by @njs-io (MIT License).
 
 GLM-5.3-Flash-EXL3-2x-DGX-Sparks-TensorFold
   https://github.com/MiaAI-Lab/GLM-5.3-Flash-EXL3-2x-DGX-Sparks-TensorFold

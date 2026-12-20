@@ -13,17 +13,34 @@ This repository is a recipe: scripts, a Dockerfile, and a patch series that run 
 - **[TensorFold](https://github.com/ashhart/TensorFold)** by **Ash Hart ([ashhart](https://github.com/ashhart))** and the TensorFold contributors (Apache-2.0): the native Zig (`0.17.0`) `dsv41-serve` engine, CUDA kernels, dual-rail RoCEv2 transport, and OpenAI-compatible server (`83b5b7f1`).
 - **[spark-attic](https://github.com/bertholomus/spark-attic)** by **bertholomus** (MIT OR Apache-2.0): GB10 display-carveout lending daemon (`atticd`) used optionally to place KV pool tensors in unused display memory on headless DGX Sparks.
 - **[jayleaton](https://github.com/jayleaton)**: DeepSeek-V4.1 EXL3 integration and reference Triton AOT / RoPE asset tooling ([`jayleaton/deepseek-v41-tensorfold-spark`](https://github.com/jayleaton/deepseek-v41-tensorfold-spark)).
-- **[Mia's AI Lab](https://github.com/MiaAI-Lab)**: the GB10 / 2× DGX Spark TP2 CUDA & Zig optimization patch series (`zig/patches-upstream/0001`–`0069`) — including FP8 `QMMA.16832` `mul1` prefill, full-vocab graphed Markov-Gumbel DSpark drafting, `W=3→J=2` draft compaction, `KV_SPLIT=0` replicated compressed MLA KV, Engram WKV sharding & NVMe APST keepalive, deferred ALL4 mHC, and compact target nucleus sampling.
+- **[Mia's AI Lab](https://github.com/MiaAI-Lab)**: the GB10 / 2× DGX Spark TP2 CUDA & Zig optimization patch series (`zig/patches-upstream/0001`–`0113`) — including FP8 `QMMA.16832` `mul1` prefill, full-vocab graphed Markov-Gumbel DSpark drafting, `W=3→J=2` draft compaction, `KV_SPLIT=0` replicated compressed MLA KV, Engram WKV sharding & NVMe APST keepalive, deferred ALL4 mHC, compact target nucleus sampling, PTX L2 eviction hints (`0110`), RoCE extended verbs / thread-domain / 924B inline RC writes (`0111`), decode site `.x` L2PF `skip_ix` (`0112`), and bounded Engram `io_uring` `flushSq()` deadline hardening (`0113`) ported from the sister 4× DGX Spark recipe ([`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks) / [`Picom-code/pico-dgx-ds4`](https://github.com/Picom-code/pico-dgx-ds4)).
+- **Robert Wojciechowski ([`@rwojo`](https://x.com/rwojo) / `wojo`)**: spill v2, chat continuation, KV sharding, and parked-pages engine ports (`zig/patches/`), plus patch `0079` (deferred mHC coefs and per-stream PlainBlas workspaces).
+- **[NiloLemos](https://github.com/NiloLemos)**: patches `0088` and `0090`–`0092` (content-keyed image rows in prompt cache, `SESSION_MARKS`, and image-aware prefill pieces), plus `VISION_IDLE_UNLOAD_S` forwarding (#254).
+- **[lxman](https://github.com/lxman)**: patches `0114` (`tool_choice: "none"` prefix cache preservation, #277), `0116` (unspaced `function_calls` & nested DSML parsing, #273), and `0117` (deliver active decode tokens before non-join finals, #281), plus `start.sh` fail-fast vision startup (#268).
+- **[jds1-ai](https://github.com/jds1-ai)**: patch `0115` (pre-image text snapshot preservation across image swaps, #265).
+- **[matrixfede](https://github.com/matrixfede)**: patch `0118` (vision image socket deadline / `VisionIo` fix, #271) and vision sidecar reply streaming & buffer release (#270).
+
+## Sister Recipes, Vision Sidecar, and Operations Tools
+
+- **[`Picom-code/pico-dgx-ds4`](https://github.com/Picom-code/pico-dgx-ds4)** by **Pico (Patrick Moorhead, [`@Picom-code`](https://github.com/Picom-code))** and **[`blaesus/dsgx10`](https://github.com/blaesus/dsgx10)** by **Andy Shu ([`@blaesus`](https://github.com/blaesus))** (MIT), together with **[`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks)**: sister 4× DGX Spark DeepSeek-V4.1-Flash stack from which the `v1.5.0` lossless RoCE thread-domain/inline, decode `.x` L2PF `skip_ix`, Engram `io_uring` `flushSq()` hardening, `MAX_TOKENS=262144` default, truncated-JPEG recovery, and fleet operations tools were ported and adapted.
+- **[Suoriks](https://github.com/Suoriks)**: isolated subprocess truncated-JPEG recovery in `tools/vision/jpeg_recovery.py` and `tools/vision/inference/image_processor.py` (ported from `Picom-code/pico-dgx-ds4` PR `#13` / `f8ef193`, MIT).
+- **[njs-io](https://github.com/njs-io)**: `scripts/hang-capture.sh` read-only stuck-engine evidence collector (adapted for 2× DGX Spark TensorFold from `Picom-code/pico-dgx-ds4` commit `6ffc606`, MIT).
+- **Christopher Owen ([`@christopherowen`](https://github.com/christopherowen))**: authored [`christopherowen/spark-ds41f`](https://github.com/christopherowen/spark-ds41f), whose clean-room audit inspired the fleet-doctor (`scripts/fleet-doctor.py`) and SHA-256 weight integrity manifest (`scripts/weights-integrity.py`) concepts adapted from `DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks` (zero code copied from `spark-ds41f`).
 
 ## Recipe Scripts and Validation Tools
 
-- **[Mia's AI Lab](https://github.com/MiaAI-Lab)**: `start.sh`, `stop.sh`, `scripts/config.sh`, `scripts/prepare.sh`, `scripts/generate_assets.sh`, `scripts/memguard.sh`, and `tools/exact.py` (adapted from [GLM-5.3-Flash-EXL3-2x-DGX-Sparks-TensorFold](https://github.com/MiaAI-Lab/GLM-5.3-Flash-EXL3-2x-DGX-Sparks-TensorFold) and [DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks)).
+- **[Mia's AI Lab](https://github.com/MiaAI-Lab)**: `start.sh`, `stop.sh`, `scripts/config.sh`, `scripts/prepare.sh`, `scripts/generate_assets.sh`, `scripts/memguard.sh`, `scripts/fleet-doctor.py`, `scripts/weights-integrity.py`, and `tools/exact.py` (adapted from [GLM-5.3-Flash-EXL3-2x-DGX-Sparks-TensorFold](https://github.com/MiaAI-Lab/GLM-5.3-Flash-EXL3-2x-DGX-Sparks-TensorFold), [DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks), and [DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks)).
 - **webzone**: dual PCIe ConnectX-7 twin-rail RoCE detection in `scripts/nodes.sh`.
 - **[Alexbob0](https://github.com/Alexbob0)**: SSH hostname worker support and `tools/end_of_turn.py`.
 - **john**: per-rank rendezvous addressing.
 - **[SvangenStudios](https://github.com/SvangenStudios)**: `stop.sh` exit status handling and `tools/validate.py` checks.
 - **[yume-arasaki](https://github.com/yume-arasaki)**: `tools/bench.py` port default resolution.
 - **Eduardo Florencio ([eduffd](https://github.com/eduffd))**: `tools/anthropiccheck.py`.
+- **[krunkosaurus](https://github.com/krunkosaurus)**: `tools/concurrent_check.py`, `tools/vision_order.py`, `memguard.sh` locale-safe timing, and script/cold-vision tests.
+- **Mauvis Ledford ([luciusbono](https://github.com/luciusbono))**: vision EXIF orientation handling, 128 MB request limit reporting, and checkpoint read guards.
+- **[laidick](https://github.com/laidick)**: `LOOP_GUARD=1` configuration and `bash -c` worker shell execution.
+- **[npushkarev](https://github.com/npushkarev)**: `scripts/local.sh.c1-example` single-stream low-latency tuning and GB10 P-core notes.
+- **[Mikehutu](https://github.com/Mikehutu)**: `tools/smoothness.py` improvements.
 
 ## Hardware and Base Container
 

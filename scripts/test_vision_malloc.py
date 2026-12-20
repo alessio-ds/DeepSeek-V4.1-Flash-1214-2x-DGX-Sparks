@@ -76,7 +76,8 @@ class VisionMalloc(unittest.TestCase):
                     self.assertEqual(vision[0], host)
                     self.assertIn("/vision/vision_encoder.py", vision)
                     settings = [vision[i + 1] for i, s in enumerate(vision) if s == "-e"]
-                    self.assertEqual(settings, ["VISION_PRELOAD=1"] + (TUNING if setting != "0" else []))
+                    expected_preload = "VISION_PRELOAD=0" if host == "worker" else "VISION_PRELOAD=1"
+                    self.assertEqual(settings, [expected_preload] + (TUNING if setting != "0" else []))
                     self.assertFalse(any("MALLOC_" in s for cmd in ranks for s in cmd))
 
     def test_text_only(self):

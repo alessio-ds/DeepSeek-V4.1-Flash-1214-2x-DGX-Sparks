@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 02:58:31 +0200
+Subject: [PATCH 113/113] dsv41: 0113 bound Engram io_uring flushSq deadline
+ with non-blocking backoff and flush pending SQEs in drain/wait
+
+---
+ zig/src/families/deepseek_v41/engram_io.zig | 31 ++++++++++++++++++---
+ 1 file changed, 27 insertions(+), 4 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/engram_io.zig b/zig/src/families/deepseek_v41/engram_io.zig
+index 4a7fcb7d..bac83ae2 100644
+--- a/zig/src/families/deepseek_v41/engram_io.zig
++++ b/zig/src/families/deepseek_v41/engram_io.zig
+@@ -630,12 +630,32 @@ pub fn start(r: anytype, ti: u32, rows_in: []const u64, urgent: bool) !u32 {
+     return bi;
+ }
+ 
++const flush_timeout_ns: u64 = 30 * std.time.ns_per_s;
++
++fn sleepBackoffNs(ns: u64) void {
++    const ts: linux.timespec = .{ .sec = 0, .nsec = @intCast(ns) };
++    _ = linux.nanosleep(&ts, null);
++}
++
+ fn flushSq(r: *Rows, g: *linux.IoUring) !void {
++    const t0 = nowNs();
++    var backoff_ns: u64 = 50 * std.time.ns_per_us;
+     while (g.sq_ready() > 0) {
+-        const sub = try g.submit();
+-        if (sub == 0) {
+-            try r.reap(1);
++        const sub = g.submit() catch |err| switch (err) {
++            error.SystemResources, error.CompletionQueueOvercommitted => 0,
++            else => return err,
++        };
++        if (sub > 0) {
++            backoff_ns = 50 * std.time.ns_per_us;
++            continue;
+         }
++        try reapReady(r);
++        if (nowNs() - t0 >= flush_timeout_ns) {
++            return error.EngramReadFailed;
++        }
++        // Bounded non-blocking backoff guarantees the 30s deadline is enforceable even on a stalled NVMe read.
++        sleepBackoffNs(backoff_ns);
++        backoff_ns = @min(backoff_ns * 2, 500 * std.time.ns_per_us);
+     }
+ }
+ 
+@@ -812,7 +832,7 @@ pub fn drain(r: *Rows, bi: u32) !void {
+     }
+     if (r.ring) |*g| {
+         // Include SQEs not accepted by a failed/partial submit in the completion barrier.
+-        while (g.sq_ready() > 0) _ = try g.submit();
++        try flushSq(r, g);
+     }
+     while (r.batches.items[bi].left > 0) try r.reap(@min(r.batches.items[bi].left, r.reapCap()));
+ }
+@@ -842,6 +862,9 @@ pub fn wait(r: *Rows, bi: u32) !void {
+         if (r.batches.items[bi].failed) return error.EngramReadFailed;
+         return;
+     }
++    if (r.ring) |*g| {
++        if (g.sq_ready() > 0) try flushSq(r, g);
++    }
+     while (r.batches.items[bi].left > 0) try r.reap(@min(r.batches.items[bi].left, r.reapCap()));
+     if (r.batches.items[bi].failed) return error.EngramReadFailed;
+ }

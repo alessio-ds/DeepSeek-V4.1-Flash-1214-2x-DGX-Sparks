@@ -1,0 +1,296 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 02:58:31 +0200
+Subject: [PATCH 112/113] dsv41: 0112 omit unused ix_wq_b from decode site .x
+ L2PF when short-context indexer skip is active
+
+---
+ zig/src/families/deepseek_v41/block.zig       |  5 +-
+ zig/src/families/deepseek_v41/block_attn.zig  |  3 +-
+ zig/src/families/deepseek_v41/block_moe.zig   |  6 +-
+ .../families/deepseek_v41/block_prefetch.zig  | 63 ++++++++++++++++++-
+ zig/src/families/deepseek_v41/block_test.zig  | 35 +++++++++++
+ zig/src/families/deepseek_v41/forward.zig     |  2 +
+ zig/src/families/deepseek_v41/l2pf.zig        | 28 ++++++++-
+ zig/src/platform/environment_dsv41_rules.zig  |  1 +
+ 8 files changed, 135 insertions(+), 8 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index f4360c4f..724ec17b 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -602,6 +602,8 @@ pub const Emitter = struct {
+ 
+     pub const linSrcs = block_prefetch.linSrcs;
+     pub const l2pfSources = block_prefetch.l2pfSources;
++    pub const l2pfSourcesNoIx = block_prefetch.l2pfSourcesNoIx;
++    pub const skipIndexFor = block_prefetch.skipIndexFor;
+     pub const headSources = block_prefetch.headSources;
+     pub const srcSizes = block_prefetch.srcSizes;
+     pub const take = block_prefetch.take;
+@@ -610,6 +612,7 @@ pub const Emitter = struct {
+     pub const paced = block_prefetch.paced;
+     pub const prefetchF = block_prefetch.prefetchF;
+     pub const prefetchX = block_prefetch.prefetchX;
++    pub const prefetchXDecode = block_prefetch.prefetchXDecode;
+     pub const prefetchHead = block_prefetch.prefetchHead;
+ 
+     const Group = struct { ws: []const []const u8, ks: []const i64, ns: []const i64 };
+@@ -726,7 +729,7 @@ pub const Emitter = struct {
+             try moe.mhc(e, L, "hc_ffn", .boundary);
+             try moe.moe(e, L);
+             if (i + 1 < layers.len) {
+-                if (!(e.o.l2pf_engram_late and e.cfg.isEngram(layers[i + 1]))) try e.prefetchX(layers[i + 1]);
++                if (!(e.o.l2pf_engram_late and e.cfg.isEngram(layers[i + 1]))) try e.prefetchXDecode(layers[i + 1]);
+             } else if (head) {
+                 try e.prefetchHead();
+             }
+diff --git a/zig/src/families/deepseek_v41/block_attn.zig b/zig/src/families/deepseek_v41/block_attn.zig
+index 616086c6..23ac2f5b 100644
+--- a/zig/src/families/deepseek_v41/block_attn.zig
++++ b/zig/src/families/deepseek_v41/block_attn.zig
+@@ -194,8 +194,7 @@ pub fn attention(e: *Emitter, L: u32) !void {
+     const indexer = md == .full or md == .reindex;
+     const own_kv = md == .full;
+     const idx_ratio: i64 = if (md == .reindex) e.cfg.compressRatio(kv_src.?) else ratio;
+-    const skip_index = indexer and e.o.short_idx_skip and !e.o.front_stage and
+-        idx_ratio > 0 and e.end() <= idx_ratio * @as(i64, e.cfg.index_topk);
++    const skip_index = e.skipIndexFor(L);
+     // the indexer's head weights (a bf16 GEMV over the normed input)
+     const iw = try e.buf("L.ix_w", .{}, .bf16, &.{ n, IH });
+     // index layer: fork, side indexer chain, main q group, join, attn; other layers: side SWA store, main q group
+diff --git a/zig/src/families/deepseek_v41/block_moe.zig b/zig/src/families/deepseek_v41/block_moe.zig
+index dbf495c1..aca6cb8f 100644
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -363,15 +363,15 @@ pub fn engram(e: *E, L: u32) !void {
+             const chunk: i64 = @min(n, 256);
+             const kv_recv = try e.buf("L.engram.kv_recv", .{}, .bf16, &.{ e.o.world, chunk, N_local });
+             try e.plain(.{ .w = wkv, .x = rows, .y = kv_part, .k = @intCast(K), .n = @intCast(N_local) });
+-            if (e.o.l2pf_engram_late) try e.prefetchX(L);
++            if (e.o.l2pf_engram_late) try e.prefetchXDecode(L);
+             try e.glue("engram_wkv_gather", &.{ kv_part, kv_recv, kv });
+         } else {
+             try e.plain(.{ .w = wkv, .x = rows, .y = kv, .k = @intCast(K), .n = @intCast(N) });
+-            if (e.o.l2pf_engram_late) try e.prefetchX(L);
++            if (e.o.l2pf_engram_late) try e.prefetchXDecode(L);
+         }
+     } else {
+         try e.upstream(wkv, rows, K, N, kv);
+-        if (e.o.l2pf_engram_late) try e.prefetchX(L);
++        if (e.o.l2pf_engram_late) try e.prefetchXDecode(L);
+     }
+     const qk = try e.weight("L{d}.engram.qk", .{L}, .f32, &.{ e.cfg.hc_mult, D });
+     try e.triton("_fuse_dec", .{ n, 1, 1 }, &.{
+diff --git a/zig/src/families/deepseek_v41/block_prefetch.zig b/zig/src/families/deepseek_v41/block_prefetch.zig
+index cf264c30..5a550488 100644
+--- a/zig/src/families/deepseek_v41/block_prefetch.zig
++++ b/zig/src/families/deepseek_v41/block_prefetch.zig
+@@ -2,10 +2,21 @@
+ 
+ const std = @import("std");
+ const block = @import("block.zig");
++const buffers = @import("buffers.zig");
++const config = @import("config.zig");
+ const Emitter = block.Emitter;
+ const L2Src = block.Emitter.L2Src;
+ const L2Site = block.Emitter.L2Site;
+ 
++/// True when `block_attn.attention(L)` bypasses the indexer (`ix_wp`, `ix_wq_b`, scoring) via `iota_vis`.
++pub fn skipIndexFor(e: *const Emitter, L: u32) bool {
++    const md = e.cfg.mode(L);
++    const indexer = md == .full or md == .reindex;
++    if (!indexer or !e.o.short_idx_skip or e.o.front_stage) return false;
++    const idx_ratio: i64 = if (md == .reindex) e.cfg.compressRatio(e.cfg.kvSource(L).?) else e.cfg.compressRatio(L);
++    return idx_ratio > 0 and e.end() <= idx_ratio * @as(i64, e.cfg.index_topk);
++}
++
+ /// l2pf._lin_tensors: every projection's suh and svh, then their trellis words; a float projection's matrix whole.
+ pub fn linSrcs(e: *Emitter, out: *std.ArrayList(L2Src), ws: []const []const u8, ks: []const i64, ns: []const i64) !void {
+     for (ws, ks, ns) |w, k, n| if (e.w.plain(w)) {
+@@ -90,6 +101,45 @@ pub fn l2pfSources(e: *Emitter, L: u32, site: L2Site) ![]const L2Src {
+     return out.items;
+ }
+ 
++/// Site "x" for an indexer layer whose indexer is skipped at short context: xGroup + wq_b only (omits unused ix_wq_b).
++pub fn l2pfSourcesNoIx(e: *Emitter, L: u32) ![]const L2Src {
++    var out: std.ArrayList(L2Src) = .empty;
++    const xg = try e.xGroup(L);
++    try e.linSrcs(&out, xg.ws, xg.ks, xg.ns);
++    const qg = try e.qGroup(L);
++    if (qg.ws.len > 0) try e.linSrcs(&out, qg.ws[0..1], qg.ks[0..1], qg.ns[0..1]);
++    return out.items;
++}
++
++/// Reads TF_DSV41_L2PF_SKIP_IX (default true; kept out of block.Options so persistent session identity stays stable).
++pub fn skipIxEnabled() bool {
++    const raw = std.c.getenv("TF_DSV41_L2PF_SKIP_IX") orelse return true;
++    const s = std.mem.trim(u8, std.mem.span(raw), " \t");
++    if (s.len == 0) return true;
++    return !(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off"));
++}
++
++/// Registers persistent "s.L<i>.pf.x.noix" table buffers in `p` so short-context decode programs can bind them.
++pub fn addShortTables(p: *buffers.Plan, a: std.mem.Allocator, cfg: *const config.Config, w: *const block.Widths, o: block.Options, layers: []const u32) !void {
++    if (o.format == .release_fp8 or !o.short_idx_skip or !skipIxEnabled() or o.front_stage) return;
++    if ((o.l2pf_site_mask & 4) == 0) return;
++    var e: Emitter = .{ .a = a, .cfg = cfg, .w = w, .o = o, .n = 1, .start = 0 };
++    for (layers) |L| {
++        const md = cfg.mode(L);
++        if (md != .full and md != .reindex) continue;
++        const rows = e.takeBudget(try e.srcSizes(try l2pfSourcesNoIx(&e, L)), o.siteBudget(.x));
++        if (rows <= 0) continue;
++        const role = try std.fmt.allocPrint(p.a, "s.L{d}.pf.x.noix", .{L});
++        const bytes: u64 = @intCast(rows * 16);
++        const g = try p.sizes.getOrPut(p.a, role);
++        if (!g.found_existing) {
++            g.value_ptr.* = bytes;
++        } else {
++            g.value_ptr.* = @max(g.value_ptr.*, bytes);
++        }
++    }
++}
++
+ pub fn headSources(e: *Emitter) ![]const L2Src {
+     var out: std.ArrayList(L2Src) = .empty;
+     const D: i64 = e.cfg.hidden;
+@@ -158,13 +208,24 @@ pub fn prefetchF(e: *Emitter, L: u32) !void {
+     try e.paced(try e.fmt("s.L{d}.pf.f", .{L}), e.takeBudget(try e.srcSizes(try e.l2pfSources(L, .f)), e.o.siteBudget(.f)));
+ }
+ 
+-/// Site "x" of the block before `nxt` (after its MoE): `nxt`'s x group, then its q group.
++/// Site "x" for prefill: always includes ix_wq_b because prefill attention still executes the indexer projection.
+ pub fn prefetchX(e: *Emitter, nxt: u32) !void {
+     if (e.o.format == .release_fp8) return;
+     if ((e.o.l2pf_site_mask & 4) == 0) return;
+     try e.paced(try e.fmt("s.L{d}.pf.x", .{nxt}), e.takeBudget(try e.srcSizes(try e.l2pfSources(nxt, .x)), e.o.siteBudget(.x)));
+ }
+ 
++/// Site "x" for decode: omits unused ix_wq_b when decode attention skips the indexer at short context.
++pub fn prefetchXDecode(e: *Emitter, nxt: u32) !void {
++    if (e.o.format == .release_fp8) return;
++    if ((e.o.l2pf_site_mask & 4) == 0) return;
++    if (skipIxEnabled() and skipIndexFor(e, nxt)) {
++        try e.paced(try e.fmt("s.L{d}.pf.x.noix", .{nxt}), e.takeBudget(try e.srcSizes(try l2pfSourcesNoIx(e, nxt)), e.o.siteBudget(.x)));
++        return;
++    }
++    try e.paced(try e.fmt("s.L{d}.pf.x", .{nxt}), e.takeBudget(try e.srcSizes(try e.l2pfSources(nxt, .x)), e.o.siteBudget(.x)));
++}
++
+ /// Head prefetch (after the last layer's MoE, before lm_head): head.suh, head.svh, head trellis words.
+ pub fn prefetchHead(e: *Emitter) !void {
+     if (e.o.format == .release_fp8) return;
+diff --git a/zig/src/families/deepseek_v41/block_test.zig b/zig/src/families/deepseek_v41/block_test.zig
+index 4fabc977..33430458 100644
+--- a/zig/src/families/deepseek_v41/block_test.zig
++++ b/zig/src/families/deepseek_v41/block_test.zig
+@@ -338,3 +338,38 @@ test "with `r1` a float ix_wq_b reads the q rows its own `_rms` launch normed" {
+     }
+     try t.expectEqualStrings(normed orelse return error.TestUnexpectedResult, plain_x orelse return error.TestUnexpectedResult);
+ }
++
++test "l2pf_skip_ix (0112): short-context decode prefetchXDecode omits ix_wq_b and binds s.L<i>.pf.x.noix" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const w = try widths(a);
++    const c: Config = .{};
++    var e: block.Emitter = .{ .a = a, .cfg = &c, .w = &w, .o = .{ .short_idx_skip = true }, .n = 1, .start = 0 };
++    const noix = try e.l2pfSourcesNoIx(2);
++    var saw_wqb = false;
++    for (noix) |s| {
++        try t.expect(std.mem.indexOf(u8, s.name, "ix_wq_b") == null);
++        if (std.mem.indexOf(u8, s.name, "wq_b") != null) saw_wqb = true;
++    }
++    try t.expect(saw_wqb);
++    // At short context (start=0, n=1), decode layer 1's prefetchXDecode targets s.L2.pf.x.noix; at long context (start=2000), s.L2.pf.x.
++    var saw_short = false;
++    for (try block.emit(a, &c, &w, .{ .short_idx_skip = true }, &.{ 1, 2 }, 1, 0, false)) |call| {
++        if (std.mem.eql(u8, call.name, "tf_dsv41_l2pace_v1.paced")) {
++            const role = call.args[0].arg.opaque_table.role.buf;
++            if (std.mem.eql(u8, role, "s.L2.pf.x.noix")) saw_short = true;
++            try t.expect(!std.mem.eql(u8, role, "s.L2.pf.x"));
++        }
++    }
++    try t.expect(saw_short);
++    var saw_long = false;
++    for (try block.emit(a, &c, &w, .{ .short_idx_skip = true }, &.{ 1, 2 }, 1, 2000, false)) |call| {
++        if (std.mem.eql(u8, call.name, "tf_dsv41_l2pace_v1.paced")) {
++            const role = call.args[0].arg.opaque_table.role.buf;
++            if (std.mem.eql(u8, role, "s.L2.pf.x")) saw_long = true;
++            try t.expect(!std.mem.eql(u8, role, "s.L2.pf.x.noix"));
++        }
++    }
++    try t.expect(saw_long);
++}
+diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
+index ed8a9682..bfbd0bf8 100644
+--- a/zig/src/families/deepseek_v41/forward.zig
++++ b/zig/src/families/deepseek_v41/forward.zig
+@@ -211,6 +211,8 @@ pub const Forward = struct {
+     pub fn plan(f: *Forward, buckets: []const u32) !buffers.Plan {
+         var p: buffers.Plan = .{ .a = f.arena.allocator() };
+         for (buckets) |n| try p.add(try f.program(n));
++        if (f.stage_rank == null and !f.front_stage)
++            try @import("block_prefetch.zig").addShortTables(&p, f.arena.allocator(), f.cfg, f.widths, f.opts, try f.backbone(f.arena.allocator()));
+         for (buckets) |n| f.planned_rows = @max(f.planned_rows, n);
+         return p;
+     }
+diff --git a/zig/src/families/deepseek_v41/l2pf.zig b/zig/src/families/deepseek_v41/l2pf.zig
+index c7e11e85..2b9a2760 100644
+--- a/zig/src/families/deepseek_v41/l2pf.zig
++++ b/zig/src/families/deepseek_v41/l2pf.zig
+@@ -147,6 +147,32 @@ fn fill(gpa: std.mem.Allocator, f: *fwd.Forward, weights: *const load.Weights, s
+         try cuda.DeviceBuffer.upload(.{ .d = r.d, .ptr = table, .len = 16 * spans.items.len }, 0, std.mem.sliceAsBytes(words));
+         p.tables += 1;
+     };
++    var noix_tables: usize = 0;
++    for (try f.backbone(a)) |L| {
++        const md = f.cfg.mode(L);
++        if (md != .full and md != .reindex) continue;
++        const role = try std.fmt.bufPrint(&nb, "s.L{d}.pf.x.noix", .{L});
++        const table = r.addressOf(role) orelse continue;
++        const srcs = try e.l2pfSourcesNoIx(L);
++        const at = try a.alloc(?Located, srcs.len);
++        for (srcs, at) |x, *y| y.* = try locate(r, weights, x);
++        const budget = f.opts.siteBudget(.x);
++        var spans: std.ArrayList(Span) = .empty;
++        try take(&spans, a, srcs, at, budget);
++        const want = rowsOf(srcs, budget);
++        if (spans.items.len != want) {
++            log.err("l2pf: {s} resolves {d} spans, the emitter's table holds {d}", .{ role, spans.items.len, want });
++            return error.L2pfTable;
++        }
++        const words = try a.alloc(i64, 2 * spans.items.len);
++        for (spans.items, 0..) |sp, i| {
++            words[2 * i] = @intCast(sp.addr);
++            words[2 * i + 1] = @intCast(sp.bytes);
++        }
++        try cuda.DeviceBuffer.upload(.{ .d = r.d, .ptr = table, .len = 16 * spans.items.len }, 0, std.mem.sliceAsBytes(words));
++        p.tables += 1;
++        noix_tables += 1;
++    }
+     var ds_tables: usize = 0;
+     var ds_bs: [8]u32 = undefined;
+     for (@import("dspark_emit.zig").blocks(f.cfg, &ds_bs)) |L| for (std.enums.values(block.Emitter.L2Site)) |site| {
+@@ -204,7 +230,7 @@ fn fill(gpa: std.mem.Allocator, f: *fwd.Forward, weights: *const load.Weights, s
+         p.tables += 1;
+     };
+     r.l2pf = &p.side;
+-    log.info("l2pf: bulk, O={d:.1}/F={d:.1}/X={d:.1}/H={d:.1} MiB (mask={d}, ds_mask={d}, ds_tables={d}, f2={}, o_no_ix={}, engram_late={}, delay={d:.1}us), {d} tables (o {d:.1} / f {d:.1} / x {d:.1} / h {d:.1} MiB), paced at {d:.0} GB/s on {d} CTAs, windows <= {d} rows", .{ mib(f.opts.siteBudget(.o)), mib(f.opts.siteBudget(.f)), mib(f.opts.siteBudget(.x)), mib(f.opts.l2pf_budget_head), f.opts.l2pf_site_mask, f.opts.ds_l2pf_mask, ds_tables, f.opts.l2pf_f2, f.opts.l2pf_o_no_ix, f.opts.l2pf_engram_late, @as(f64, @floatFromInt(f.opts.l2pf_delay_ns)) / 1000.0, p.tables, mib(p.bytes[0]), mib(p.bytes[1]), mib(p.bytes[2]), mib(head_bytes), f.opts.l2pf_pace_gbps, f.opts.l2pf_pace_ctas, s.rows });
++    log.info("l2pf: bulk, O={d:.1}/F={d:.1}/X={d:.1}/H={d:.1} MiB (mask={d}, ds_mask={d}, ds_tables={d}, f2={}, o_no_ix={}, skip_ix={} ({d} tables), engram_late={}, delay={d:.1}us), {d} tables (o {d:.1} / f {d:.1} / x {d:.1} / h {d:.1} MiB), paced at {d:.0} GB/s on {d} CTAs, windows <= {d} rows", .{ mib(f.opts.siteBudget(.o)), mib(f.opts.siteBudget(.f)), mib(f.opts.siteBudget(.x)), mib(f.opts.l2pf_budget_head), f.opts.l2pf_site_mask, f.opts.ds_l2pf_mask, ds_tables, f.opts.l2pf_f2, f.opts.l2pf_o_no_ix, @import("block_prefetch.zig").skipIxEnabled(), noix_tables, f.opts.l2pf_engram_late, @as(f64, @floatFromInt(f.opts.l2pf_delay_ns)) / 1000.0, p.tables, mib(p.bytes[0]), mib(p.bytes[1]), mib(p.bytes[2]), mib(head_bytes), f.opts.l2pf_pace_gbps, f.opts.l2pf_pace_ctas, s.rows });
+     return p;
+ }
+ 
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 8ec73002..15dbdb13 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -29,6 +29,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_L2PF_SITE_MASK", .scope = .dsv41, .kind = .u32, .min = 0, .max = 7, .forms = "bitmask 0..7 (bit0=o, bit1=f, bit2=x)" },
+     .{ .name = "TF_DSV41_DS_L2PF_MASK", .scope = .dsv41, .kind = .u32, .min = 0, .max = 15, .forms = "DSpark paced L2PF bitmask 0..15 (1=O, 2=F, 4=X, 8=HEAD; default 8)" },
+     .{ .name = "TF_DSV41_L2PF_O_NO_IX", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_L2PF_SKIP_IX", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (omit ix_wq_b from site .x L2PF when short-context indexer skip is active; default 1)" },
+     .{ .name = "TF_DSV41_L2PF_F2", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_L2PF_O_MB", .scope = .dsv41, .kind = .real, .forms = "per-site L2PF budget in MiB for site .o (0 = TF_DSV41_L2PF_MB)" },
+     .{ .name = "TF_DSV41_L2PF_F_MB", .scope = .dsv41, .kind = .real, .forms = "per-site L2PF budget in MiB for site .f (0 = TF_DSV41_L2PF_MB)" },

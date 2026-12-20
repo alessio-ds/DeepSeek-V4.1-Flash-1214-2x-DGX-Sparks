@@ -1,0 +1,872 @@
+From b55f3143fa66e56aaf57d69c75c2155af0add556 Mon Sep 17 00:00:00 2001
+From: Michael Jordan <jordan.mymail@gmail.com>
+Date: Fri, 18 Dec 2026 22:51:26 -0500
+Subject: [PATCH] server: 0116 support unspaced function_calls params and
+ nested DSML in values (#266)
+
+---
+ zig/src/server/reply_text.zig            |  10 +-
+ zig/src/server/tool_dsml.zig             | 405 ++++++++++++++++++-----
+ zig/src/server/tool_dsml_reply_test.zig  |  96 ++++++
+ zig/src/server/tool_dsml_stream.zig      | 186 ++++++++---
+ zig/src/server/tool_dsml_stream_test.zig |   6 +-
+ 5 files changed, 582 insertions(+), 121 deletions(-)
+
+diff --git a/zig/src/server/reply_text.zig b/zig/src/server/reply_text.zig
+index a4e29ed8..b1d4e57f 100644
+--- a/zig/src/server/reply_text.zig
++++ b/zig/src/server/reply_text.zig
+@@ -280,14 +280,20 @@ pub fn hideInto(a: Allocator, out: *std.ArrayList(u8), text: []const u8, finishe
+             },
+         }
+         try out.appendSlice(a, text[pos..start.?]);
+-        const end = findTag(text, after, o.calls[which][1]) orelse {
++        const end_pos = if (@import("tool_dsml.zig").openedBy(text[start.?..])) |sp|
++            @import("tool_dsml.zig").blockEnd(text, .{ .at = start.?, .spelling = sp })
++        else if (findTag(text, after, o.calls[which][1])) |e|
++            e + o.calls[which][1].len
++        else
++            null;
++        const next_pos = end_pos orelse {
+             // a finished reply's envelope that never closed is text, as tool_parse.parse keeps it in the content
+             if (finished) try out.appendSlice(a, text[start.?..]);
+             return out.items;
+         };
+         // Final parsing may retain this envelope, so later prose must not overtake it.
+         if (defer_closed) return out.items;
+-        pos = end + o.calls[which][1].len;
++        pos = next_pos;
+         search = pos;
+         code.jumpTo(pos);
+     }
+diff --git a/zig/src/server/tool_dsml.zig b/zig/src/server/tool_dsml.zig
+index 296f6269..087174f6 100644
+--- a/zig/src/server/tool_dsml.zig
++++ b/zig/src/server/tool_dsml.zig
+@@ -1,4 +1,4 @@
+-//! DeepSeek's DSML tool-call blocks, ``<｜DSML｜tool_calls>`` and V4.1's spaced ``<｜DSML｜ calls>``, as calls.
++//! DeepSeek's DSML tool-call blocks, ``<｜DSML｜tool_calls>``, V4.1's spaced ``<｜DSML｜ calls>``, and ``<｜DSML｜function_calls>``, as calls.
+ const std = @import("std");
+ const json = @import("json");
+ const reply_text = @import("reply_text.zig");
+@@ -17,6 +17,9 @@ pub const Spelling = struct {
+     invoke_close: []const u8,
+     param_open: []const u8,
+     param_close: []const u8,
++    /// Optional alternate parameter tag spelling (used by ``function_calls``, which appears with spaced xgrammar or unspaced native parameter tags).
++    alt_param_open: ?[]const u8 = null,
++    alt_param_close: ?[]const u8 = null,
+ };
+ 
+ fn spelled(comptime block: [2][]const u8, comptime sep: []const u8) Spelling {
+@@ -34,10 +37,12 @@ fn spelled(comptime block: [2][]const u8, comptime sep: []const u8) Spelling {
+ /// Existing tool_calls and spaced calls, followed by the structural grammar's function_calls envelope.
+ pub const spellings = [_]Spelling{ spelled(reply_text.calls[2], ""), spelled(reply_text.calls[4], " "), grammarSpelling() };
+ 
+-/// xgrammar deepseek_v4_1_xml writes spaced parameter tags inside the canonical unspaced invokes.
++/// xgrammar deepseek_v4_1_xml writes spaced parameter tags inside unspaced invokes, while native DeepSeek writes unspaced parameter tags.
+ fn grammarSpelling() Spelling {
+     var sp = spelled(reply_text.calls[5], "");
+     const parameters = spelled(reply_text.calls[5], " ");
++    sp.alt_param_open = sp.param_open;
++    sp.alt_param_close = sp.param_close;
+     sp.param_open = parameters.param_open;
+     sp.param_close = parameters.param_close;
+     return sp;
+@@ -57,9 +62,267 @@ pub fn findOpen(text: []const u8, from: usize) ?Opener {
+     return first;
+ }
+ 
++/// Result of matching a nested DSML opener tag inside a parameter value.
++pub const NestedMatch = union(enum) { whole: usize, part, no };
++
++const string_flag = "\" string=\"true\">";
++const json_flag = "\" string=\"false\">";
++const bare_flag = "\">";
++const esc_string_flag = "\\\" string=\\\"true\\\">";
++const esc_json_flag = "\\\" string=\\\"false\\\">";
++const esc_bare_flag = "\\\">";
++
++/// Matches a complete nested ``<...invoke name="...">`` (or JSON-escaped ``name=\"...\">``) at ``lt``.
++/// A malformed header without its closing ``>`` (such as ``<｜DSML｜invoke name="probe"``) returns ``.no``.
++pub fn matchNestedInvokeOpen(text: []const u8, lt: usize, sp: *const Spelling) NestedMatch {
++    const rest = text[lt..];
++    const base = sp.invoke_open[0 .. sp.invoke_open.len - 1]; // up to `name=`
++    if (!std.mem.startsWith(u8, rest, base)) {
++        return if (std.mem.startsWith(u8, base, rest)) .part else .no;
++    }
++    var i = lt + base.len;
++    if (i >= text.len) return .part;
++    const escaped = text[i] == '\\';
++    if (escaped) {
++        i += 1;
++        if (i >= text.len) return .part;
++    }
++    if (text[i] != '"') return .no;
++    i += 1;
++    while (i < text.len) : (i += 1) {
++        const c = text[i];
++        if (c == '\n' or c == '\r' or c == '<' or c == '>') return .no;
++        if (escaped) {
++            if (c == '\\') {
++                if (i + 1 >= text.len) return .part;
++                if (text[i + 1] == '"') {
++                    if (i + 2 >= text.len) return .part;
++                    return if (text[i + 2] == '>') .{ .whole = i + 3 } else .no;
++                }
++                i += 1;
++                continue;
++            }
++            if (c == '"') return .no;
++        } else if (c == '"') {
++            if (i + 1 >= text.len) return .part;
++            return if (text[i + 1] == '>') .{ .whole = i + 2 } else .no;
++        }
++    }
++    return .part;
++}
++
++/// Matches a complete nested ``<...parameter name="..." ...>`` (or JSON-escaped equivalent) at ``lt``.
++pub fn matchNestedParamOpen(text: []const u8, lt: usize, param_open: []const u8) NestedMatch {
++    const rest = text[lt..];
++    const base = param_open[0 .. param_open.len - 1]; // up to `name=`
++    if (!std.mem.startsWith(u8, rest, base)) {
++        return if (std.mem.startsWith(u8, base, rest)) .part else .no;
++    }
++    var i = lt + base.len;
++    if (i >= text.len) return .part;
++    const escaped = text[i] == '\\';
++    if (escaped) {
++        i += 1;
++        if (i >= text.len) return .part;
++    }
++    if (text[i] != '"') return .no;
++    i += 1;
++    while (i < text.len) : (i += 1) {
++        const c = text[i];
++        if (c == '\n' or c == '\r' or c == '<' or c == '>') return .no;
++        if (escaped) {
++            if (c == '\\') {
++                if (i + 1 >= text.len) return .part;
++                if (text[i + 1] == '"') {
++                    const flag = text[i..];
++                    inline for (.{ esc_string_flag, esc_json_flag, esc_bare_flag }) |f| {
++                        if (std.mem.startsWith(u8, flag, f)) return .{ .whole = i + f.len };
++                    }
++                    inline for (.{ esc_string_flag, esc_json_flag, esc_bare_flag }) |f| {
++                        if (std.mem.startsWith(u8, f, flag)) return .part;
++                    }
++                    return .no;
++                }
++                i += 1;
++                continue;
++            }
++            if (c == '"') return .no;
++        } else if (c == '"') {
++            const flag = text[i..];
++            inline for (.{ string_flag, json_flag, bare_flag }) |f| {
++                if (std.mem.startsWith(u8, flag, f)) return .{ .whole = i + f.len };
++            }
++            inline for (.{ string_flag, json_flag, bare_flag }) |f| {
++                if (std.mem.startsWith(u8, f, flag)) return .part;
++            }
++            return .no;
++        }
++    }
++    return .part;
++}
++
++const ScanResult = union(enum) { closed: usize, incomplete, malformed };
++
++/// Scans a parameter value starting at ``start`` until its balanced closing ``param_close``.
++/// Balanced nested DSML blocks, invokes, and parameters inside the value stay literal text.
++pub fn scanParamValue(text: []const u8, start: usize, sp: *const Spelling, param_open: []const u8, param_close: []const u8) ScanResult {
++    var param_depth: usize = 1;
++    var invoke_depth: usize = 0;
++    var block_depth: usize = 0;
++    var at = start;
++    while (std.mem.indexOfScalarPos(u8, text, at, '<')) |lt| {
++        const rest = text[lt..];
++        if (std.mem.startsWith(u8, rest, param_close)) {
++            param_depth -= 1;
++            if (param_depth == 0) return .{ .closed = lt };
++            at = lt + param_close.len;
++            continue;
++        }
++        if (std.mem.startsWith(u8, rest, sp.invoke_close)) {
++            if (invoke_depth == 0) return .malformed;
++            invoke_depth -= 1;
++            at = lt + sp.invoke_close.len;
++            continue;
++        }
++        if (std.mem.startsWith(u8, rest, sp.close)) {
++            if (block_depth == 0) return .malformed;
++            block_depth -= 1;
++            at = lt + sp.close.len;
++            continue;
++        }
++        if (std.mem.startsWith(u8, rest, sp.open)) {
++            block_depth += 1;
++            at = lt + sp.open.len;
++            continue;
++        }
++        switch (matchNestedInvokeOpen(text, lt, sp)) {
++            .whole => |after| {
++                invoke_depth += 1;
++                at = after;
++                continue;
++            },
++            .part, .no => {},
++        }
++        switch (matchNestedParamOpen(text, lt, param_open)) {
++            .whole => |after| {
++                param_depth += 1;
++                at = after;
++                continue;
++            },
++            .part, .no => {},
++        }
++        at = lt + 1;
++    }
++    return .incomplete;
++}
++
++fn skipSpace(text: []const u8, from: usize) usize {
++    var i = from;
++    while (i < text.len) {
++        const n = reply_text.spaceAt(text, i);
++        if (n == 0) break;
++        i += n;
++    }
++    return i;
++}
++
++const ParamPair = struct { open: []const u8, close: []const u8 };
++
++fn matchParamOpen(rest: []const u8, sp: *const Spelling, chosen: *?ParamPair) enum { matched, part, no } {
++    if (chosen.*) |p| {
++        if (std.mem.startsWith(u8, rest, p.open)) return .matched;
++        return if (std.mem.startsWith(u8, p.open, rest)) .part else .no;
++    }
++    if (std.mem.startsWith(u8, rest, sp.param_open)) {
++        chosen.* = .{ .open = sp.param_open, .close = sp.param_close };
++        return .matched;
++    }
++    if (sp.alt_param_open) |alt| {
++        if (std.mem.startsWith(u8, rest, alt)) {
++            chosen.* = .{ .open = alt, .close = sp.alt_param_close.? };
++            return .matched;
++        }
++        if (std.mem.startsWith(u8, alt, rest)) return .part;
++    }
++    return if (std.mem.startsWith(u8, sp.param_open, rest)) .part else .no;
++}
++
++/// Structurally scans a DSML block from ``after_open`` to its matching outer ``sp.close``.
++fn scanBlock(text: []const u8, after_open: usize, sp: *const Spelling) ScanResult {
++    var pos = after_open;
++    var invokes_seen: usize = 0;
++    var chosen: ?ParamPair = if (sp.alt_param_open == null) .{ .open = sp.param_open, .close = sp.param_close } else null;
++    while (true) {
++        pos = skipSpace(text, pos);
++        if (pos >= text.len) return .incomplete;
++        const rest = text[pos..];
++        if (std.mem.startsWith(u8, rest, sp.close)) {
++            if (invokes_seen == 0) return .malformed;
++            return .{ .closed = pos + sp.close.len };
++        }
++        if (std.mem.startsWith(u8, rest, sp.invoke_open)) {
++            const name_start = pos + sp.invoke_open.len;
++            const q = std.mem.indexOfScalarPos(u8, text, name_start, '"') orelse {
++                return if (std.mem.indexOf(u8, text[name_start..], sp.close) != null) .malformed else .incomplete;
++            };
++            if (std.mem.indexOf(u8, text[name_start..q], sp.close) != null) return .malformed;
++            if (q + 1 >= text.len) return .incomplete;
++            if (text[q + 1] != '>') return .malformed;
++            pos = q + 2;
++            invokes_seen += 1;
++            while (true) {
++                pos = skipSpace(text, pos);
++                if (pos >= text.len) return .incomplete;
++                const prest = text[pos..];
++                if (std.mem.startsWith(u8, prest, sp.invoke_close)) {
++                    pos += sp.invoke_close.len;
++                    break;
++                }
++                switch (matchParamOpen(prest, sp, &chosen)) {
++                    .matched => {},
++                    .part => return .incomplete,
++                    .no => return if (std.mem.startsWith(u8, sp.invoke_close, prest)) .incomplete else .malformed,
++                }
++                const pair = chosen.?;
++                const ns = pos + pair.open.len;
++                const nq = std.mem.indexOfScalarPos(u8, text, ns, '"') orelse {
++                    if (std.mem.indexOf(u8, text[ns..], sp.invoke_close) != null or std.mem.indexOf(u8, text[ns..], sp.close) != null) return .malformed;
++                    return .incomplete;
++                };
++                if (std.mem.indexOf(u8, text[ns..nq], sp.invoke_close) != null or std.mem.indexOf(u8, text[ns..nq], sp.close) != null) return .malformed;
++                const flag = text[nq..];
++                const flag_len: usize = if (std.mem.startsWith(u8, flag, string_flag))
++                    string_flag.len
++                else if (std.mem.startsWith(u8, flag, json_flag))
++                    json_flag.len
++                else if (std.mem.startsWith(u8, flag, bare_flag))
++                    bare_flag.len
++                else if (std.mem.startsWith(u8, string_flag, flag) or std.mem.startsWith(u8, json_flag, flag) or std.mem.startsWith(u8, bare_flag, flag))
++                    return .incomplete
++                else
++                    return .malformed;
++                const v_start = nq + flag_len;
++                switch (scanParamValue(text, v_start, sp, pair.open, pair.close)) {
++                    .closed => |pe| pos = pe + pair.close.len,
++                    .incomplete => return .incomplete,
++                    .malformed => return .malformed,
++                }
++            }
++            continue;
++        }
++        if (std.mem.startsWith(u8, sp.invoke_open, rest) or std.mem.startsWith(u8, sp.close, rest)) return .incomplete;
++        return .malformed;
++    }
++}
++
+ /// Where the block ``o`` opens ends, past its own spelling's closer; null while it is not closed.
+ pub fn blockEnd(text: []const u8, o: Opener) ?usize {
+-    return (find(text, o.spelling.close, o.at + o.spelling.open.len) orelse return null) + o.spelling.close.len;
++    const after = o.at + o.spelling.open.len;
++    return switch (scanBlock(text, after, o.spelling)) {
++        .closed => |end| end,
++        .incomplete => null,
++        .malformed => (find(text, o.spelling.close, after) orelse return null) + o.spelling.close.len,
++    };
+ }
+ 
+ /// The spelling whose block opener ``text`` starts with.
+@@ -82,10 +345,6 @@ fn find(hay: []const u8, needle: []const u8, from: usize) ?usize {
+     return std.mem.indexOfPos(u8, hay, from, needle);
+ }
+ 
+-fn allSpace(s: []const u8) bool {
+-    return reply_text.pyStrip(s).len == 0;
+-}
+-
+ /// Strict finiteness check for inferred JSON values: rejects NaN and +/-Infinity (including numeric overflow like 1e400).
+ pub fn allFiniteFloats(v: Value) bool {
+     return switch (v) {
+@@ -102,77 +361,75 @@ pub fn allFiniteFloats(v: Value) bool {
+ 
+ const ParamKind = enum { string, typed, inferred };
+ 
+-/// Parses the parameters inside a single DSML ``<invoke>`` body; returns null if any parameter is malformed.
+-fn parseInvokeBody(a: Allocator, body: []const u8, sp: *const Spelling) Allocator.Error!?*json.Object {
+-    const arguments = try json.newObject(a);
+-    var p: usize = 0;
+-    var kept: usize = 0;
+-    var residue: std.ArrayList(u8) = .empty;
+-    while (find(body, sp.param_open, p)) |ps| {
+-        p = ps + 1;
+-        const ns = ps + sp.param_open.len;
+-        const nq = std.mem.indexOfScalarPos(u8, body, ns, '"') orelse continue;
+-        const flag = body[nq..];
+-        const kind: ParamKind = if (std.mem.startsWith(u8, flag, "\" string=\"true\">"))
+-            .string
+-        else if (std.mem.startsWith(u8, flag, "\" string=\"false\">"))
+-            .typed
+-        else if (std.mem.startsWith(u8, flag, "\">"))
+-            .inferred
+-        else
+-            continue;
+-        const flag_len: usize = switch (kind) {
+-            .string => "\" string=\"true\">".len,
+-            .typed => "\" string=\"false\">".len,
+-            .inferred => "\">".len,
+-        };
+-        const v_start = nq + flag_len;
+-        const pe = find(body, sp.param_close, v_start) orelse continue;
+-        const value = body[v_start..pe];
+-        try residue.appendSlice(a, body[kept..ps]);
+-        kept = pe + sp.param_close.len;
+-        p = kept;
+-        switch (kind) {
+-            .string => try arguments.put(a, body[ns..nq], .{ .string = value }),
+-            .typed => switch (try json.parseText(a, value)) {
+-                .ok => |v| {
+-                    if (!tool_params.finiteJson(value) or !tool_params.finiteDecoded(v)) return null;
+-                    try arguments.put(a, body[ns..nq], v);
+-                },
+-                .err => return null,
+-            },
+-            .inferred => switch (try json.parseText(a, value)) {
+-                .ok => |v| {
+-                    if (!tool_params.finiteJson(value) or !allFiniteFloats(v)) return null;
+-                    try arguments.put(a, body[ns..nq], v);
+-                },
+-                .err => try arguments.put(a, body[ns..nq], .{ .string = value }),
+-            },
+-        }
+-    }
+-    try residue.appendSlice(a, body[kept..]);
+-    if (!allSpace(residue.items)) return null;
+-    return arguments;
+-}
+-
+ /// Every invoke of a block's inside in spelling ``sp``, or Invalid when any invoke or outer markup is malformed.
+ pub fn calls(a: Allocator, block: []const u8, sp: *const Spelling) Error![]Call {
+     var out: std.ArrayList(Call) = .empty;
+-    var at: usize = 0;
+     var pos: usize = 0;
+-    while (find(block, sp.invoke_open, pos)) |s| {
+-        pos = s + 1;
+-        const name_start = s + sp.invoke_open.len;
+-        const q = std.mem.indexOfScalarPos(u8, block, name_start, '"') orelse continue;
+-        if (!std.mem.startsWith(u8, block[q..], "\">")) continue;
+-        const e = find(block, sp.invoke_close, q + 2) orelse continue;
+-        if (!allSpace(block[at..s])) return error.Invalid;
+-        at = e + sp.invoke_close.len;
+-        pos = at;
+-        const body = block[q + 2 .. e];
+-        const arguments = (try parseInvokeBody(a, body, sp)) orelse return error.Invalid;
+-        try out.append(a, .{ .name = reply_text.pyStrip(block[name_start..q]), .arguments = .{ .object = arguments } });
++    var chosen: ?ParamPair = if (sp.alt_param_open == null) .{ .open = sp.param_open, .close = sp.param_close } else null;
++    while (true) {
++        pos = skipSpace(block, pos);
++        if (pos >= block.len) break;
++        if (!std.mem.startsWith(u8, block[pos..], sp.invoke_open)) return error.Invalid;
++        const name_start = pos + sp.invoke_open.len;
++        const q = std.mem.indexOfScalarPos(u8, block, name_start, '"') orelse return error.Invalid;
++        if (!std.mem.startsWith(u8, block[q..], "\">")) return error.Invalid;
++        const invoke_name = reply_text.pyStrip(block[name_start..q]);
++        pos = q + 2;
++        const arguments = try json.newObject(a);
++        while (true) {
++            pos = skipSpace(block, pos);
++            if (pos >= block.len) return error.Invalid;
++            const rest = block[pos..];
++            if (std.mem.startsWith(u8, rest, sp.invoke_close)) {
++                pos += sp.invoke_close.len;
++                break;
++            }
++            if (matchParamOpen(rest, sp, &chosen) != .matched) return error.Invalid;
++            const pair = chosen.?;
++            const ns = pos + pair.open.len;
++            const nq = std.mem.indexOfScalarPos(u8, block, ns, '"') orelse return error.Invalid;
++            if (std.mem.indexOf(u8, block[ns..nq], sp.invoke_close) != null or std.mem.indexOf(u8, block[ns..nq], sp.close) != null) return error.Invalid;
++            const flag = block[nq..];
++            const kind: ParamKind = if (std.mem.startsWith(u8, flag, string_flag))
++                .string
++            else if (std.mem.startsWith(u8, flag, json_flag))
++                .typed
++            else if (std.mem.startsWith(u8, flag, bare_flag))
++                .inferred
++            else
++                return error.Invalid;
++            const flag_len: usize = switch (kind) {
++                .string => string_flag.len,
++                .typed => json_flag.len,
++                .inferred => bare_flag.len,
++            };
++            const v_start = nq + flag_len;
++            const pe = switch (scanParamValue(block, v_start, sp, pair.open, pair.close)) {
++                .closed => |end| end,
++                .incomplete, .malformed => return error.Invalid,
++            };
++            const value = block[v_start..pe];
++            pos = pe + pair.close.len;
++            switch (kind) {
++                .string => try arguments.put(a, block[ns..nq], .{ .string = value }),
++                .typed => switch (try json.parseText(a, value)) {
++                    .ok => |v| {
++                        if (!tool_params.finiteJson(value) or !tool_params.finiteDecoded(v)) return error.Invalid;
++                        try arguments.put(a, block[ns..nq], v);
++                    },
++                    .err => return error.Invalid,
++                },
++                .inferred => switch (try json.parseText(a, value)) {
++                    .ok => |v| {
++                        if (!tool_params.finiteJson(value) or !allFiniteFloats(v)) return error.Invalid;
++                        try arguments.put(a, block[ns..nq], v);
++                    },
++                    .err => try arguments.put(a, block[ns..nq], .{ .string = value }),
++                },
++            }
++        }
++        try out.append(a, .{ .name = invoke_name, .arguments = .{ .object = arguments } });
+     }
+-    if (out.items.len == 0 or !allSpace(block[at..])) return error.Invalid;
++    if (out.items.len == 0) return error.Invalid;
+     return out.items;
+ }
+diff --git a/zig/src/server/tool_dsml_reply_test.zig b/zig/src/server/tool_dsml_reply_test.zig
+index 89bce3f5..4a998bd5 100644
+--- a/zig/src/server/tool_dsml_reply_test.zig
++++ b/zig/src/server/tool_dsml_reply_test.zig
+@@ -249,3 +249,99 @@ test "DSML cross-chunk rollback on inferred NaN/1e400 never expands empty output
+         try std.testing.expect(streamer.state == .abort);
+     }
+ }
++
++test "DSML string argument containing nested DSML markup and malformed opener parses whole and streamed (#266)" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const tools_266 =
++        "[{\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}}}}}," ++
++        "{\"type\":\"function\",\"function\":{\"name\":\"http_request\",\"parameters\":{\"type\":\"object\",\"properties\":{\"headers\":{\"type\":\"object\"},\"body\":{\"type\":\"string\"}}}}}," ++
++        "{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}}}]";
++    const body = try chatBody(a, tools_266, ",\"max_tokens\":2000");
++    const note =
++        "# DSML parsing notes\n\n" ++
++        "A DeepSeek tool-call block starts with a header line like:\n" ++
++        "<｜DSML｜function_calls>\n" ++
++        "<｜DSML｜invoke name=\"read_file\">\n" ++
++        "<｜DSML｜parameter name=\"path\" string=\"true\">ops/index.md</｜DSML｜parameter>\n" ++
++        "</｜DSML｜invoke>\n" ++
++        "</｜DSML｜function_calls>\n\n" ++
++        "A malformed header such as `<｜DSML｜invoke name=\"probe\"` (no closing bracket) must not swallow the block.\n" ++
++        "Hermes-style calls look like <tool_call>{\"name\": \"x\", \"arguments\": {}}</tool_call> and are plain text here.";
++
++    // Native unspaced <｜DSML｜function_calls> (with unspaced <｜DSML｜parameter>) matching the #266 report.
++    const unspaced_fc = try std.mem.concat(a, u8, &.{
++        "<｜DSML｜function_calls>\n",
++        "<｜DSML｜invoke name=\"write_file\">\n",
++        "<｜DSML｜parameter name=\"path\" string=\"true\">notes/dsml-parsing.md</｜DSML｜parameter>\n",
++        "<｜DSML｜parameter name=\"content\" string=\"true\">", note, "</｜DSML｜parameter>\n",
++        "</｜DSML｜invoke>\n",
++        "<｜DSML｜invoke name=\"http_request\">\n",
++        "<｜DSML｜parameter name=\"headers\" string=\"false\">{\"X-Trace-Header\":\"<｜DSML｜invoke name=\\\"probe\\\"\"}</｜DSML｜parameter>\n",
++        "<｜DSML｜parameter name=\"body\" string=\"true\">", note, "</｜DSML｜parameter>\n",
++        "</｜DSML｜invoke>\n",
++        "</｜DSML｜function_calls>",
++    });
++    const seen_fc = try agree(a, unspaced_fc, body);
++    try std.testing.expectEqual(@as(usize, 2), seen_fc.calls);
++    try std.testing.expectEqualStrings("", seen_fc.content);
++    try std.testing.expectEqualStrings("tool_calls", seen_fc.finish);
++    const parsed_fc = try @import("tool_parse.zig").parse(a, unspaced_fc, (try json.parse(a, tools_266)).ok.array, null);
++    try std.testing.expectEqual(@as(usize, 0), parsed_fc.rejected_envelopes);
++    try std.testing.expectEqual(@as(usize, 2), parsed_fc.calls.?.len);
++    const fc_args0 = (try json.parse(a, parsed_fc.calls.?[0].get("function").?.strField("arguments").?)).ok;
++    try std.testing.expectEqualStrings("notes/dsml-parsing.md", fc_args0.strField("path").?);
++    try std.testing.expectEqualStrings(note, fc_args0.strField("content").?);
++    const fc_args1 = (try json.parse(a, parsed_fc.calls.?[1].get("function").?.strField("arguments").?)).ok;
++    try std.testing.expectEqualStrings(note, fc_args1.strField("body").?);
++
++    // Same-spelling nested DSML inside every spelling (tool_calls, spaced calls, xgrammar function_calls).
++    for (spellings) |*sp| {
++        const inner_note = try std.mem.concat(a, u8, &.{
++            "Example:\n", sp.open, "\n", sp.invoke_open, "read_file\">\n",
++            sp.param_open, "path\" string=\"true\">ops/index.md", sp.param_close, "\n",
++            sp.invoke_close, "\n", sp.close, "\nMalformed: ", sp.invoke_open, "probe\" trailing",
++        });
++        const inv1 = try t.invoke(a, sp, "write_file", &.{ .{ "path", true, "a.md" }, .{ "content", true, inner_note } });
++        const inv2 = try t.invoke(a, sp, "http_request", &.{ .{ "headers", false, "{\"X-Trace-Header\":\"<｜DSML｜invoke name=\\\"probe\\\"\"}" }, .{ "body", true, inner_note } });
++        const reply = try t.block(a, sp, &.{ inv1, inv2 });
++        const seen = try agree(a, reply, body);
++        try std.testing.expectEqual(@as(usize, 2), seen.calls);
++        try std.testing.expectEqualStrings("", seen.content);
++        try std.testing.expectEqualStrings("tool_calls", seen.finish);
++    }
++
++    // Unclosed quoted DSML opener inside a string argument still closes cleanly at the outer parameter closer.
++    const quoted_open = try std.mem.concat(a, u8, &.{
++        "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"write_file\">\n",
++        "<｜DSML｜parameter name=\"path\" string=\"true\">doc.md</｜DSML｜parameter>\n",
++        "<｜DSML｜parameter name=\"content\" string=\"true\">Starts with <｜DSML｜function_calls> and <｜DSML｜invoke name=\"x\">.</｜DSML｜parameter>\n",
++        "</｜DSML｜invoke>\n</｜DSML｜function_calls>",
++    });
++    const seen_q = try agree(a, quoted_open, body);
++    try std.testing.expectEqual(@as(usize, 1), seen_q.calls);
++    try std.testing.expectEqualStrings("", seen_q.content);
++    try std.testing.expectEqualStrings("tool_calls", seen_q.finish);
++
++    // JSON-escaped nested DSML inside a typed (string="false") parameter parses whole and streamed.
++    const json_nested = try std.mem.concat(a, u8, &.{
++        "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"http_request\">\n",
++        "<｜DSML｜parameter name=\"headers\" string=\"false\">{\"example\":\"<｜DSML｜function_calls><｜DSML｜invoke name=\\\"read_file\\\"><｜DSML｜parameter name=\\\"path\\\" string=\\\"true\\\">a</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>\"}</｜DSML｜parameter>\n",
++        "</｜DSML｜invoke>\n</｜DSML｜function_calls>",
++    });
++    const seen_j = try agree(a, json_nested, body);
++    try std.testing.expectEqual(@as(usize, 1), seen_j.calls);
++    try std.testing.expectEqualStrings("", seen_j.content);
++    try std.testing.expectEqualStrings("tool_calls", seen_j.finish);
++
++    // Mixed spaced + unspaced parameters inside <｜DSML｜function_calls> are still rejected.
++    const mixed_fc =
++        "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"write_file\">\n" ++
++        "<｜DSML｜ parameter name=\"path\" string=\"true\">a.md</｜DSML｜ parameter>\n" ++
++        "<｜DSML｜parameter name=\"content\" string=\"true\">hi</｜DSML｜parameter>\n" ++
++        "</｜DSML｜invoke>\n</｜DSML｜function_calls>";
++    const seen_m = try both(a, mixed_fc, body, false);
++    try std.testing.expectEqual(@as(usize, 0), seen_m[0].calls);
++    try std.testing.expectEqualStrings("stop", seen_m[0].finish);
++}
+diff --git a/zig/src/server/tool_dsml_stream.zig b/zig/src/server/tool_dsml_stream.zig
+index 21eafc2e..b02046b1 100644
+--- a/zig/src/server/tool_dsml_stream.zig
++++ b/zig/src/server/tool_dsml_stream.zig
+@@ -20,6 +20,8 @@ pub const Stage = enum { invokes, name, params, key, value };
+ /// The DSML block the Streamer is inside; every index is into the reply text, resumed and never rescanned.
+ pub const Dsml = struct {
+     sp: *const tool_dsml.Spelling = &tool_dsml.spellings[0],
++    param_open: ?[]const u8 = null, // resolved parameter opener for this block (locked on first parameter)
++    param_close: ?[]const u8 = null, // resolved parameter closer for this block
+     start: usize = 0, // the block opener's first byte
+     stage: Stage = .invokes,
+     at: usize = 0, // where the stage's reading resumes
+@@ -28,6 +30,9 @@ pub const Dsml = struct {
+     sent: usize = 0, // the block's headers that went out
+     typed: bool = false, // the open value is JSON (``string="false"``)
+     inferred: bool = false, // the open value omitted ``string=...``: finite JSON if valid, else string
++    param_depth: usize = 0, // nesting depth of parameter tags inside the open value
++    invoke_depth: usize = 0, // nesting depth of complete nested invokes inside the open value
++    block_depth: usize = 0, // nesting depth of nested block openers inside the open value
+     value_sent: usize = 0, // the open value's next byte to send
+     output_start: usize = 0, // deltas belonging to earlier blocks stay if this one is invalid
+     emitted_end: usize = 0, // end of `out` after the previous feed() while in this DSML block
+@@ -54,7 +59,8 @@ pub fn feed(s: anytype, text: []const u8, out: *std.ArrayList(Value)) Allocator.
+ pub fn cut(s: anytype, text: []const u8, out: *std.ArrayList(Value)) Allocator.Error!void {
+     const d = &s.dsml;
+     if (d.stage != .value) return;
+-    const end = text.len - closerTail(text[@min(d.from, text.len)..], d.sp);
++    const p_close = d.param_close orelse d.sp.param_close;
++    const end = text.len - closerTail(text[@min(d.from, text.len)..], d.sp, p_close);
+     try sendValue(s, text, end, out);
+     if (d.typed or d.inferred) try send(s, out, try s.a.dupe(u8, s.buffer.items)); // the value never closed
+     s.pos = end;
+@@ -107,21 +113,45 @@ fn name(s: anytype, text: []const u8, out: *std.ArrayList(Value)) Allocator.Erro
+ fn params(s: anytype, text: []const u8, out: *std.ArrayList(Value)) Allocator.Error!Next {
+     const d = &s.dsml;
+     const i = word(text, &d.at) orelse return .wait;
+-    const param = tagAt(text, i, d.sp.param_open);
+     const close = tagAt(text, i, d.sp.invoke_close);
+-    if (param == .whole) {
+-        d.from = i + d.sp.param_open.len;
+-        d.at = d.from;
+-        d.stage = .key;
+-        return .more;
+-    }
+     if (close == .whole) {
+         try send(s, out, if (s.args_open) "}" else "{}");
+         d.at = i + d.sp.invoke_close.len;
+         d.stage = .invokes;
+         return .more;
+     }
+-    return if (param == .part or close == .part) .wait else .rejected;
++    if (d.param_open) |p_open| {
++        const param = tagAt(text, i, p_open);
++        if (param == .whole) {
++            d.from = i + p_open.len;
++            d.at = d.from;
++            d.stage = .key;
++            return .more;
++        }
++        return if (param == .part or close == .part) .wait else .rejected;
++    }
++    const primary = tagAt(text, i, d.sp.param_open);
++    if (primary == .whole) {
++        d.param_open = d.sp.param_open;
++        d.param_close = d.sp.param_close;
++        d.from = i + d.sp.param_open.len;
++        d.at = d.from;
++        d.stage = .key;
++        return .more;
++    }
++    if (d.sp.alt_param_open) |alt_open| {
++        const alt = tagAt(text, i, alt_open);
++        if (alt == .whole) {
++            d.param_open = alt_open;
++            d.param_close = d.sp.alt_param_close.?;
++            d.from = i + alt_open.len;
++            d.at = d.from;
++            d.stage = .key;
++            return .more;
++        }
++        if (alt == .part) return .wait;
++    }
++    return if (primary == .part or close == .part) .wait else .rejected;
+ }
+ 
+ /// A parameter's key: the bytes to the first quote, then its ``string`` flag; its JSON key goes out.
+@@ -150,44 +180,117 @@ fn key(s: anytype, text: []const u8, out: *std.ArrayList(Value)) Allocator.Error
+     d.from = at + (if (typed) json_flag.len else if (is_string) string_flag.len else bare_flag.len);
+     d.at = d.from;
+     d.value_sent = d.from;
++    d.param_depth = 1;
++    d.invoke_depth = 0;
++    d.block_depth = 0;
+     s.buffer.clearRetainingCapacity();
+     d.stage = .value;
+     return .more;
+ }
+ 
+ /// A parameter's value: a string's JSON bytes as they arrive, or a JSON value whole at its closer.
++/// Balanced nested DSML markup of the same spelling stays literal value text.
+ fn value(s: anytype, text: []const u8, out: *std.ArrayList(Value)) Allocator.Error!Next {
+     const d = &s.dsml;
+-    const from = @max(d.from, d.at -| (longest(d.sp) - 1));
+-    const end = std.mem.indexOfPos(u8, text, from, d.sp.param_close);
+-    const before = end orelse text.len;
+-    // the invoke or the block closing before the parameter does: tool_dsml rejects it
+-    if (has(text, from, from, before, d.sp.invoke_close) or has(text, from, from, before, d.sp.close)) return .rejected;
+-    const e = end orelse {
+-        try sendValue(s, text, text.len - closerTail(text[@min(d.from, text.len)..], d.sp), out);
+-        d.at = text.len;
+-        return .wait;
+-    };
+-    try sendValue(s, text, e, out);
+-    if (d.typed) {
+-        const v = switch (try json.parseText(s.a, s.buffer.items)) {
+-            .ok => |v| v,
+-            .err => return .rejected,
+-        };
+-        if (!tool_params.finiteJson(s.buffer.items) or !tool_params.finiteDecoded(v)) return .invalid;
+-        try send(s, out, try json.stringify(s.a, v, .{ .ascii = false, .compact = true }));
+-    } else if (d.inferred) {
+-        switch (try json.parseText(s.a, s.buffer.items)) {
+-            .ok => |v| {
+-                if (!tool_params.finiteJson(s.buffer.items) or !tool_dsml.allFiniteFloats(v)) return .invalid;
+-                try send(s, out, try json.stringify(s.a, v, .{ .ascii = false, .compact = true }));
++    const p_open = d.param_open orelse d.sp.param_open;
++    const p_close = d.param_close orelse d.sp.param_close;
++    while (std.mem.indexOfScalarPos(u8, text, d.at, '<')) |lt| {
++        const rest = text[lt..];
++        if (std.mem.startsWith(u8, rest, p_close)) {
++            d.param_depth -= 1;
++            if (d.param_depth == 0) {
++                try sendValue(s, text, lt, out);
++                if (d.typed) {
++                    const v = switch (try json.parseText(s.a, s.buffer.items)) {
++                        .ok => |v| v,
++                        .err => return .rejected,
++                    };
++                    if (!tool_params.finiteJson(s.buffer.items) or !tool_params.finiteDecoded(v)) return .invalid;
++                    try send(s, out, try json.stringify(s.a, v, .{ .ascii = false, .compact = true }));
++                } else if (d.inferred) {
++                    switch (try json.parseText(s.a, s.buffer.items)) {
++                        .ok => |v| {
++                            if (!tool_params.finiteJson(s.buffer.items) or !tool_dsml.allFiniteFloats(v)) return .invalid;
++                            try send(s, out, try json.stringify(s.a, v, .{ .ascii = false, .compact = true }));
++                        },
++                        .err => try send(s, out, try json.quote(s.a, s.buffer.items, .{ .ascii = false })),
++                    }
++                } else try send(s, out, "\"");
++                d.at = lt + p_close.len;
++                d.stage = .params;
++                return .more;
++            }
++            d.at = lt + p_close.len;
++            continue;
++        }
++        if (std.mem.startsWith(u8, p_close, rest)) {
++            try sendValue(s, text, lt, out);
++            d.at = lt;
++            return .wait;
++        }
++        if (std.mem.startsWith(u8, rest, d.sp.invoke_close)) {
++            if (d.invoke_depth == 0) return .rejected;
++            d.invoke_depth -= 1;
++            d.at = lt + d.sp.invoke_close.len;
++            continue;
++        }
++        if (std.mem.startsWith(u8, d.sp.invoke_close, rest)) {
++            try sendValue(s, text, lt, out);
++            d.at = lt;
++            return .wait;
++        }
++        if (std.mem.startsWith(u8, rest, d.sp.close)) {
++            if (d.block_depth == 0) return .rejected;
++            d.block_depth -= 1;
++            d.at = lt + d.sp.close.len;
++            continue;
++        }
++        if (std.mem.startsWith(u8, d.sp.close, rest)) {
++            try sendValue(s, text, lt, out);
++            d.at = lt;
++            return .wait;
++        }
++        if (std.mem.startsWith(u8, rest, d.sp.open)) {
++            d.block_depth += 1;
++            d.at = lt + d.sp.open.len;
++            continue;
++        }
++        if (std.mem.startsWith(u8, d.sp.open, rest)) {
++            try sendValue(s, text, lt, out);
++            d.at = lt;
++            return .wait;
++        }
++        switch (tool_dsml.matchNestedInvokeOpen(text, lt, d.sp)) {
++            .whole => |after| {
++                d.invoke_depth += 1;
++                d.at = after;
++                continue;
+             },
+-            .err => try send(s, out, try json.quote(s.a, s.buffer.items, .{ .ascii = false })),
++            .part => {
++                try sendValue(s, text, lt, out);
++                d.at = lt;
++                return .wait;
++            },
++            .no => {},
+         }
+-    } else try send(s, out, "\"");
+-    d.at = e + d.sp.param_close.len;
+-    d.stage = .params;
+-    return .more;
++        switch (tool_dsml.matchNestedParamOpen(text, lt, p_open)) {
++            .whole => |after| {
++                d.param_depth += 1;
++                d.at = after;
++                continue;
++            },
++            .part => {
++                try sendValue(s, text, lt, out);
++                d.at = lt;
++                return .wait;
++            },
++            .no => {},
++        }
++        d.at = lt + 1;
++    }
++    try sendValue(s, text, text.len, out);
++    d.at = text.len;
++    return .wait;
+ }
+ 
+ /// An arguments piece: out under the invoke's header, which went out before any key or value wrote one.
+@@ -234,14 +337,9 @@ fn has(text: []const u8, from: usize, at: usize, end: usize, tag: []const u8) bo
+     return lo < end and std.mem.indexOf(u8, text[lo..end], tag) != null;
+ }
+ 
+-/// The longest closer a value watches for.
+-fn longest(sp: *const tool_dsml.Spelling) usize {
+-    return @max(sp.param_close.len, @max(sp.invoke_close.len, sp.close.len));
+-}
+-
+ /// How many bytes at the end of a value could begin one of the closers it watches for.
+-fn closerTail(written: []const u8, sp: *const tool_dsml.Spelling) usize {
++fn closerTail(written: []const u8, sp: *const tool_dsml.Spelling, param_close: []const u8) usize {
+     var tail: usize = 0;
+-    for ([_][]const u8{ sp.param_close, sp.invoke_close, sp.close }) |tag| tail = @max(tail, reply_text.partialTag(written, tag));
++    for ([_][]const u8{ param_close, sp.invoke_close, sp.close }) |tag| tail = @max(tail, reply_text.partialTag(written, tag));
+     return tail;
+ }
+diff --git a/zig/src/server/tool_dsml_stream_test.zig b/zig/src/server/tool_dsml_stream_test.zig
+index e1270f0e..4fdca256 100644
+--- a/zig/src/server/tool_dsml_stream_test.zig
++++ b/zig/src/server/tool_dsml_stream_test.zig
+@@ -228,7 +228,11 @@ pub fn lateBreaks(a: Allocator, sp: *const Spelling) ![]const []const u8 {
+         &.{ first, other_invoke.invoke_close, sp.close }, // another spelling's invoke closer
+         &.{ first, "x", sp.param_open, "n", q, "b", sp.param_close, sp.invoke_close, sp.close }, // text between parameters
+         &.{ sp.open, sp.invoke_open, "lookup\">", sp.param_open, "q", q, "a", sp.invoke_close, "b", sp.param_close, sp.invoke_close, sp.close },
+-        &.{ sp.open, sp.invoke_open, "lookup\">", other.param_open, "q", q, "a", other.param_close, sp.invoke_close, sp.close },
++        if (sp == &spellings[2])
++            // function_calls accepts either all-spaced or all-unspaced parameters, never mixed in one block
++            &.{ first, other.param_open, "n", q, "b", other.param_close, sp.invoke_close, sp.close }
++        else
++            &.{ sp.open, sp.invoke_open, "lookup\">", other.param_open, "q", q, "a", other.param_close, sp.invoke_close, sp.close },
+         &.{ sp.open, sp.invoke_open, "lookup\">", sp.param_open, "q", q, "a", other.param_close, other_invoke.invoke_close, other.close },
+     }) |parts| try out.append(a, try std.mem.concat(a, u8, parts));
+     return out.items;
+-- 
+2.53.0
+

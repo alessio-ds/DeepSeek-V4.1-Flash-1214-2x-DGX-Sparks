@@ -128,11 +128,21 @@ export -f docker ss tar ssh scp
                     vlines = [l for l in result.stderr.splitlines() if "vision_encoder.py" in l]
                     self.assertEqual(len(vlines), 1, result.stderr)
                     self.assertTrue(vlines[0].startswith(location + " "), vlines[0])
-                    self.assertIn("-e VISION_PRELOAD=1", vlines[0])
+                    expected_preload = "-e VISION_PRELOAD=0" if worker == "1" else "-e VISION_PRELOAD=1"
+                    self.assertIn(expected_preload, vlines[0])
                     self.assertEqual("-e VISION_WARMUP=1" in vlines[0], env.get("VISION_WARMUP") == "1")
                     dry = self.launch(VISION_ON_WORKER=worker, DRY_RUN="1", **env)
                     self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
                     self.assertIn("warmup=" + env.get("VISION_WARMUP", "0"), dry.stdout)
+        # Explicit VISION_IDLE_UNLOAD_S=0 on worker keeps VISION_PRELOAD=1; nonzero on head sets VISION_PRELOAD=0.
+        res_w0 = self.launch(VISION_ON_WORKER="1", VISION_IDLE_UNLOAD_S="0")
+        self.assertEqual(res_w0.returncode, 42, res_w0.stdout + res_w0.stderr)
+        vlines_w0 = [l for l in res_w0.stderr.splitlines() if "vision_encoder.py" in l]
+        self.assertIn("-e VISION_PRELOAD=1", vlines_w0[0])
+        res_h60 = self.launch(VISION_ON_WORKER="0", VISION_IDLE_UNLOAD_S="60")
+        self.assertEqual(res_h60.returncode, 42, res_h60.stdout + res_h60.stderr)
+        vlines_h60 = [l for l in res_h60.stderr.splitlines() if "vision_encoder.py" in l]
+        self.assertIn("-e VISION_PRELOAD=0", vlines_h60[0])
 
     def test_invalid_setting_and_vision_off(self):
         bad = self.launch(VISION_WARMUP="yes")

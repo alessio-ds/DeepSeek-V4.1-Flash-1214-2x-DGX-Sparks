@@ -29,7 +29,7 @@ running_here()   { [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME
 vision_args=()
 vision_preflight() {
   local v host part
-  vision_args=(-e VISION_PRELOAD=1)
+  vision_args=()
   [[ "$VISION" == 1 ]] || return 0
   [[ "$VISION_ON_WORKER" =~ ^[01]$ ]] || die "VISION_ON_WORKER must be 0 or 1"
   [[ "$VISION_WARMUP" =~ ^[01]$ ]] || die "VISION_WARMUP must be 0 or 1"
@@ -46,6 +46,7 @@ vision_preflight() {
   (( VISION_MAX_IMAGES <= 100 )) || die "VISION_MAX_IMAGES must be in 1..100"
   (( VISION_MAX_ROWS >= 1024 && VISION_MAX_ROWS <= 110000 )) || die "VISION_MAX_ROWS must be in 1024..110000"
   [[ -r tools/vision/vision_encoder.py ]] || die "missing tools/vision/vision_encoder.py"
+  vision_args=(-e "VISION_PRELOAD=$(( VISION_IDLE_UNLOAD_S > 0 ? 0 : 1 ))")
   [[ "$VISION_WARMUP" != 1 ]] || vision_args+=(-e VISION_WARMUP=1)
   [[ "$VISION_MALLOC_TUNING" != 1 ]] || vision_args+=(-e MALLOC_ARENA_MAX=2 -e MALLOC_MMAP_THRESHOLD_=131072 -e MALLOC_TRIM_THRESHOLD_=131072)
   if [[ "$VISION_ON_WORKER" == 1 ]]; then
@@ -100,6 +101,51 @@ vision_unlock() {
   exec 9>&-
 }
 
+wait_vision() {
+  local on_worker=$1 state="" running="" code="" vlogs="" where="" check_cmd="" _vline=""
+  if [[ "$on_worker" == 1 ]]; then
+    where=" on $(worker_host 1)"
+    check_cmd="ssh $(worker_host 1) docker logs $VISION_CONTAINER"
+  else
+    check_cmd="docker logs $VISION_CONTAINER"
+  fi
+  for _ in $(seq 1 "$VISION_WAIT"); do
+    vision_ready "$VISION_ADDR" && return 0
+    if [[ "$on_worker" == 1 ]]; then
+      state=$(worker 1 "docker inspect -f '{{.State.Running}} {{.State.ExitCode}}' $(printf '%q' "$VISION_CONTAINER") 2>/dev/null" || true)
+    else
+      state=$(docker inspect -f '{{.State.Running}} {{.State.ExitCode}}' "$VISION_CONTAINER" 2>/dev/null || true)
+    fi
+    if [[ "$state" == false\ * ]]; then
+      read -r running code <<< "$state" || true
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$running" != false ]]; then
+    vision_ready "$VISION_ADDR" && return 0
+  fi
+  if [[ "$on_worker" == 1 ]]; then
+    vlogs=$(worker 1 "docker logs --tail 20 $(printf '%q' "$VISION_CONTAINER") 2>&1" || true)
+  else
+    vlogs=$(docker logs --tail 20 "$VISION_CONTAINER" 2>&1 || true)
+  fi
+  if [[ -n "$vlogs" ]]; then
+    warn "last lines of $VISION_CONTAINER$where:"
+    while IFS= read -r _vline; do printf '  %s\n' "$_vline" >&2; done <<< "$vlogs"
+  fi
+  if [[ "$vlogs" == *"No CUDA GPUs are available"* || "$vlogs" == *"CUDA driver version is insufficient"* ]]; then
+    warn "CUDA is not reachable inside Docker$where; check host nvidia-smi and test: docker run --rm --gpus all $IMAGE nvidia-smi (if the host driver was updated, reboot or refresh nvidia-ctk and restart docker)"
+  fi
+  if [[ "$running" == false ]]; then
+    die "vision sidecar $VISION_CONTAINER$where exited early (code ${code:-?}) before listening at $VISION_ADDR (check: $check_cmd)"
+  fi
+  if [[ "$on_worker" == 1 ]]; then
+    die "vision sidecar failed health check from rank 0 at $VISION_ADDR on $(worker_host 1) (check: $check_cmd)"
+  fi
+  die "vision sidecar failed health check at $VISION_ADDR (check: $check_cmd)"
+}
+
 start_vision() {
   [[ "${VISION:-1}" == 1 ]] || return 0
   if [[ "$VISION_MALLOC_TUNING" == 1 ]]; then
@@ -107,7 +153,7 @@ start_vision() {
   fi
   if [[ "${VISION_ON_WORKER:-0}" == 1 ]]; then
     if (( DRY )); then
-      log "[dry-run] vision sidecar $VISION_CONTAINER on $(worker_host 1) ($VISION_BIND:$VISION_PORT, max_images=$VISION_MAX_IMAGES, max_rows=$VISION_MAX_ROWS, warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB, idle_unload_s=$VISION_IDLE_UNLOAD_S)"
+      log "[dry-run] vision sidecar $VISION_CONTAINER on $(worker_host 1) ($VISION_BIND:$VISION_PORT, max_images=$VISION_MAX_IMAGES, max_rows=$VISION_MAX_ROWS, preload=$(( VISION_IDLE_UNLOAD_S > 0 ? 0 : 1 )), warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB, idle_unload_s=$VISION_IDLE_UNLOAD_S)"
     else
       # Stage files on the worker BEFORE stopping any live sidecar so transfer failures keep it up.
       worker 1 'test -n "$HOME" && rm -rf "$HOME/.cache/dsv41-tensorfold/vision.staging" && mkdir -p "$HOME/.cache/dsv41-tensorfold/vision.staging"' \
@@ -118,7 +164,7 @@ start_vision() {
         || die "could not activate staged vision files on $(worker_host 1)"
       [[ "$MODE" == vision ]] || docker rm -f "$VISION_CONTAINER" >/dev/null 2>&1 || true
       worker 1 "docker rm -f $(printf '%q' "$VISION_CONTAINER") >/dev/null 2>&1; true"
-      log "Vision sidecar: $VISION_CONTAINER on $(worker_host 1) ($VISION_BIND:$VISION_PORT, up to $VISION_MAX_IMAGES images/frames, $VISION_MAX_ROWS max rows, warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB, idle_unload_s=$VISION_IDLE_UNLOAD_S)"
+      log "Vision sidecar: $VISION_CONTAINER on $(worker_host 1) ($VISION_BIND:$VISION_PORT, up to $VISION_MAX_IMAGES images/frames, $VISION_MAX_ROWS max rows, preload=$(( VISION_IDLE_UNLOAD_S > 0 ? 0 : 1 )), warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB, idle_unload_s=$VISION_IDLE_UNLOAD_S)"
       local wcmd
       wcmd='test -n "$HOME" && '
       wcmd+="docker run -d --name $(printf '%q' "$VISION_CONTAINER") --init --gpus all --network host --memory=6g"
@@ -130,20 +176,15 @@ start_vision() {
       wcmd+=" --max-images $(printf '%q' "$VISION_MAX_IMAGES") --max-rows $(printf '%q' "$VISION_MAX_ROWS")"
       wcmd+=" --idle-unload-s $(printf '%q' "$VISION_IDLE_UNLOAD_S") --cache-mib $(printf '%q' "$VISION_EMBED_CACHE_MIB") >/dev/null"
       worker 1 "$wcmd" || die "could not start vision sidecar on $(worker_host 1)"
-      for _ in $(seq 1 "$VISION_WAIT"); do
-        vision_ready "$VISION_ADDR" && break
-        sleep 1
-      done
-      vision_ready "$VISION_ADDR" \
-        || die "vision sidecar failed health check from rank 0 at $VISION_ADDR on $(worker_host 1) (check: ssh $(worker_host 1) docker logs $VISION_CONTAINER)"
+      wait_vision 1
     fi
   else
     if (( DRY )); then
-      log "[dry-run] vision sidecar $VISION_CONTAINER on $VISION_BIND:$VISION_PORT (max_images=$VISION_MAX_IMAGES, max_rows=$VISION_MAX_ROWS, warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB, idle_unload_s=$VISION_IDLE_UNLOAD_S)"
+      log "[dry-run] vision sidecar $VISION_CONTAINER on $VISION_BIND:$VISION_PORT (max_images=$VISION_MAX_IMAGES, max_rows=$VISION_MAX_ROWS, preload=$(( VISION_IDLE_UNLOAD_S > 0 ? 0 : 1 )), warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB, idle_unload_s=$VISION_IDLE_UNLOAD_S)"
     else
       docker rm -f "$VISION_CONTAINER" >/dev/null 2>&1 || true
       [[ "$MODE" == vision ]] || worker 1 "docker rm -f $(printf '%q' "$VISION_CONTAINER") >/dev/null 2>&1; true" 2>/dev/null || true
-      log "Vision sidecar: $VISION_CONTAINER on $VISION_BIND:$VISION_PORT (up to $VISION_MAX_IMAGES images/frames, $VISION_MAX_ROWS max rows, warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB, idle_unload_s=$VISION_IDLE_UNLOAD_S)"
+      log "Vision sidecar: $VISION_CONTAINER on $VISION_BIND:$VISION_PORT (up to $VISION_MAX_IMAGES images/frames, $VISION_MAX_ROWS max rows, preload=$(( VISION_IDLE_UNLOAD_S > 0 ? 0 : 1 )), warmup=$VISION_WARMUP, cache_mib=$VISION_EMBED_CACHE_MIB, idle_unload_s=$VISION_IDLE_UNLOAD_S)"
       docker run -d --name "$VISION_CONTAINER" --init --gpus all --network host --memory=6g \
         "${vision_args[@]}" \
         -v "$MODEL_DIR:/model:ro" \
@@ -154,11 +195,7 @@ start_vision() {
           --max-images "$VISION_MAX_IMAGES" --max-rows "$VISION_MAX_ROWS" \
           --idle-unload-s "$VISION_IDLE_UNLOAD_S" \
           --cache-mib "$VISION_EMBED_CACHE_MIB" >/dev/null
-      for _ in $(seq 1 "$VISION_WAIT"); do
-        vision_ready "$VISION_ADDR" && break
-        sleep 1
-      done
-      vision_ready "$VISION_ADDR" || die "vision sidecar failed health check at $VISION_ADDR (check: docker logs $VISION_CONTAINER)"
+      wait_vision 0
     fi
   fi
 }
@@ -211,6 +248,9 @@ done
   die "SPARK_ATTIC_MIB must be auto or a positive even integer (multiple of 2 MiB), not $SPARK_ATTIC_MIB"
 [[ "$SPARK_ATTIC_MAX_MIB" =~ ^[1-9][0-9]*$ ]] || die "SPARK_ATTIC_MAX_MIB must be a positive integer, not $SPARK_ATTIC_MAX_MIB"
 [[ "$IMAGES_MODE" != native || "$OWN_PREFILL" != 0 ]] || die "IMAGES_MODE=native requires OWN_PREFILL=1"
+[[ -z "${ROCE_EXT_VERBS:-}" || "$ROCE_EXT_VERBS" =~ ^(0|1)$ ]] || die "ROCE_EXT_VERBS must be 0 or 1, not $ROCE_EXT_VERBS"
+[[ -z "${ROCE_INLINE:-}" || "$ROCE_INLINE" =~ ^(0|[1-9][0-9]{0,4})$ ]] || die "ROCE_INLINE must be a non-negative integer, not $ROCE_INLINE"
+[[ -z "${L2PF_SKIP_IX:-}" || "$L2PF_SKIP_IX" =~ ^(0|1)$ ]] || die "L2PF_SKIP_IX must be 0 or 1, not $L2PF_SKIP_IX"
 nccl_extra_collect
 check_workers
 need_workers

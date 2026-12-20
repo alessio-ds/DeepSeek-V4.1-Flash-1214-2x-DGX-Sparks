@@ -67,11 +67,17 @@ last=${!#}
 case "$1" in
   ps) [[ ! -e "$d/ps_fails" ]] || { echo "Cannot connect to the Docker daemon" >&2; exit 1; }; cat "$d/containers" ;;
   inspect) has "$last" || { echo "Error: No such object: $last" >&2; exit 1; }
-           [[ "$*" != *State.Running* ]] || echo true ;;
+           if [[ "$*" == *State.Running* ]]; then
+             if grep -qxF "$last" "$d/exited" 2>/dev/null; then
+               [[ "$*" == *State.ExitCode* ]] && echo "false 1" || echo false
+             else
+               [[ "$*" == *State.ExitCode* ]] && echo "true 0" || echo true
+             fi
+           fi ;;
   stop) stuck "$last" && { echo "Error response from daemon: cannot stop container: $last" >&2; exit 1; }; true ;;
   rm) stuck "$last" && { echo "Error response from daemon: cannot remove container: $last" >&2; exit 1; }
       grep -vxF "$last" "$d/containers" > "$d/c.$$.new" || true; mv "$d/c.$$.new" "$d/containers" ;;
-  logs) echo "a log line" ;;
+  logs) [[ -f "$d/logs.$last" ]] && cat "$d/logs.$last" || echo "a log line" ;;
   image) [[ -e "$SIM/image" ]] || exit 1; echo image-ident ;;
   run) n=""; prev=""; for a in "$@"; do [[ "$prev" != --name ]] || n=$a; prev=$a; done; echo "$n" >> "$d/containers"; echo container-id ;;
   *) exit 0 ;;
@@ -854,7 +860,31 @@ class RuntimeMemoryGuardrails(StartRestart):
 
 
 class VisionIdleUnload(StartRestart):
-    """VISION_IDLE_UNLOAD_S validates 0..999999 and forwards --idle-unload-s on head and worker."""
+    """VISION_IDLE_UNLOAD_S defaults to 60 on worker (0 on head), skips preload when >0, and validates 0..999999."""
+
+    def test_defaults_and_preload_coupling(self):
+        code_h, out_h = self.run_script(["start.sh"], {
+            "DRY_RUN": "1", "PREPARE": "0", "VISION": "1", "VISION_ON_WORKER": "0",
+        })
+        self.assertEqual(code_h, 0, out_h)
+        self.assertIn("idle_unload_s=0", out_h)
+        self.assertIn("preload=1", out_h)
+
+        code_w, out_w = self.run_script(["start.sh"], {
+            "DRY_RUN": "1", "PREPARE": "0", "VISION": "1", "VISION_ON_WORKER": "1",
+            "FABRIC_PEER": "192.0.2.2",
+        })
+        self.assertEqual(code_w, 0, out_w)
+        self.assertIn("idle_unload_s=60", out_w)
+        self.assertIn("preload=0", out_w)
+
+        code_w0, out_w0 = self.run_script(["start.sh"], {
+            "DRY_RUN": "1", "PREPARE": "0", "VISION": "1", "VISION_ON_WORKER": "1",
+            "FABRIC_PEER": "192.0.2.2", "VISION_IDLE_UNLOAD_S": "0",
+        })
+        self.assertEqual(code_w0, 0, out_w0)
+        self.assertIn("idle_unload_s=0", out_w0)
+        self.assertIn("preload=1", out_w0)
 
     def test_dry_run_and_validation(self):
         for on_worker in ("0", "1"):
@@ -865,6 +895,7 @@ class VisionIdleUnload(StartRestart):
                 })
                 self.assertEqual(code, 0, out)
                 self.assertIn("idle_unload_s=600", out)
+                self.assertIn("preload=0", out)
         for bad in ("-1", "1000000", "60.5", "abc"):
             with self.subTest(bad=bad):
                 code, out = self.run_script(["start.sh", "restart"], {
@@ -1061,8 +1092,13 @@ exit 0
             f.write("\ndetect_links() { MASTER_ADDR=127.0.0.1; NODE_DEV=(d d); NODE_HCAS=(h h); NODE_GID=(0 0); LINK_HEAD_ADDR=(127.0.0.1 127.0.0.1); LINK_WORKER_ADDR=('' 127.0.0.2); }\n")
 
     def spawn_foreground(self, extra=None):
+        import socket
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            free_port = str(s.getsockname()[1])
         env = {
             **self.env,
+            "PORT": free_port,
             "PREPARE": "0",
             "FOREGROUND": "1",
             "MIN_AVAIL_GIB": "0",
@@ -1225,6 +1261,100 @@ exit 0
                 p.kill()
                 p.wait()
 
+    def test_pico_ports_defaults_and_forwarding(self):
+        # Default MAX_TOKENS is 262144 (prevents silent 32K thinking truncation).
+        out = subprocess.check_output(
+            [
+                BASH,
+                "-c",
+                "source ./scripts/config.sh; "
+                "tf=(); dsv41_engine_env tf; "
+                'printf "MAX=%s\\n" "$MAX_TOKENS"; '
+                'printf "%s\\n" "${tf[@]}"',
+            ],
+            cwd=str(self.repo),
+            text=True,
+        )
+        self.assertIn("MAX=262144", out)
+
+        env2 = dict(os.environ)
+        env2.update({"ROCE_EXT_VERBS": "0", "ROCE_INLINE": "512", "L2PF_SKIP_IX": "0"})
+        out2 = subprocess.check_output(
+            [
+                BASH,
+                "-c",
+                "source ./scripts/config.sh; "
+                "tf=(); dsv41_engine_env tf; "
+                'printf "%s\\n" "${tf[@]}"',
+            ],
+            cwd=str(self.repo),
+            env=env2,
+            text=True,
+        )
+        self.assertIn("TF_TP_ROCE_EXT_VERBS=0", out2)
+        self.assertIn("TF_TP_ROCE_INLINE=512", out2)
+        self.assertIn("TF_DSV41_L2PF_SKIP_IX=0", out2)
+
+
+class VisionStartupFailure(StartRestart):
+    """start.sh fails fast with logs and CUDA guidance when dsv41-vision exits early."""
+
+    def setUp(self):
+        super().setUp()
+        # Use a free closed port so vision_ready() fails immediately without hitting any live service.
+        import socket
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            self.closed_port = str(s.getsockname()[1])
+
+    def mark_exited(self, host, name, log_text):
+        d = self.sim / "hosts" / host
+        d.mkdir(parents=True, exist_ok=True)
+        with (d / "exited").open("a") as f:
+            f.write(name + "\n")
+        (d / f"logs.{name}").write_text(log_text)
+
+    def test_head_vision_exits_early_with_cuda_error_fails_fast(self):
+        import time
+        self.mark_exited("head", "dsv41-vision", "Traceback:\nRuntimeError: No CUDA GPUs are available\n")
+        t0 = time.monotonic()
+        code, out = self.run_script(["start.sh"], {
+            "PREPARE": "0", "VISION": "1", "VISION_ON_WORKER": "0",
+            "VISION_PORT": self.closed_port, "VISION_WAIT": "60",
+        })
+        elapsed = time.monotonic() - t0
+        self.assertNotEqual(code, 0, out)
+        self.assertLess(elapsed, 5.0, f"expected fail-fast, took {elapsed:.1f}s: {out}")
+        self.assertIn("exited early (code 1)", out)
+        self.assertIn("RuntimeError: No CUDA GPUs are available", out)
+        self.assertIn("nvidia-ctk", out)
+
+    def test_worker_vision_exits_early_with_cuda_error_fails_fast(self):
+        import time
+        self.mark_exited("w1", "dsv41-vision", "Traceback:\nRuntimeError: No CUDA GPUs are available\n")
+        t0 = time.monotonic()
+        code, out = self.run_script(["start.sh"], {
+            "PREPARE": "0", "VISION": "1", "VISION_ON_WORKER": "1",
+            "VISION_PORT": self.closed_port, "VISION_WAIT": "60",
+        })
+        elapsed = time.monotonic() - t0
+        self.assertNotEqual(code, 0, out)
+        self.assertLess(elapsed, 15.0, f"expected fail-fast (not 60s wait), took {elapsed:.1f}s: {out}")
+        self.assertIn("dsv41-vision on w1 exited early (code 1)", out)
+        self.assertIn("RuntimeError: No CUDA GPUs are available", out)
+        self.assertIn("nvidia-ctk", out)
+
+    def test_running_vision_timeout_prints_logs(self):
+        d = self.sim / "hosts" / "head"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "logs.dsv41-vision").write_text("loading vision weights...\n")
+        code, out = self.run_script(["start.sh"], {
+            "PREPARE": "0", "VISION": "1", "VISION_ON_WORKER": "0",
+            "VISION_PORT": self.closed_port, "VISION_WAIT": "1",
+        })
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("vision sidecar failed health check", out)
+        self.assertIn("loading vision weights...", out)
 
 if __name__ == "__main__":
     unittest.main()

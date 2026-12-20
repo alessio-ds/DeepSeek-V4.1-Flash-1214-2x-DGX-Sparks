@@ -12,6 +12,10 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # Note: lowering CONTEXT alone does NOT shrink POOL_TOKENS; lower POOL_TOKENS as well to reclaim KV RAM.
 # CONTEXT=1048576
 # POOL_TOKENS=1572864
+# MAX_TOKENS=262144              # default output cap when omitted by client (clamped to remaining context room)
+# ROCE_EXT_VERBS=1               # 0111 RoCE thread-domain extended verbs (0 restores legacy locked verbs)
+# ROCE_INLINE=924                # 0111 negotiated RC inline write limit in bytes
+# L2PF_SKIP_IX=1                 # 0112 omit unused ix_wq_b from site .x L2PF when short-context indexer skip is active
 # FLOOR_GIB=3.5
 # FLOOR_HARD_GIB=2.0
 # SERVE_DIP_GIB=2.0
@@ -42,7 +46,7 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # VISION_WARMUP=0                # 1 encodes one synthetic 640x480 image before listening so boot memory check sees first-use RSS
 # VISION_MALLOC_TUNING=1         # 1 (default) passes glibc MALLOC_ARENA_MAX=2 / 128 KiB thresholds to the vision sidecar only
 # VISION_EMBED_CACHE_MIB=0       # opt-in bounded CPU LRU embedding cache in vision_encoder.py (MiB, 0..4096; 0 disables)
-# VISION_IDLE_UNLOAD_S=0         # opt-in idle timeout in seconds to unload vision weights (0 keeps weights resident)
+# VISION_IDLE_UNLOAD_S=0         # idle timeout in seconds to unload vision weights (defaults to 60 when VISION_ON_WORKER=1, 0 on head; nonzero also skips startup preload)
 # VISION_MAX_IMAGES=50
 # VISION_MAX_ROWS=40000
 
