@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: sparky-head <sparky-head@sparky-head.tailce62.ts.net>
+Date: Sun, 20 Dec 2026 14:30:00 +0000
+Subject: [PATCH] server: 0119 admit slow body uploads within a bounded deadline
+
+A 30-second base plus one second per 64 KiB declared expired during
+legitimate slow uploads from a remote tailnet client (captured 211-405 KB
+bodies arriving at about 4-11 KiB/s), so the server refused complete-looking
+requests with HTTP 400 "incomplete request body".
+
+Keep the deadline per request and finite while admitting those uploads:
+allow one second per 4 KiB declared and cap the whole body deadline at
+600 seconds. This preserves the 32 MiB body-size limit, connection
+admission, chunked-body accounting and refusal of trickled slowloris
+bodies while keeping the worst-case body budget bounded near its previous
+9-minute ceiling.
+
+---
+ RUNBOOK.md                          |  4 ++--
+ zig/src/server/http_deadline.zig    | 10 +++++++---
+ zig/src/server/http_limits_test.zig | 24 ++++++++++++++++++++++--
+ 3 files changed, 31 insertions(+), 7 deletions(-)
+
+diff --git a/RUNBOOK.md b/RUNBOOK.md
+index a4eafcf02..fb9049eaa 100644
+--- a/RUNBOOK.md
++++ b/RUNBOOK.md
+@@ -559,8 +559,8 @@ Below the limit, an idle keep-alive connection is never closed for it, and a req
+ 
+ A new connection has 30 seconds to send its request line and all headers.
+ A kept connection may wait idle for 900 seconds; its next request's first bytes start a fresh 30-second head budget.
+-A fixed-length body has 30 seconds plus one second per 64 KiB declared, rounded up to a millisecond.
+-Chunked bodies extend that same original budget only by declared payload bytes, within the 32 MiB body limit.
++A fixed-length body has 30 seconds plus one second per 4 KiB declared, rounded up to a millisecond, capped at 600 seconds.
++Chunked bodies extend that same original budget only by declared payload bytes, within the 32 MiB body limit and the same cap.
+ Chunk metadata and trailers do not reset the deadline.
+ The existing 120-second read-idle and 300-second write-idle limits still apply.
+ Read budgets end when input is complete, so they impose no total deadline on inference or streamed replies.
+diff --git a/zig/src/server/http_deadline.zig b/zig/src/server/http_deadline.zig
+index 5ace5165c..4c483dbae 100644
+--- a/zig/src/server/http_deadline.zig
++++ b/zig/src/server/http_deadline.zig
+@@ -4,7 +4,9 @@ pub const Error = error{Timeout};
+ pub const Policy = struct {
+     head_ms: u32 = 30_000,
+     body_ms: u32 = 30_000,
+-    body_bytes_per_s: u32 = 65_536,
++    body_bytes_per_s: u32 = 4_096,
++    /// Upper bound on the whole body's base plus declared-byte budget.
++    body_max_ms: u32 = 600_000,
+ };
+ 
+ pub const Budget = struct {
+@@ -22,7 +24,7 @@ pub const Budget = struct {
+     }
+ 
+     pub fn body(b: *Budget, now: i64, policy: Policy) void {
+-        b.* = .{ .phase = .body, .start = now, .end = now +| policy.body_ms };
++        b.* = .{ .phase = .body, .start = now, .end = now +| @min(policy.body_ms, policy.body_max_ms) };
+     }
+ 
+     /// Chunk declarations extend the original body's deadline, not the time of the last chunk.
+@@ -31,7 +33,9 @@ pub const Budget = struct {
+         b.bytes +|= count;
+         const rate = @max(1, policy.body_bytes_per_s);
+         const ms = (b.bytes *| 1000) / rate + @intFromBool((b.bytes *| 1000) % rate != 0);
+-        b.end = b.start +| policy.body_ms +| @as(i64, @intCast(@min(ms, std.math.maxInt(i64))));
++        const base = @min(policy.body_ms, policy.body_max_ms);
++        const declared_end = b.start +| base +| @as(i64, @intCast(@min(ms, std.math.maxInt(i64))));
++        b.end = @min(declared_end, b.start +| policy.body_max_ms);
+     }
+ 
+     pub fn wait(b: Budget, now: i64, idle_ms: i32) Error!i32 {
+diff --git a/zig/src/server/http_limits_test.zig b/zig/src/server/http_limits_test.zig
+index 34bf2f3ee..7a7dcb162 100644
+--- a/zig/src/server/http_limits_test.zig
++++ b/zig/src/server/http_limits_test.zig
+@@ -234,11 +234,31 @@ test "HTTP limits: defaults and the maximum declared body have finite total budg
+     try testing.expectEqual(@as(i32, 30_000), try budget.wait(0, 120_000));
+     budget.body(0, policy);
+     budget.declared(body.limit, policy);
+-    try testing.expectEqual(@as(i64, 542_000), budget.end);
+-    try testing.expectError(error.Timeout, budget.wait(542_000, 120_000));
++    try testing.expectEqual(@as(i64, 600_000), budget.end);
++    try testing.expectError(error.Timeout, budget.wait(600_000, 120_000));
+     try testing.expectEqual(@as(u32, 128), admission.default_limit);
+ }
+ 
++test "HTTP limits: default body deadline admits a slow tailnet upload that trickles at 4 KiB/s" {
++    const length = 405_045;
++    const part = 135_015;
++    const bytes = try testing.allocator.alloc(u8, part);
++    defer testing.allocator.free(bytes);
++    @memset(bytes, 'x');
++    const fragments = [_][]const u8{ bytes, bytes, bytes };
++    const delays = [_]i32{ 32_963, 32_963, 32_963 };
++    var slow: Slow = .{ .fragments = &fragments, .delays = &delays };
++    var c = try fixed(&slow, "405045");
++    defer c.deinit();
++    defer testing.allocator.free(c.headers);
++    c.timeouts = .{ .idle_ms = 120_000, .read_ms = 120_000, .request = .{} };
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const result = try body.read(&c, arena.allocator(), body.limit);
++    try testing.expectEqual(length, result.ok.len);
++    try testing.expectEqual(@as(i64, 98_889), slow.ms);
++}
++
+ test "security: one remote address holds at most its share of the connection slots" {
+     const Ip = std.Io.net.IpAddress;
+     var peers: admission.Peers = .{};

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Patch `0119`** (slow tailnet uploads): Raise the default HTTP request-body read allowance from one second per `64 KiB` declared to one second per `4 KiB` declared, while capping the whole base-plus-declared body deadline at `600 s`. This keeps bounded slowloris rejection, the `32 MiB` body limit, connection admission and chunked-body accounting unchanged, but admits legitimate slow uploads (captured `211–405 KB` bodies at about `4–11 KiB/s` from a remote tailnet client) that previously hit the `30 s`-plus-`64 KiB/s` budget and returned HTTP `400 {"error":{"message":"incomplete request body"}}`. Regression test in `zig/src/server/http_limits_test.zig`; on the full `0001`–`0119` patch stack, `test-http-limits-host` passes `77/77` HTTP-limits tests when the two unrelated speech test helpers that use aarch64-incompatible Zig 0.17 C varargs are omitted from the test build. Image rebuild and live verification pending.
+
 ## 2026-12-20 (v1.5.2)
 
 Root-caused and eliminated `~3.5–5.2 GiB` per Spark (`~7–10 GiB` cluster-wide) of avoidable engine host/GPU memory overhead with **zero Docker/Zig image rebuild**, **100% lossless greedy parity (`6/6` exact SHA-256 hashes)**, and **zero speed regression** (`+7.1%` faster at 128K needle prefill), plus fixed vision lazy-load OOM and `VISION_ON_WORKER=1` memory pressure ([#284](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/issues/284)).
