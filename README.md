@@ -214,6 +214,63 @@ If your pair primarily serves a single interactive chat or coding agent stream (
 - Enables 4K prefill (`PF_4K=1`, `PF_WS_SHARE=1`, `GM_GU2=1`, `PREFILL_PIECES=0`) on the `1.5M` KV pool — run `./scripts/prepare.sh` once after enabling `PF_4K=1` to compile the 4K Triton AOT cubins (omit `PREFILL_PIECES=0`/`PF_4K` for multi-user `C>=2` interactivity).
 - Author-reported results on 2× DGX Spark (`v1.4.2` + `#236` FP8 scratch fix, driver `595.112.07`, `1.5M` pool, `VISION=1`, passing author's math/code/parallel-tool/`103K` 3-needle gate): `3,010–3,182 tok/s` `50.5K` cold prefill, `3,039 tok/s` `103K` cold prefill, `71.6 tok/s` greedy prose (`T=0`), `82.4 tok/s` sampled prose (`T=1`), `120.5 tok/s` fresh code, `189.6 tok/s` history edit, and `216.8 tok/s` OpenAI `prediction` copy-edit.
 
+## Client Prefix Caching with `billion-context` (bili)
+
+TensorFold's session prefix cache can only resume from a **stored prefix snapshot**. A client that rewrites already-sent history mid-conversation — for example [`billion-context`](https://github.com/ranxianglei/billion-context) inserting a `[Compressed conversation section]` block at an earlier message — breaks the prompt prefix at that point. The server reports `cache=prompt_changed`, loses the cached continuation, and re-prefills the whole resulting prompt.
+
+This was observed live with Hermes + bili: comparing two consecutive captured requests, the newer request inserted a new `[Compressed conversation section]` at message index 11 and shifted every later message down. That request logged:
+
+```text
+cache=prompt_changed at=82176 lost=82176
+```
+
+on a 107k-token prompt, producing a ~94 s TTFT. During diagnosis, `prompt_changed` dominated `tensorfold:prompt_cache_lost_tokens_total` (tens of millions of tokens lost) while `evicted`, `shed`, `expired`, `cleared`, `not_kept`, and `restore_failed` remained zero — so this is client prompt rewriting, not server cache eviction or RAM/disk pressure.
+
+### Recommended bili settings
+
+Pin bili to a 200k working window and make folds large and rare. Without `modelContextLimit`, bili uses the model's native 1M window and would not fold until ~750k; with a 200k cap, bili's other defaults fold more often and preserve less live context than the settings below.
+
+```json
+{
+  "providers": {},
+  "security": {
+    "adminRelay": true
+  },
+  "compress": {
+    "modelContextLimit": 200000,
+    "maxContextLimit": "75%",
+    "emergencyThresholdPercent": "90%",
+    "nudgeGrowthTokens": 100000,
+    "minPressureBenefitTokens": 20000,
+    "preserveRecentMessages": 10,
+    "preserveRecentTokens": 20000,
+    "preserveRecentTools": [
+      "read"
+    ]
+  }
+}
+```
+
+Why these values:
+
+- `modelContextLimit: 200000` bounds each session well inside the shared 1.5M-token KV pool (4 × 200k = 800k) and avoids bili treating the server's native 1M context as its denominator. It is bili's working ceiling, not a TensorFold limit.
+- `maxContextLimit: "75%"` waits until ~150k tokens before forcing a fold (bili's default percentage).
+- `emergencyThresholdPercent: "90%"` starts emergency truncation at ~180k, leaving 20k headroom for large tool results below the hard 200k preflight wall.
+- `nudgeGrowthTokens: 100000` roughly halves proactive fold frequency versus bili's 50k default.
+- `minPressureBenefitTokens: 20000` blocks tiny pressure-driven folds; a captured fold that saved only ~1.6k tokens still forced a full re-prefill.
+- `preserveRecentMessages: 10` and `preserveRecentTokens: 20000` keep the live task raw so folds consume older history.
+- `preserveRecentTools: ["read"]` protects freshly read files from fold→re-read loops (bili's recommended remedy).
+
+### Limits and verification
+
+No bili threshold makes a mid-history summary insertion free: every compression event still changes the prefix and costs one cold re-prefill of the compressed prompt. These settings reduce how often and how small those events are. For maximum cache reuse, disable compression (`"passthrough": true`, or remove the plugin) and accept raw context growth.
+
+These thresholds are derived from the observed capture and bili's documented defaults; they have not yet been A/B benchmarked on this deployment. After restarting the client (no Spark/TensorFold restart needed), verify:
+
+- TensorFold logs stop showing frequent `cache=prompt_changed` entries during ordinary turns.
+- `tensorfold:prompt_tokens_cached_total / tensorfold:prompt_tokens_total` rises toward 95%.
+- The slope of `tensorfold:prompt_cache_lost_tokens_total{reason="prompt_changed"}` falls, while `evicted`/`expired` stay at zero.
+
 ## Anthropic Messages API
 
 `POST /v1/messages` accepts Anthropic Messages requests (streamed or not) alongside the OpenAI chat route. Send the key in `x-api-key` or `Authorization: Bearer`.
