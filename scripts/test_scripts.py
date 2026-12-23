@@ -44,6 +44,7 @@ echo "$host $*" >> "$SIM/ssh.log"
 grep -qxF "$host" "$SIM/unreachable" 2>/dev/null && { echo "ssh: connect to host $host: No route to host" >&2; exit 255; }
 grep -qxF "$host" "$SIM/flaky" 2>/dev/null && [[ "$*" != true && "$*" != "bash -c true" ]] && { echo "Connection to $host closed by remote host." >&2; exit 255; }
 mkdir -p "$SIM/home/$host"
+[[ -e "$SIM/worker_mem_gb" && "$*" == *mem_available_gib* ]] && { cat "$SIM/worker_mem_gb"; exit 0; }
 SIM_HOST=$host HOME="$SIM/home/$host" exec BASH -c "$*"
 """
 
@@ -73,7 +74,8 @@ case "$1" in
              else
                [[ "$*" == *State.ExitCode* ]] && echo "true 0" || echo true
              fi
-           fi ;;
+           fi
+           [[ "$*" != *Config.Env* || ! -e "$d/env" ]] || cat "$d/env" ;;
   stop) stuck "$last" && { echo "Error response from daemon: cannot stop container: $last" >&2; exit 1; }; true ;;
   rm) stuck "$last" && { echo "Error response from daemon: cannot remove container: $last" >&2; exit 1; }
       grep -vxF "$last" "$d/containers" > "$d/c.$$.new" || true; mv "$d/c.$$.new" "$d/containers" ;;
@@ -412,8 +414,13 @@ detect_links() {
             self.containers(h, NAME)
         for extra, msg in [
             ({"VISION": "1", "VISION_MAX_IMAGES": "101"}, "VISION_MAX_IMAGES must be in 1..100"),
+            ({"VISION": "1", "VISION_ADAPTIVE_TOKENS": "2"}, "VISION_ADAPTIVE_TOKENS must be 0 or 1"),
             ({"VISION": "1", "VISION_EMBED_CACHE_MIB": "4097"}, "VISION_EMBED_CACHE_MIB must be"),
             ({"VISION": "1", "VISION_EMBED_CACHE_MIB": "1;rm"}, "VISION_EMBED_CACHE_MIB must be"),
+            ({"VISION": "1", "VISION_ON_WORKER": "maybe"}, "VISION_ON_WORKER must be 0, 1, or auto"),
+            ({"VISION": "1", "VISION_ON_WORKER": "auto", "VISION_AUTO_MARGIN_GIB": "-1"}, "VISION_AUTO_MARGIN_GIB must be"),
+            ({"VISION": "1", "VISION_ON_WORKER": "auto", "VISION_ADDR": "10.0.0.2:18950"}, "cannot be combined with VISION_ADDR"),
+            ({"VISION": "1", "VISION_ON_WORKER": "auto", "VISION_HOST": "127.0.0.1"}, "cannot be combined with VISION_HOST"),
             ({"VISION": "1", "VISION_ON_WORKER": "1", "VISION_ADDR": "127.0.0.1:18950"}, "cannot use loopback"),
             ({"VISION": "1", "VISION_ADDR": "010.0.0.2:18950"}, "valid IPv4 address"),
             ({"VISION": "1", "VISION_ON_WORKER": "1", "VISION_ADDR": "0.0.0.0:18950"}, "cannot use wildcard"),
@@ -511,10 +518,69 @@ detect_links() {
         code, out = self.run_script(["start.sh", "vision"], {
             "DRY_RUN": "1", "VISION": "1", "VISION_ON_WORKER": "1",
             "VISION_ADDR": "10.0.0.2:18950", "VISION_EMBED_CACHE_MIB": "256",
+            "VISION_ADAPTIVE_TOKENS": "1",
         })
         self.assertEqual(code, 0, out)
         self.assertIn("[dry-run] vision sidecar dsv41-vision on w1 (10.0.0.2:18950", out)
         self.assertIn("cache_mib=256", out)
+        self.assertIn("adaptive_tokens=1", out)
+
+    def test_vision_on_worker_auto_balances_head_and_worker_memory(self):
+        code, raw_gb = self.bash("mem_available_gib")
+        self.assertEqual(code, 0, raw_gb)
+        host_gb = float(raw_gb.strip())
+        base = {"VISION": "1", "IMAGES_MODE": "native", "VISION_PORT": "18951",
+                "VISION_ON_WORKER": "auto", "DRY_RUN": "1", "PREPARE": "0"}
+        for label, worker_gb, extra, expected_host, expected_preload, expected_unload in [
+            ("worker freer by 3 GiB -> worker with idle_unload=60, preload=0",
+             host_gb + 3.0, {}, "192.0.2.11", 0, 60),
+            ("worker freer by 0.2 GiB (< 1.0 margin) -> head with idle_unload=0, preload=1",
+             host_gb + 0.2, {}, "127.0.0.1", 1, 0),
+            ("worker freer by 0.8 GiB (custom 0.5 margin) -> worker",
+             host_gb + 0.8, {"VISION_AUTO_MARGIN_GIB": "0.5"}, "192.0.2.11", 0, 60),
+            ("head freer -> head",
+             max(0.0, host_gb - 2.0), {}, "127.0.0.1", 1, 0),
+            ("explicit VISION_IDLE_UNLOAD_S=0 overrides worker default",
+             host_gb + 3.0, {"VISION_IDLE_UNLOAD_S": "0"}, "192.0.2.11", 1, 0),
+            ("explicit VISION_IDLE_UNLOAD_S=90 respected on head",
+             host_gb + 0.2, {"VISION_IDLE_UNLOAD_S": "90"}, "127.0.0.1", 0, 90),
+        ]:
+            with self.subTest(case=label):
+                (self.sim / "worker_mem_gb").write_text(f"{worker_gb:.1f}\n")
+                code, out = self.run_script(["start.sh"], {**base, **extra})
+                self.assertEqual(code, 0, out)
+                address = expected_host + ":18951"
+                sidecar = [s for s in out.splitlines() if "[dry-run] vision sidecar" in s]
+                self.assertEqual(len(sidecar), 1, out)
+                self.assertIn(address, sidecar[0])
+                self.assertIn(f"preload={expected_preload}", sidecar[0])
+                self.assertIn(f"idle_unload_s={expected_unload}", sidecar[0])
+                self.assertEqual(out.split().count("TF_DSV41_VISION_ADDR=" + address), 2, out)
+
+    def test_vision_on_worker_auto_falls_back_to_head_when_worker_unreachable_in_dry_run(self):
+        (self.sim / "unreachable").write_text("w1\n")
+        code, out = self.run_script(["start.sh"], {
+            "VISION": "1", "IMAGES_MODE": "native", "VISION_PORT": "18951",
+            "VISION_ON_WORKER": "auto", "DRY_RUN": "1", "PREPARE": "0",
+        })
+        self.assertEqual(code, 0, out)
+        self.assertIn("Vision placement (auto): head", out)
+        self.assertIn("127.0.0.1:18951", out)
+        self.assertIn("preload=1", out)
+        self.assertIn("idle_unload_s=0", out)
+
+    def test_vision_restart_auto_follows_running_rank_0_endpoint(self):
+        code, out = self.run_script(["start.sh", "vision"], {"VISION": "1", "VISION_ON_WORKER": "auto", "VISION_WAIT": "1"})
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("rank 0 must be running", out)
+        self.containers("head", NAME)
+        (self.sim / "hosts" / "head" / "env").write_text("TF_DSV41_VISION_ADDR=192.0.2.11:18950\n")
+        code, out = self.run_script(["start.sh", "vision"], {"VISION": "1", "VISION_ON_WORKER": "auto", "VISION_WAIT": "1"})
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("on w1", out)
+        self.assertIn("192.0.2.11:18950", out)
+        self.assertIn("preload=0", out)
+        self.assertIn("idle_unload_s=60", out)
 
     def test_restart_stops_when_a_worker_cannot_be_checked(self):
         for h in ["head", "w1"]:
@@ -750,6 +816,90 @@ class OldestPrefill(ScriptTest):
                 code, out = self.run_script(["start.sh", "restart"], {"DRY_RUN": "1", "PREFILL_OLDEST_PCT": bad})
                 self.assertNotEqual(code, 0, out)
                 self.assertIn("PREFILL_OLDEST_PCT must be", out)
+
+
+class AssetNeeds(ScriptTest):
+    """generate_assets.sh checks which kernels are missing for both ranks at once, then compiles rank by rank."""
+
+    def setUp(self):
+        super().setUp()
+        self.assets = self.tmp / "assets"
+        (self.assets / "aot").mkdir(parents=True)
+        for name in ("engram-token-map.bin", "sigs.json", "aot/aot.json"):
+            (self.assets / name).write_text("x")
+        with open(self.assets / "rope.bin", "wb") as f:  # sparse: CONTEXT 4096 + 2048 rows
+            f.truncate(16 + 2 * (4096 + 2048) * 64 * 4)
+        cache = self.tmp / "cache"
+        env = {"ASSETS_DIR": str(self.assets), "CACHE_ROOT": str(cache), "STATE_DIR": str(self.tmp / "state"), "CONTEXT": "4096"}
+        code, out = self.bash('echo "$CACHE_ROOT/triton-ref-${REF_TF_REV:0:8} $CACHE_ROOT/triton-tools-${REF_RECIPE_REV:0:8}"', env)
+        self.assertEqual(code, 0, out)
+        ref, tools = map(Path, out.split()[-2:])
+        rope = ref / "src/tensorfold/families/deepseek_v41/cuda/rope.py"
+        rope.parent.mkdir(parents=True)
+        rope.write_text("")
+        tools.mkdir(parents=True)
+        for name in ("triton_fill.py", "dsv41_rope_tables.py"):
+            (tools / name).write_text("")
+        self.assets_env = env
+
+    def docker(self, needs):
+        p = self.tmp / "bin" / "docker"
+        p.write_text(f"""#!{BASH}
+a=" $* "
+case "$a" in
+  *" aot-needs "*) r=${{a##*TF_TP_RANK=}}; r=${{r%% *}}; echo "start $r" >> "$SIM/order"
+{needs}
+    echo "needs $r" >> "$SIM/order" ;;
+  *" compile "*) r=${{a##*needs-r}}; echo "compile ${{r%%.*}}" >> "$SIM/order" ;;
+esac
+""")
+        p.chmod(0o755)
+
+    def order(self):
+        return (self.sim / "order").read_text().splitlines()
+
+    def test_both_ranks_are_checked_at_once_before_compiling(self):
+        # a rank's check ends only when the other one has started too: one after the other would time out
+        self.docker('for _ in {1..100}; do [[ $(grep -c start "$SIM/order") != 2 ]] || break; sleep 0.1; done\n'
+                    '[[ $(grep -c start "$SIM/order") == 2 ]] || exit 1')
+        code, out = self.run_script(["scripts/generate_assets.sh"], self.assets_env)
+        self.assertEqual(code, 0, out)
+        self.assertNoTraceback(out)
+        self.assertEqual(sorted(self.order()[2:4]), ["needs 0", "needs 1"])
+        self.assertEqual(self.order()[4:], ["compile 0", "compile 1"])
+
+    def test_a_failed_check_stops_the_script(self):
+        for bad in ("0", "1"):
+            with self.subTest(rank=bad):
+                (self.sim / "order").unlink(missing_ok=True)
+                self.docker(f'    [[ $r != {bad} ]] || exit 3')
+                code, out = self.run_script(["scripts/generate_assets.sh"], self.assets_env)
+                self.assertNotEqual(code, 0, out)
+                self.assertIn(f"needs of rank {bad} failed", out)
+                self.assertFalse([x for x in self.order() if x.startswith("compile")])
+
+class PrefillShare(ScriptTest):
+    """PREFILL_SHARE forwards TF_DSV41_PREFILL_SHARE and validates a share above 0 and at most 1."""
+
+    def test_optional_share_and_precedence(self):
+        for extra, want in [
+            ({}, []),
+            ({"PREFILL_SHARE": ""}, []),
+            ({"PREFILL_SHARE": "0.65"}, ["TF_DSV41_PREFILL_SHARE=0.65"]),
+            ({"TF_DSV41_PREFILL_SHARE": "1"}, ["TF_DSV41_PREFILL_SHARE=1"]),
+            ({"TF_DSV41_PREFILL_SHARE": "1", "PREFILL_SHARE": "0.5"}, ["TF_DSV41_PREFILL_SHARE=0.5"]),
+        ]:
+            with self.subTest(extra=extra):
+                code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"', extra)
+                self.assertEqual(code, 0, out)
+                self.assertEqual([x for x in out.splitlines() if x.startswith("TF_DSV41_PREFILL_SHARE=")], want)
+
+    def test_invalid_share_fails_before_restart(self):
+        for bad in ("0", "0.0", "1.5", "-0.5", "50", "abc"):
+            with self.subTest(bad=bad):
+                code, out = self.run_script(["start.sh", "restart"], {"DRY_RUN": "1", "PREFILL_SHARE": bad})
+                self.assertNotEqual(code, 0, out)
+                self.assertIn("PREFILL_SHARE must be", out)
 
 
 class EffortBudgets(StartRestart):
@@ -1355,6 +1505,143 @@ class VisionStartupFailure(StartRestart):
         self.assertNotEqual(code, 0, out)
         self.assertIn("vision sidecar failed health check", out)
         self.assertIn("loading vision weights...", out)
+
+
+class ToolGrammarAndSampling(StartRestart):
+    """TOOL_GRAMMAR and TEMPERATURE/TOP_P/TOP_K/MIN_P forward cleanly and fail fast on invalid values."""
+
+    def test_defaults_keep_tool_grammar_off_and_omit_sampling_flags(self):
+        code, out = self.run_script(["start.sh"], {"PREPARE": "0", "DRY_RUN": "1", "VISION": "0"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("TENSORFOLD_TOOL_GRAMMAR=0", out)
+        for flag in ("--temperature", "--top-p", "--top-k", "--min-p"):
+            self.assertNotIn(flag, out)
+
+    def test_tool_grammar_precedence_and_sampling_flags(self):
+        code, out = self.run_script(["start.sh"], {
+            "PREPARE": "0", "DRY_RUN": "1", "VISION": "0",
+            "TENSORFOLD_TOOL_GRAMMAR": "1",
+            "TEMPERATURE": "0.6", "TOP_P": "0.95", "TOP_K": "20", "MIN_P": "0.05",
+        })
+        self.assertEqual(code, 0, out)
+        self.assertIn("TENSORFOLD_TOOL_GRAMMAR=1", out)
+        self.assertIn("--temperature 0.6", out)
+        self.assertIn("--top-p 0.95", out)
+        self.assertIn("--top-k 20", out)
+        self.assertIn("--min-p 0.05", out)
+
+        code2, out2 = self.run_script(["start.sh"], {
+            "PREPARE": "0", "DRY_RUN": "1", "VISION": "0",
+            "TENSORFOLD_TOOL_GRAMMAR": "1", "TOOL_GRAMMAR": "0",
+        })
+        self.assertEqual(code2, 0, out2)
+        self.assertIn("TENSORFOLD_TOOL_GRAMMAR=0", out2)
+
+    def test_invalid_tool_grammar_or_sampling_stops_nothing(self):
+        for h in ["head", "w1"]:
+            self.containers(h, NAME)
+        for extra, msg in [
+            ({"TOOL_GRAMMAR": "2"}, "TOOL_GRAMMAR must be 0 or 1"),
+            ({"TEMPERATURE": "-0.1"}, "TEMPERATURE must be"),
+            ({"TEMPERATURE": "abc"}, "TEMPERATURE must be"),
+            ({"TOP_P": "0"}, "TOP_P must be"),
+            ({"TOP_P": "0.0"}, "TOP_P must be"),
+            ({"TOP_P": "1.5"}, "TOP_P must be"),
+            ({"TOP_K": "-1"}, "TOP_K must be"),
+            ({"TOP_K": "1.5"}, "TOP_K must be"),
+            ({"MIN_P": "1.2"}, "MIN_P must be"),
+            ({"MIN_P": "-0.1"}, "MIN_P must be"),
+        ]:
+            with self.subTest(extra=extra):
+                code, out = self.run_script(["start.sh", "restart"], {"PREPARE": "0", **extra})
+                self.assertNotEqual(code, 0, out)
+                self.assertIn(msg, out)
+                self.assertEqual(self.left("head"), [NAME], out)
+                self.assertEqual(self.left("w1"), [NAME], out)
+
+class SessionDiskToggle(StartRestart):
+    """SESSION_DISK=0 keeps sessions RAM-only without setting TF_DSV41_SESSION_DISK or mounting /sessions."""
+
+    def test_default_enables_session_disk_env_and_mounts(self):
+        code, out = self.run_script(["start.sh"], {"PREPARE": "0", "DRY_RUN": "1", "VISION": "0"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("TF_DSV41_SESSION_DISK=/sessions", out)
+        self.assertIn("TF_DSV41_SESSION_DISK_GIB=64", out)
+        self.assertIn("TF_DSV41_SESSION_DISK_MIN=1024", out)
+        self.assertIn(":/sessions", out)
+
+    def test_zero_omits_session_disk_env_and_mounts_on_both_ranks(self):
+        code, out = self.run_script(["start.sh"], {"PREPARE": "0", "DRY_RUN": "1", "VISION": "0", "SESSION_DISK": "0"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("TF_DSV41_SESSIONS=1", out)
+        self.assertIn("TF_DSV41_SESSION_RAM_MIB=256", out)
+        self.assertNotIn("TF_DSV41_SESSION_DISK", out)
+        self.assertNotIn(":/sessions", out)
+        self.assertFalse((self.home / ".cache/dsv41-tensorfold/sessions-model").exists())
+
+    def test_invalid_session_disk_fails_before_stopping_containers(self):
+        for h in ["head", "w1"]:
+            self.containers(h, NAME)
+        code, out = self.run_script(["start.sh", "restart"], {"PREPARE": "0", "SESSION_DISK": "maybe"})
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("SESSION_DISK must be 0 or 1", out)
+        self.assertEqual(self.left("head"), [NAME], out)
+        self.assertEqual(self.left("w1"), [NAME], out)
+
+class PreparedOnlyKnobs(StartRestart):
+    """PREPARED_ONLY and PREPARED_KEY forwarding, validation, and model_fingerprint fallback (#264)."""
+
+    def env_map(self, extra=None):
+        code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"', extra)
+        self.assertEqual(code, 0, out)
+        return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
+    def test_default_keeps_prepared_write_and_omits_prepared_only(self):
+        m = self.env_map()
+        self.assertEqual(m.get("TF_DSV41_PREPARED"), "/prepared")
+        self.assertEqual(m.get("TF_DSV41_PREPARED_WRITE"), "1")
+        self.assertNotIn("TF_DSV41_PREPARED_ONLY", m)
+        self.assertNotIn("TF_DSV41_PREPARED_KEY", m)
+
+    def test_prepared_only_and_key_forward_and_omit_write(self):
+        key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        m = self.env_map({"PREPARED_ONLY": "1", "PREPARED_KEY": key})
+        self.assertEqual(m.get("TF_DSV41_PREPARED"), "/prepared")
+        self.assertEqual(m.get("TF_DSV41_PREPARED_ONLY"), "1")
+        self.assertEqual(m.get("TF_DSV41_PREPARED_KEY"), key)
+        self.assertNotIn("TF_DSV41_PREPARED_WRITE", m)
+
+    def test_validation_rejects_bad_prepared_only_and_key(self):
+        for bad in ("2", "yes", "true", "-1"):
+            code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "PREPARED_ONLY": bad})
+            self.assertNotEqual(code, 0, out)
+            self.assertIn("PREPARED_ONLY must be 0 or 1", out)
+        for bad in ("short", "g" * 64, "0" * 63):
+            code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "PREPARED_ONLY": "1", "PREPARED_KEY": bad})
+            self.assertNotEqual(code, 0, out)
+            self.assertIn("PREPARED_KEY must be a 64-character hex digest", out)
+
+    def test_model_fingerprint_works_without_index_when_prepared_only(self):
+        mdir = self.sim / "model_only_cfg"
+        mdir.mkdir(parents=True, exist_ok=True)
+        (mdir / "config.json").write_text('{"model_type":"deepseek_v41"}')
+        code0, out0 = self.bash("model_fingerprint", {"MODEL_DIR": str(mdir), "PREPARED_ONLY": "0"})
+        self.assertEqual(code0, 0, out0)
+        self.assertEqual(out0.strip(), "missing")
+        code1, out1 = self.bash("model_fingerprint", {"MODEL_DIR": str(mdir), "PREPARED_ONLY": "1"})
+        self.assertEqual(code1, 0, out1)
+        self.assertRegex(out1.strip(), r"^[0-9a-f]{16}$")
+
+    def test_start_mounts_persistent_digest_cache_on_both_ranks(self):
+        code, out = self.run_script(["start.sh"], {"DRY_RUN": "1"})
+        self.assertEqual(code, 0, out)
+        # Both rank 1 (worker) and rank 0 (head) must mount a persistent host dir at
+        # /root/.cache/tensorfold/file-digests so 0119's digest index survives container removal.
+        self.assertEqual(out.count("/file-digests:/root/.cache/tensorfold/file-digests"), 2, out)
+        self.assertIn("$HOME/.cache/dsv41-tensorfold/cache-model/file-digests:/root/.cache/tensorfold/file-digests", out)
+        self.assertIn("$HOME/.cache/dsv41-tensorfold/cache-model/file-digests &&", out)
+        self.assertTrue((Path(self.env["HOME"]) / ".cache" / "dsv41-tensorfold" / "cache-model" / "file-digests").is_dir())
+
 
 if __name__ == "__main__":
     unittest.main()

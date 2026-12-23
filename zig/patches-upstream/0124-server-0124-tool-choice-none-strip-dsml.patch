@@ -1,0 +1,255 @@
+From a40556aeb2a1b91736b2e1f8c7ceb30e059f2e69 Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 01:54:10 +0200
+Subject: [PATCH] 0124-server-0124-tool-choice-none-strip-dsml
+
+---
+ docs/api.md                         |  2 +-
+ zig/src/server/chat.zig             |  7 ++++-
+ zig/src/server/chat_generation.zig  | 10 +++---
+ zig/src/server/openai.zig           |  2 +-
+ zig/src/server/openai_calls.zig     | 15 ++++++++-
+ zig/src/server/stream_dsml_test.zig | 48 +++++++++++++++++++++++++++--
+ zig/src/server/tool_parse.zig       | 37 ++++++++++++++++++++++
+ 7 files changed, 111 insertions(+), 10 deletions(-)
+
+diff --git a/docs/api.md b/docs/api.md
+index 20fae7380..61e6cb35f 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -623,7 +623,7 @@ delete runs gets 503, an id that is not a number 400, and an id the graph does n
+ | --- | --- | --- |
+ | `messages` | Text messages, including system, developer, assistant tool calls and tool results | Both |
+ | `tools` | OpenAI function tools | Both |
+-| `tool_choice` | `none` hides tools from the template; `required` or a named function makes the reply call a tool | Both |
++| `tool_choice` | `none` keeps tools in the rendered prompt for prefix-cache reuse while forbidding and stripping tool calls in the reply; `required` or a named function makes the reply call a tool | Both |
+ | `parallel_tool_calls` | False returns at most one completed call | Both |
+ | `max_tokens`, `max_completion_tokens` | Explicit reply limit; rejected if prompt plus reply exceeds the window | Both |
+ | `temperature`, `top_p`, `top_k`, `min_p` | Sampling overrides; zero temperature is greedy | Both |
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index 958f602ea..6d05950dd 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -92,6 +92,11 @@ pub const Input = struct {
+         return self.prompt_tools orelse self.tools;
+     }
+ 
++    /// True when tool_choice is "none" with rendered prompt_tools kept for prefix cache reuse (#272, #296).
++    pub fn suppressesTools(self: *const Input) bool {
++        return self.tools.len == 0 and self.renderedTools().len > 0;
++    }
++
+     /// The prompt rows the engine computes: ``prompt_logprobs``' alternatives, or echo's ``logprobs`` when more.
+     pub fn promptRows(input: Input) ?u8 {
+         const echoed: ?u8 = if (input.echo) input.logprobs else null;
+@@ -592,7 +597,7 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
+     };
+     srv.release(preparing, null); // a background request waits only while a foreground one prepares
+     preparing = false;
+-    var gen: Generation = .{ .srv = srv, .a = a, .box = &box, .id = id, .asked = input.cancel, .reply_id = input.id, .seed = if (request.sampling) |v| v.seed else null, .report_seed = input.choices > 1, .sink = sink, .thinking = prepared.reasoning or (srv.text.vtable.format != .kimi and srv.info.capability(.reasoning) and reply_text.isChannel(srv.markers)), .chat = input.prompt == null, .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .ends = input.eos orelse srv.eos, .grammar = if (request.structure) |st| (if (st.after) |t| .{ .after = t } else .on) else .none, .max_tokens = if (input.prompt_only) 0 else request.max_tokens, .tools = input.tools, .token_ids = prepared.token_ids, .return_progress = request.return_progress, .lp = if (request.logprobs != null) .{ .positions = if (sink) |s| s.tokens != null else false, .opts = @import("kept_probs.zig").opts(input.logprobs, input.kept_probs, &request) } else null, .loop_stop = request.loop_stop, .single = fields_mod.flag(input.fields, "tool_call_single") orelse false, .required = fields_mod.flag(input.fields, "tool_call_required") orelse false, .recover = input.prompt == null and request.structure == null, .deadline_ns = prepared.deadline_ns, .message_starts = request.message_starts, .keep_s = request.keep_s };
++    var gen: Generation = .{ .srv = srv, .a = a, .box = &box, .id = id, .asked = input.cancel, .reply_id = input.id, .seed = if (request.sampling) |v| v.seed else null, .report_seed = input.choices > 1, .sink = sink, .thinking = prepared.reasoning or (srv.text.vtable.format != .kimi and srv.info.capability(.reasoning) and reply_text.isChannel(srv.markers)), .chat = input.prompt == null, .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .ends = input.eos orelse srv.eos, .grammar = if (request.structure) |st| (if (st.after) |t| .{ .after = t } else .on) else .none, .max_tokens = if (input.prompt_only) 0 else request.max_tokens, .tools = input.tools, .suppress_tools = input.suppressesTools(), .token_ids = prepared.token_ids, .return_progress = request.return_progress, .lp = if (request.logprobs != null) .{ .positions = if (sink) |s| s.tokens != null else false, .opts = @import("kept_probs.zig").opts(input.logprobs, input.kept_probs, &request) } else null, .loop_stop = request.loop_stop, .single = fields_mod.flag(input.fields, "tool_call_single") orelse false, .required = fields_mod.flag(input.fields, "tool_call_required") orelse false, .recover = input.prompt == null and request.structure == null, .deadline_ns = prepared.deadline_ns, .message_starts = request.message_starts, .keep_s = request.keep_s };
+     gen.call_end = @import("chat_inkling2.zig").callEnd(srv, gen.required, request.structure);
+     defer srv.noteRequest(prepared.prompt_len, cached_tokens.within(box.cached, prepared.prompt_len), gen.collected.items.len, box.stats.drafted, box.stats.accepted, box.stats.rounds, received, gen.first_ns, gen.last_ns, box.stats.prefill_seconds, if (box.stats.prefill_seconds != null) box.stats.queued_seconds else null);
+     errdefer if (!gen.engine_done) gen.cancel(); // the engine writes to the mailbox until it says finished
+diff --git a/zig/src/server/chat_generation.zig b/zig/src/server/chat_generation.zig
+index 8e688f308..a913503bf 100644
+--- a/zig/src/server/chat_generation.zig
++++ b/zig/src/server/chat_generation.zig
+@@ -64,6 +64,7 @@ pub const Generation = struct {
+     return_progress: bool = false, // the engine sends prompt progress and the sink shows it
+     progress_done: u32 = 0, // the rows of the last progress shown
+     tools: []const Value,
++    suppress_tools: bool = false,
+     calls: ?tool_stream.Streamer = null,
+     recipient: ?recipient_reply.Reading = null, // a chat whose reply is messages to recipients (Muse Spark's)
+     collected: std.ArrayList(u32) = .empty,
+@@ -236,8 +237,9 @@ pub const Generation = struct {
+         }
+         // the answer only, so a call the reasoning mentions is not made
+         answer = try tool_lfm2.dsml(g.a, try tool_ernie.dsmlFor(g.srv, g.a, answer, g.tools, false), g.tools, false);
+-        const shown = if (g.calls != null) try reply_text.hideInto(g.a, &g.hidden, answer, false, true, reply_text.openersOf(g.srv.markers)) else answer;
+-        const vis = reply_text.heldBack(if (g.srv.info.capability(.reasoning)) reply_text.streamingVisible(shown) else shown, g.calls != null);
++        const hide = g.calls != null or g.suppress_tools;
++        const shown = if (hide) try reply_text.hideInto(g.a, &g.hidden, answer, false, true, reply_text.openersOf(g.srv.markers)) else answer;
++        const vis = reply_text.heldBack(if (g.srv.info.capability(.reasoning)) reply_text.streamingVisible(shown) else shown, hide);
+         const copied = @intFromPtr(vis.ptr) >= @intFromPtr(g.hidden.items.ptr) and @intFromPtr(vis.ptr) <= @intFromPtr(g.hidden.items.ptr) + g.hidden.items.len;
+         const delta = g.streamed.after(vis, !copied);
+         if (delta.len > 0) try g.streamed.set(g.a, vis, delta);
+@@ -264,7 +266,7 @@ pub const Generation = struct {
+ 
+     /// Logprob state when chunks carry their own entries: without tools, no call can claim streamed text.
+     fn liveRows(g: *Generation) ?*@import("logprob_parts.zig").Live {
+-        if (g.tools.len > 0) return null;
++        if (g.tools.len > 0 or g.suppress_tools) return null;
+         return if (g.lp) |*l| l else null;
+     }
+ 
+@@ -501,7 +503,7 @@ pub const Generation = struct {
+             const thought = g.streamed_reasoning.text.items;
+             if (reasoning) |r| if (std.mem.startsWith(u8, r, thought) and r.len > thought.len)
+                 try g.emit(sink, try deltaOf(a, "reasoning_content", r[thought.len..]));
+-            const shown = if (g.calls != null) try tool_stream.endProse(a, content, if (read) content else text, g.tools, reason, g.single) else content;
++            const shown = if (g.calls != null) try tool_stream.endProse(a, content, if (read) content else text, g.tools, reason, g.single) else if (g.suppress_tools) try reply_text.cutProse(a, content) else content;
+             const sent = g.streamed.text.items;
+             const rest = if (std.mem.startsWith(u8, shown, sent) and shown.len > sent.len) shown[sent.len..] else "";
+             if (rest.len > 0) try g.emit(sink, .{ .string = rest });
+diff --git a/zig/src/server/openai.zig b/zig/src/server/openai.zig
+index 5d420d73f..e5545cbbe 100644
+--- a/zig/src/server/openai.zig
++++ b/zig/src/server/openai.zig
+@@ -554,7 +554,7 @@ pub const Run = struct {
+ 
+     pub fn stream(r: *Run, gone: Gone, field: []const u8) void {
+         const a = r.a;
+-        const tools = r.plan.input.tools.len > 0;
++        const tools = r.plan.input.tools.len > 0 or r.plan.input.suppressesTools();
+         var cx: Cx = .{ .a = a };
+         // Context-window refusals stay streamed unless TF_CONTEXT_LENGTH_HTTP asks for 400; others keep their status.
+         var compaction: ?compact.Stamp = null;
+diff --git a/zig/src/server/openai_calls.zig b/zig/src/server/openai_calls.zig
+index fbb600189..b0441a11b 100644
+--- a/zig/src/server/openai_calls.zig
++++ b/zig/src/server/openai_calls.zig
+@@ -11,7 +11,20 @@ const Value = json.Value;
+ 
+ pub fn attach(r: anytype, reply: *chat.Reply) Allocator.Error!?[]Value {
+     const tools = r.plan.input.tools;
+-    if (tools.len == 0) return null;
++    if (tools.len == 0) {
++        if (r.plan.input.suppressesTools()) {
++            const s = try tool_parse.stripSuppressed(r.a, reply.content);
++            if (s.suppressed > 0 or s.incomplete > 0) {
++                reply.content = s.content;
++                log.line("warning: suppressed {d} tool envelopes under tool_choice \"none\" ({d} incomplete)", .{ s.suppressed, s.incomplete });
++                if (reply.runtime == .object) {
++                    if (s.suppressed > 0) try reply.runtime.object.put(r.a, "suppressed_tool_calls", try json.intValue(r.a, s.suppressed));
++                    if (s.incomplete > 0) try reply.runtime.object.put(r.a, "incomplete_tool_calls", try json.intValue(r.a, s.incomplete));
++                }
++            }
++        }
++        return null;
++    }
+     if (reply.native_tool_format) {
+         const found = reply.native_calls;
+         const calls = (if (r.turn != null) cortheon.clientCalls(found) else found) orelse return null;
+diff --git a/zig/src/server/stream_dsml_test.zig b/zig/src/server/stream_dsml_test.zig
+index 4d08a2d5e..2e5b59990 100644
+--- a/zig/src/server/stream_dsml_test.zig
++++ b/zig/src/server/stream_dsml_test.zig
+@@ -524,7 +524,7 @@ test "tool_choice none keeps tools in rendered prompt for prefix cache while for
+     try std.testing.expectEqual(@as(?u16, 200), none_whole.status);
+     try std.testing.expectEqual(@as(usize, 0), none_whole.calls);
+     try std.testing.expectEqualStrings("stop", none_whole.finish);
+-    try std.testing.expectEqualStrings(dsml_call, none_whole.content.items);
++    try std.testing.expectEqualStrings("", none_whole.content.items);
+     try std.testing.expectEqualSlices(u32, auto_prompt, none_prompt);
+     try std.testing.expectEqualStrings(auto_tools_json, none_tools_json);
+ 
+@@ -532,7 +532,7 @@ test "tool_choice none keeps tools in rendered prompt for prefix cache while for
+     try std.testing.expect(none_stream.opened and none_stream.status == null);
+     try std.testing.expectEqual(@as(usize, 0), none_stream.calls);
+     try std.testing.expectEqualStrings("stop", none_stream.finish);
+-    try std.testing.expectEqualStrings(dsml_call, none_stream.content.items);
++    try std.testing.expectEqualStrings("", none_stream.content.items);
+     try std.testing.expectEqualSlices(u32, auto_prompt, cap.last_prompt);
+ 
+     const empty_tools_body = "{\"model\":\"test-model\",\"max_tokens\":2000,\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"tools\":[],\"stream\":false}";
+@@ -574,3 +574,47 @@ test "tool_choice none keeps tools in rendered prompt for prefix cache while for
+     try std.testing.expect(cap.last_tools_json.len > 0);
+     try std.testing.expect(cap.last_prompt.len > 6);
+ }
++
++
++test "raw DSML is stripped under tool_choice none and on truncated unoffered invokes, preserving prose and code blocks (#296)" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const tool_parse = @import("tool_parse.zig");
++
++    // 1. tool_choice "none": prose + DSML envelope -> prose kept, DSML stripped on both whole & stream
++    const dsml = "<｜DSML｜function_calls><｜DSML｜invoke name=\"get_weather\"><｜DSML｜parameter name=\"city\" string=\"true\">Oslo</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>";
++    const mixed = "Here is the answer.\n" ++ dsml;
++    const none_req = weather_body ++ ",\"tool_choice\":\"none\",\"max_tokens\":2000";
++    var backend1: CallEngine = .{ .tokens = try TestText.encode(undefined, a, mixed, false), .batched = false };
++    const w1 = try sendWith(backend1.engine(), .chat, none_req ++ ",\"stream\":false}", .{});
++    const s1 = try sendWith(backend1.engine(), .chat, none_req ++ ",\"stream\":true}", .{});
++    try std.testing.expectEqual(@as(?u16, 200), w1.status);
++    try std.testing.expectEqualStrings("Here is the answer.", w1.content());
++    try std.testing.expectEqualStrings("Here is the answer.", std.mem.trimEnd(u8, s1.content(), " \t\r\n"));
++    try std.testing.expectEqual(@as(usize, 0), w1.calls + s1.calls);
++    try std.testing.expectEqualStrings("stop", @tagName(w1.finish.?));
++    try std.testing.expectEqualStrings("stop", @tagName(s1.finish.?));
++    try std.testing.expect(std.mem.indexOf(u8, s1.content(), "DSML") == null);
++
++    // 2. DSML inside a markdown code fence is preserved verbatim under tool_choice "none"
++    const fenced = "Example:\n```\n" ++ dsml ++ "\n```";
++    const s_fenced = try tool_parse.stripSuppressed(a, fenced);
++    try std.testing.expectEqual(@as(usize, 0), s_fenced.suppressed);
++    try std.testing.expectEqual(@as(usize, 0), s_fenced.incomplete);
++    try std.testing.expectEqualStrings(fenced, s_fenced.content);
++
++    // 3. Truncated DSML invoke under tool_choice "none" at max_tokens: stripped from content, counted as incomplete
++    const truncated = "Checking... <｜DSML｜function_calls><｜DSML｜invoke name=\"get_weather\"><｜DSML｜parameter name=\"city\" string=\"true\">partial";
++    const trunc_req = try std.fmt.allocPrint(a, "{s},\"tool_choice\":\"none\",\"max_tokens\":{d}", .{ weather_body, truncated.len });
++    var backend3: CallEngine = .{ .tokens = try TestText.encode(undefined, a, truncated, false), .batched = false };
++    const w3 = try sendWith(backend3.engine(), .chat, try std.mem.concat(a, u8, &.{ trunc_req, ",\"stream\":false}" }), .{});
++    const s3 = try sendWith(backend3.engine(), .chat, try std.mem.concat(a, u8, &.{ trunc_req, ",\"stream\":true}" }), .{});
++    try std.testing.expectEqual(@as(?u16, 200), w3.status);
++    try std.testing.expectEqualStrings("Checking...", w3.content());
++    try std.testing.expectEqualStrings("Checking...", std.mem.trimEnd(u8, s3.content(), " \t\r\n"));
++    try std.testing.expectEqual(@as(usize, 0), w3.calls + s3.calls);
++    try std.testing.expectEqualStrings("length", @tagName(w3.finish.?));
++    try std.testing.expectEqualStrings("length", @tagName(s3.finish.?));
++    try std.testing.expect(std.mem.indexOf(u8, s3.content(), "DSML") == null);
++}
+diff --git a/zig/src/server/tool_parse.zig b/zig/src/server/tool_parse.zig
+index 5468c3403..fbc1fdb1d 100644
+--- a/zig/src/server/tool_parse.zig
++++ b/zig/src/server/tool_parse.zig
+@@ -210,6 +210,43 @@ fn parseMode(a: Allocator, text: []const u8, tools: []const Value, max_calls: ?u
+     };
+ }
+ 
++pub const Suppressed = struct {
++    content: []const u8,
++    suppressed: usize = 0,
++    incomplete: usize = 0,
++};
++
++fn hasDsmlInvoke(text: []const u8) bool {
++    if (tool_dsml.openedBy(text) == null) return false;
++    return std.mem.indexOf(u8, text, "<｜DSML｜invoke") != null or
++        std.mem.indexOf(u8, text, "<｜DSML｜ invoke") != null;
++}
++
++/// Strips complete tool-call envelopes and truncated DSML invoke blocks under tool_choice "none" (#296).
++/// Code spans and bare non-invoke openers stay untouched as prose.
++pub fn stripSuppressed(a: Allocator, text: []const u8) Allocator.Error!Suppressed {
++    const envs = try envelopes(a, text);
++    if (envs.len == 0) return .{ .content = text };
++    var residue: std.ArrayList(u8) = .empty;
++    var cursor: usize = 0;
++    var suppressed: usize = 0;
++    var incomplete: usize = 0;
++    for (envs) |env| {
++        try residue.appendSlice(a, text[cursor..env.start]);
++        cursor = env.end;
++        if (env.complete) {
++            suppressed += 1;
++        } else if (hasDsmlInvoke(env.payload)) {
++            incomplete += 1;
++        } else {
++            try residue.appendSlice(a, text[env.start..env.end]);
++        }
++    }
++    try residue.appendSlice(a, text[cursor..]);
++    if (suppressed == 0 and incomplete == 0) return .{ .content = text };
++    return .{ .content = strip(residue.items), .suppressed = suppressed, .incomplete = incomplete };
++}
++
+ /// Keeps one unoffered name as the model wrote it: once, eight names at most, 64 UTF-8 bytes each.
+ fn keepName(a: Allocator, names: *std.ArrayList([]const u8), raw: []const u8) Allocator.Error!void {
+     var end = @min(raw.len, 64);
+-- 
+2.43.0
+

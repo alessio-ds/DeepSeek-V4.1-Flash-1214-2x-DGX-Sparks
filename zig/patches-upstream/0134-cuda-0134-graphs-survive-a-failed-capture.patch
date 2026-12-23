@@ -1,0 +1,288 @@
+From 40278937c56f032c65f3cbe5916869a1ba5c92c7 Mon Sep 17 00:00:00 2001
+From: hackenschere <118071223+hackenschere@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 21:53:17 +0100
+Subject: [PATCH] cuda: 0134 one failed graph capture no longer turns graphs
+ off for good
+
+Backport of TensorFold #11378 (merged). One failed capture freed every held
+graph and ran each later step eagerly until a restart. Held graphs now stay,
+new keys run eagerly for 64 steps before the next try, the pause doubles with
+each failure in a row, and eight in a row still turn graphs off.
+---
+ zig/src/cuda/graph_cache.zig                  | 60 ++++++-------
+ zig/src/cuda/graph_cache_retry_test.zig       | 88 +++++++++++++++++++
+ .../cuda/graph_instantiate_failure_test.zig   |  4 +-
+ zig/src/cuda/root.zig                         |  1 +
+ zig/src/families/deepseek_v41/batch_graph.zig |  2 +-
+ .../families/deepseek_v41/forward_graph.zig   |  2 +-
+ 6 files changed, 119 insertions(+), 38 deletions(-)
+ create mode 100644 zig/src/cuda/graph_cache_retry_test.zig
+
+diff --git a/zig/src/cuda/graph_cache.zig b/zig/src/cuda/graph_cache.zig
+index c24f3bfe..e338e422 100644
+--- a/zig/src/cuda/graph_cache.zig
++++ b/zig/src/cuda/graph_cache.zig
+@@ -72,6 +72,10 @@ pub const Settings = struct {
+ 
+ pub const Outcome = enum { replayed, captured, eager };
+ 
++/// Captures failed in a row that end graphs; until then a miss waits `retry_steps` << (failures - 1) steps.
++pub const give_up = 8;
++pub const retry_steps: u64 = 64;
++
+ /// Eager steps under the floor between two "still under" lines.
+ pub const report_every = 256;
+ 
+@@ -95,7 +99,9 @@ pub fn Cache(comptime Key: type) type {
+         cap: u32,
+         tick: u64 = 0,
+         fingerprint: ?u64 = null,
+-        failed: bool = false, // a capture failed on some rank: eager from here on
++        failed: bool = false, // a refresh or `give_up` captures in a row failed on some rank: eager from here on
++        failures: u32 = 0, // captures failed in a row; agreed, so every rank counts the same
++        retry_at: u64 = 0, // the tick a miss may capture at again; held graphs replay meanwhile
+         under: bool = false, // the last miss met no room on some rank
+         under_eager: u64 = 0, // eager steps since `under` began
+         slot: ?usize = null, // this cache's registry slot, claimed at its first step; null: every slot taken
+@@ -179,6 +185,20 @@ pub fn Cache(comptime Key: type) type {
+             return .eager;
+         }
+ 
++        /// A capture failed on some rank: held graphs stay and a later miss tries again, until `give_up` in a row.
++        fn captureFailed(c: *Self) void {
++            c.failures += 1;
++            if (c.failures >= give_up) {
++                c.failed = true;
++                c.dropAll();
++                if (!quiet) std.log.warn("graph cache {s}: {d} captures failed in a row: eager from here on", .{ c.name, c.failures });
++                return;
++            }
++            const pause = retry_steps << @intCast(c.failures - 1);
++            c.retry_at = c.tick + pause;
++            if (!quiet) std.log.warn("graph cache {s}: capture failed ({d} in a row): {d} graphs kept, new keys eager for {d} steps", .{ c.name, c.failures, c.entries.count(), pause });
++        }
++
+         /// One step: the key's graph, captured first on a miss; a new `fingerprint` (same step on all ranks) drops all.
+         pub fn run(c: *Self, key: Key, stream: Stream, fingerprint: u64, body: Body) !Outcome {
+             defer c.publish();
+@@ -205,6 +225,8 @@ pub fn Cache(comptime Key: type) type {
+                 c.stats.replayed += 1;
+                 return .replayed;
+             }
++            // a capture failed lately: eager without a vote, since ticks and failures match on every rank
++            if (c.tick < c.retry_at) return c.eager(stream, body);
+             // a miss: room on every rank (a host map that cannot grow is none), else shed a quarter and lower the cap
+             const reserved = if (c.entries.ensureUnusedCapacity(c.gpa, 1)) |_| true else |_| false;
+             const room_here = reserved and (if (c.room) |f| f() else true);
+@@ -231,17 +253,17 @@ pub fn Cache(comptime Key: type) type {
+             while (c.entries.count() >= c.cap) try c.evictOldest(stream);
+             const before = c.avail();
+             const exec = c.engine.capture(c.engine.ctx, stream, body) catch |err| blk: {
+-                // the only trace of why graphs went off (the step then runs eagerly, which may fail the same way)
++                // the only trace of why a capture failed (the step then runs eagerly, which may fail the same way)
+                 if (!quiet) std.log.warn("graph capture failed: {s} (key {any}, {d} graphs held)", .{ @errorName(err), key, c.entries.count() });
+                 break :blk null;
+             };
+             var owned = exec; // freed here until the map holds it, so a failed agreement cannot leak it
+             defer if (owned) |x| c.engine.free(c.engine.ctx, x);
+             if (!try c.agreed(exec != null)) {
+-                c.failed = true;
+-                c.dropAll();
++                c.captureFailed();
+                 return c.eager(stream, body);
+             }
++            c.failures = 0;
+             c.entries.putAssumeCapacityNoClobber(key, .{ .exec = exec.?, .used = c.tick });
+             owned = null;
+             try c.engine.launch(c.engine.ctx, exec.?, stream);
+@@ -397,36 +419,6 @@ test "graph cache: a new fingerprint drops every graph" {
+     try std.testing.expectEqual(@as(u32, 1), f.live);
+ }
+ 
+-const Peer = struct {
+-    theirs: []const bool, // the other rank's verdicts, in call order
+-    at: usize = 0,
+-    fn agree(p: *Peer) Agree {
+-        return .{ .ctx = p, .all = all };
+-    }
+-    fn all(ctx: *anyopaque, ok: bool) anyerror!bool {
+-        const p: *Peer = @ptrCast(@alignCast(ctx));
+-        const t = p.theirs[p.at];
+-        p.at += 1;
+-        return ok and t;
+-    }
+-};
+-
+-test "graph cache: a capture failing on another rank turns graphs off here too" {
+-    var f: Fake = .{};
+-    var r: Ran = .{};
+-    // per miss: room, then the capture's verdict; the peer's capture fails on the second key
+-    var peer: Peer = .{ .theirs = &.{ true, true, true, false } };
+-    var c = Cache(u32).init(std.testing.allocator, f.engine(), .{});
+-    c.agree = peer.agree();
+-    defer c.deinit();
+-    try std.testing.expectEqual(Outcome.captured, try c.run(1, no_stream, 7, r.body()));
+-    try std.testing.expectEqual(Outcome.eager, try c.run(2, no_stream, 7, r.body()));
+-    try std.testing.expect(c.failed);
+-    try std.testing.expectEqual(@as(u32, 0), f.live); // this rank's good graphs are freed as well
+-    try std.testing.expectEqual(Outcome.eager, try c.run(1, no_stream, 7, r.body()));
+-    try std.testing.expectEqual(@as(u32, 2), r.n);
+-}
+-
+ var room_flag = true;
+ fn roomFn() bool {
+     return room_flag;
+diff --git a/zig/src/cuda/graph_cache_retry_test.zig b/zig/src/cuda/graph_cache_retry_test.zig
+new file mode 100644
+index 00000000..9d7d1d8e
+--- /dev/null
++++ b/zig/src/cuda/graph_cache_retry_test.zig
+@@ -0,0 +1,88 @@
++//! A failed capture keeps the held graphs and is retried after a growing pause; captures failing in a row end graphs.
++
++const std = @import("std");
++const cache = @import("graph_cache.zig");
++const Stream = @import("stream.zig").Stream;
++const no_stream: Stream = .{ .d = undefined, .handle = null };
++const equal = std.testing.expectEqual;
++const Outcome = cache.Outcome;
++
++/// A fake engine and the other rank's verdict: either side's capture can be made to fail.
++const Fake = struct {
++    live: usize = 0,
++    eager: usize = 0,
++    votes: usize = 0,
++    fail_here: bool = false,
++    fail_there: bool = false,
++    capturing: bool = false, // the last vote was the room's, so the next one is the capture's
++    slot: u8 = 0,
++
++    fn start(f: *Fake) cache.Cache(u32) {
++        var c = cache.Cache(u32).init(std.testing.allocator, .{ .ctx = f, .capture = capture, .launch = launch, .free = free }, .{});
++        c.agree = .{ .ctx = f, .all = all };
++        return c;
++    }
++    fn of(p: *anyopaque) *Fake {
++        return @ptrCast(@alignCast(p));
++    }
++    fn capture(p: *anyopaque, _: Stream, _: cache.Body) !*anyopaque {
++        const f = of(p);
++        if (f.fail_here) return error.CaptureFailed;
++        f.live += 1;
++        return &f.slot;
++    }
++    fn launch(_: *anyopaque, _: *anyopaque, _: Stream) !void {}
++    fn free(p: *anyopaque, _: *anyopaque) void {
++        of(p).live -= 1;
++    }
++    fn all(p: *anyopaque, ok: bool) !bool {
++        const f = of(p);
++        f.votes += 1;
++        defer f.capturing = !f.capturing;
++        return ok and !(f.capturing and f.fail_there);
++    }
++    fn run(p: *anyopaque, _: Stream) !void {
++        of(p).eager += 1;
++    }
++    fn step(f: *Fake, c: *cache.Cache(u32), key: u32) !Outcome {
++        return c.run(key, no_stream, 7, .{ .ctx = f, .run = run });
++    }
++};
++
++test "graph cache retry: a capture failing on another rank keeps the held graphs and is tried again later" {
++    var f: Fake = .{};
++    var c = f.start();
++    defer c.deinit();
++    try equal(Outcome.captured, try f.step(&c, 1));
++    f.fail_there = true;
++    try equal(Outcome.eager, try f.step(&c, 2));
++    f.fail_there = false;
++    try equal(@as(usize, 1), f.live); // this rank's good graph of key 2 is freed, key 1's stays
++    const votes = f.votes;
++    try equal(Outcome.eager, try f.step(&c, 2)); // too soon: eager, no vote
++    while (c.tick + 1 < c.retry_at) try equal(Outcome.replayed, try f.step(&c, 1));
++    try equal(votes, f.votes);
++    try equal(Outcome.captured, try f.step(&c, 2));
++    try equal(Outcome.replayed, try f.step(&c, 2));
++    try equal(@as(u32, 0), c.failures);
++    try equal(@as(usize, 2), f.eager);
++}
++
++test "graph cache retry: the pause doubles with each failure in a row, then graphs go off and are freed" {
++    var f: Fake = .{};
++    var c = f.start();
++    defer c.deinit();
++    try equal(Outcome.captured, try f.step(&c, 1));
++    f.fail_here = true;
++    for (0..cache.give_up - 1) |k| {
++        try equal(Outcome.eager, try f.step(&c, 2));
++        try equal(c.tick + (cache.retry_steps << @intCast(k)), c.retry_at);
++        while (c.tick + 1 < c.retry_at) try equal(Outcome.replayed, try f.step(&c, 1));
++    }
++    try std.testing.expect(!c.failed);
++    try equal(Outcome.eager, try f.step(&c, 2));
++    try std.testing.expect(c.failed);
++    try equal(@as(usize, 0), f.live);
++    f.fail_here = false;
++    try equal(Outcome.eager, try f.step(&c, 1));
++}
+diff --git a/zig/src/cuda/graph_instantiate_failure_test.zig b/zig/src/cuda/graph_instantiate_failure_test.zig
+index 4bf23b28..aec411a8 100644
+--- a/zig/src/cuda/graph_instantiate_failure_test.zig
++++ b/zig/src/cuda/graph_instantiate_failure_test.zig
+@@ -38,7 +38,7 @@ const Fake = struct {
+     }
+ };
+ 
+-test "CUDA graph refusal: 800 destroys capture and runs eager once; later same and different shapes do not retry" {
++test "CUDA graph refusal: 800 destroys capture and runs eager once; later same and different shapes wait" {
+     Fake.captured = false;
+     Fake.attempts = 0;
+     Fake.graphs = 0;
+@@ -68,7 +68,7 @@ test "CUDA graph refusal: 800 destroys capture and runs eager once; later same a
+     try std.testing.expectEqual(@as(usize, 0), Fake.graphs);
+     try std.testing.expectEqual(@as(usize, 4), Fake.eager);
+     try std.testing.expectEqual(@as(usize, 2), Fake.votes);
+-    try std.testing.expect(!Fake.captured and cache.failed);
++    try std.testing.expect(!Fake.captured and !cache.failed and cache.failures == 1);
+     try std.testing.expect(health.healthy(&d, context));
+     try std.testing.expectEqual(@as(usize, 0), cache.count());
+ }
+diff --git a/zig/src/cuda/root.zig b/zig/src/cuda/root.zig
+index 2ebb66f3..d1d296ac 100644
+--- a/zig/src/cuda/root.zig
++++ b/zig/src/cuda/root.zig
+@@ -242,6 +242,7 @@ test {
+     _ = @import("graph_cache_ranks_test.zig");
+     _ = @import("graph_cache_shapes_test.zig");
+     _ = @import("graph_cache_refresh_test.zig");
++    _ = @import("graph_cache_retry_test.zig");
+     _ = @import("keyed_graph_test.zig");
+     _ = exl3.block.dense;
+     _ = exl3.block.experts;
+diff --git a/zig/src/families/deepseek_v41/batch_graph.zig b/zig/src/families/deepseek_v41/batch_graph.zig
+index a061bd32..cb83eb5d 100644
+--- a/zig/src/families/deepseek_v41/batch_graph.zig
++++ b/zig/src/families/deepseek_v41/batch_graph.zig
+@@ -182,7 +182,7 @@ pub const Graphs = struct {
+ 
+     pub fn deinit(g: *Graphs) void {
+         const cs = g.cache.stats;
+-        std.log.scoped(.dsv41).info("row graphs: {d} captured, {d} replayed, {d} eager, {d} keys held, {d} evicted, {d} dropped{s}", .{ cs.captured, cs.replayed, cs.eager, g.cache.count(), cs.evicted, cs.dropped, if (g.cache.failed) " (off after a failed capture)" else "" });
++        std.log.scoped(.dsv41).info("row graphs: {d} captured, {d} replayed, {d} eager, {d} keys held, {d} evicted, {d} dropped{s}", .{ cs.captured, cs.replayed, cs.eager, g.cache.count(), cs.evicted, cs.dropped, if (g.cache.failed) " (off after repeated failed captures)" else "" });
+         g.cache.deinit();
+         g.agreement.deinit();
+     }
+diff --git a/zig/src/families/deepseek_v41/forward_graph.zig b/zig/src/families/deepseek_v41/forward_graph.zig
+index 3dff7406..e32af016 100644
+--- a/zig/src/families/deepseek_v41/forward_graph.zig
++++ b/zig/src/families/deepseek_v41/forward_graph.zig
+@@ -211,7 +211,7 @@ pub const Graphed = struct {
+     }
+     pub fn deinitAfterDrain(g: *Graphed) void {
+         const cs = g.cache.stats;
+-        std.log.scoped(.dsv41).info("graphs: {d} captured, {d} replayed, {d} eager, {d} keys held, {d} evicted, {d} dropped{s}", .{ cs.captured, cs.replayed, cs.eager, g.cache.count(), cs.evicted, cs.dropped, if (g.cache.failed) " (off after a failed capture)" else "" });
++        std.log.scoped(.dsv41).info("graphs: {d} captured, {d} replayed, {d} eager, {d} keys held, {d} evicted, {d} dropped{s}", .{ cs.captured, cs.replayed, cs.eager, g.cache.count(), cs.evicted, cs.dropped, if (g.cache.failed) " (off after repeated failed captures)" else "" });
+         g.cache.deinit();
+         for (g.stages.items) |*st| st.deinit();
+         g.stages.deinit(g.gpa);

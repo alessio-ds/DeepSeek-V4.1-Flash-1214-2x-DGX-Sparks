@@ -1,0 +1,154 @@
+From b91ada87225214cdd1fbde2f3138580dccd1d858 Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 01:54:09 +0200
+Subject: [PATCH] 0119-sessions-0119-forget-damaged-and-slot-growth
+
+---
+ .../families/deepseek_v41/sessions_gpu.zig    |  5 +--
+ zig/src/sessions/pool.zig                     | 35 +++++++++++++++++--
+ zig/src/sessions/store.zig                    | 13 +++++++
+ zig/src/sessions/store_failure_test.zig       | 30 ++++++++++++++++
+ 4 files changed, 77 insertions(+), 6 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
+index cabd079cd..25d78d2e6 100644
+--- a/zig/src/families/deepseek_v41/sessions_gpu.zig
++++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
+@@ -531,10 +531,7 @@ pub const Sessions = struct {
+             s.hist[s.cur()].clearRetainingCapacity();
+             s.ds_valid[s.cur()] = 0;
+             // a cache miss from here: the entry out of RAM and its file deleted, on every rank alike
+-            if (s.store.index.has(id)) {
+-                if (s.store.entry(id).ram) try s.store.drop(id);
+-                if (s.store.entry(id).live) try s.store.forget(id);
+-            }
++            try s.store.forgetDamaged(id, want);
+             s.stats.damaged += 1;
+             if (!quiet) std.log.scoped(.dsv41).warn("sessions: slot {d}: the entry of {d} tokens did not come back; its prompt prefills from 0", .{ s.cur(), pos });
+             return false;
+diff --git a/zig/src/sessions/pool.zig b/zig/src/sessions/pool.zig
+index 85ee2c48c..2d43203e3 100644
+--- a/zig/src/sessions/pool.zig
++++ b/zig/src/sessions/pool.zig
+@@ -130,16 +130,19 @@ pub const Slot = struct {
+         const w = p.world;
+         var before: [max_world]u32 = undefined;
+         s.reservedSpan(&before);
++        var extra_over: u32 = 0;
+         if (s.quota) |q| if (need > q) {
+             // past the reservation: only pages nobody else reserved, residue by residue
+             var extra: [max_world]u32 = undefined;
+             span(@max(q, s.len), need, w, &extra);
+             for (0..w) |r| if (extra[r] > p.free[r].count() -| (p.reserved[r] - before[r])) return error.PoolExhausted;
+-            s.over += need - @max(q, s.len);
++            extra_over = need - @max(q, s.len);
+         };
+         var want: [max_world]u32 = undefined;
+         span(s.len, need, w, &want);
+-        for (0..w) |r| if (want[r] > p.free[r].count()) return error.PoolExhausted;
++        // this slot's own unmapped quota is free to it; other slots' reservations are not
++        for (0..w) |r| if (want[r] > p.free[r].count() -| (p.reserved[r] - before[r])) return error.PoolExhausted;
++        s.over += extra_over;
+         const lo = s.len;
+         for (lo..need) |k| {
+             const pg = p.takeAt(@intCast(k)) catch unreachable; // counted above
+@@ -475,6 +478,34 @@ test "residues, holders, quotas and the device tables" {
+     try std.testing.expectEqual(@as(u32, 0), c.pages[2] % 2);
+ }
+ 
++test "refused growth leaves overage unchanged and respects another slot's reservation" {
++    const gpa = std.testing.allocator;
++    var p = try Pool.init(gpa, .{ .families = &.{}, .page = 16 }, 32 * 16, 1, 0);
++    defer p.deinit();
++    const bulk = try p.newSlot(32 * 16);
++    const admitted = try p.newSlot(32 * 16);
++    const other = try p.newSlot(32 * 16);
++    try bulk.ensure(22 * 16); // 10 pages free
++    admitted.reserve(8);
++    // Past its quota the extra check passes but the full map does not: overage must stay unchanged.
++    try std.testing.expectError(error.PoolExhausted, admitted.ensure(14 * 16));
++    try std.testing.expectEqual(@as(u32, 0), admitted.len);
++    try std.testing.expectEqual(@as(u32, 0), admitted.over);
++    try std.testing.expectEqual(@as(?u32, 8), admitted.quota);
++    // Another slot's reservation is not available to this slot even inside its own quota.
++    other.reserve(4);
++    try std.testing.expectError(error.PoolExhausted, admitted.ensure(8 * 16));
++    try std.testing.expectEqual(@as(u32, 0), admitted.len);
++    try std.testing.expectEqual(@as(u32, 0), admitted.over);
++    // After the other reservation is gone, the admitted slot maps its quota from the free pages.
++    other.reserve(null);
++    try admitted.ensure(8 * 16);
++    try std.testing.expectEqual(@as(u32, 8), admitted.len);
++    try std.testing.expectEqual(@as(u32, 0), admitted.over);
++    _ = try admitted.releaseAll();
++    _ = try bulk.releaseAll();
++}
++
+ test "admission without a capacity still reserves prompt, reply and slack pages" {
+     var p = try Pool.init(std.testing.allocator, .{ .families = &.{}, .page = 64 }, 1024, 1, 0);
+     defer p.deinit();
+diff --git a/zig/src/sessions/store.zig b/zig/src/sessions/store.zig
+index 40004b88e..7434d7410 100644
+--- a/zig/src/sessions/store.zig
++++ b/zig/src/sessions/store.zig
+@@ -427,6 +427,19 @@ pub const Store = struct {
+         s.stats.drops += 1;
+     }
+ 
++    /// Removes this rank's copy of a failed restore's logical entry without touching an unrelated divergent id.
++    pub fn forgetDamaged(s: *Store, id: u32, want: ?@import("restore.zig").Want) !void {
++        var gone: ?u32 = null;
++        if (want) |w| {
++            if (s.index.has(id) and s.index.holds(id, w.pos, w.key)) gone = id else if (s.index.lookup(w.key)) |lid| {
++                if (s.index.holds(lid, w.pos, w.key)) gone = lid;
++            }
++        } else if (s.index.has(id) and s.index.get(id).live) gone = id;
++        const tid = gone orelse return;
++        if (s.index.get(tid).ram) try s.drop(tid);
++        if (s.index.get(tid).live) try s.forget(tid);
++    }
++
+     /// Lets go of a RAM entry: dropped when covered, parked if the tier takes it, else dropped; returns a started park.
+     pub fn evict(s: *Store, id: u32) !?*Job {
+         const e = s.index.get(id);
+diff --git a/zig/src/sessions/store_failure_test.zig b/zig/src/sessions/store_failure_test.zig
+index 673334413..9d4812d46 100644
+--- a/zig/src/sessions/store_failure_test.zig
++++ b/zig/src/sessions/store_failure_test.zig
+@@ -281,3 +281,33 @@ test "Ownership rollback: a restore or park the tier thread cannot queue leaves
+     try std.testing.expectEqual(@as(usize, 0), parks);
+     try std.testing.expect(!marked);
+ }
++
++test "failed restore cleanup follows entry identity and never drops an unrelated divergent id" {
++    const Want = @import("restore.zig").Want;
++    var pool = try pm.Pool.init(a, .{ .families = &fams, .page = 4 }, 64, 1, 0);
++    defer pool.deinit();
++    var bytes: Bytes = .{};
++    var s = try sm.Store.init(a, std.testing.io, &pool, bytes.store(), null, .{ .ram_bytes = 1 << 20 });
++    defer s.deinit();
++    const slot = try pool.newSlot(8);
++    defer _ = slot.releaseAll() catch {};
++    const ids_a = [_]i32{ 1, 2, 3, 4 };
++    const ids_b = [_]i32{ 5, 6, 7, 8 };
++    var ba: Bound = .{};
++    var bb: Bound = .{};
++    try slot.ensure(4);
++    const id_a = (try s.save(slot, ba.bounded(), &ids_a, 1, 0)).?;
++    _ = try slot.releaseAll();
++    try slot.ensure(4);
++    const id_b = (try s.save(slot, bb.bounded(), &ids_b, 1, 0)).?;
++    _ = try slot.releaseAll();
++    const hit_a = (try s.find(1, &[_]i32{ 1, 2, 3, 4, 9 })).?;
++    const hit_b = (try s.find(1, &[_]i32{ 5, 6, 7, 8, 9 })).?;
++    try std.testing.expect(id_a != id_b and hit_a.id == id_a and hit_b.id == id_b);
++    const want_a: Want = .{ .pos = hit_a.pos, .key = s.entry(hit_a.id).key };
++    try s.forgetDamaged(hit_b.id, want_a);
++    try std.testing.expect(!s.index.holds(hit_a.id, hit_a.pos, want_a.key));
++    try std.testing.expect(s.index.holds(hit_b.id, hit_b.pos, s.entry(hit_b.id).key));
++    try s.forgetDamaged(hit_b.id, want_a);
++    try std.testing.expect(s.entry(hit_b.id).live and s.entry(hit_b.id).ram);
++}
+-- 
+2.43.0
+

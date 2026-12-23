@@ -1,0 +1,391 @@
+From f46931cb8a1bf1dc8d923b68ae3cab714ffd350b Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 02:49:35 +0200
+Subject: [PATCH] 0123-server-0123-forced-tool-grammar-schema
+
+---
+ zig/src/server/grammar.zig                    |   7 +-
+ zig/src/server/schema_normalize.zig           | 189 ++++++++++++++++++
+ zig/src/server/tool_grammar.zig               |  13 +-
+ zig/src/server/tool_grammar_deepseek_test.zig |  16 ++
+ zig/src/server/tool_grammar_xgrammar_test.zig |  70 +++++++
+ 5 files changed, 292 insertions(+), 3 deletions(-)
+ create mode 100644 zig/src/server/schema_normalize.zig
+
+diff --git a/zig/src/server/grammar.zig b/zig/src/server/grammar.zig
+index a77a45c38..45a003023 100644
+--- a/zig/src/server/grammar.zig
++++ b/zig/src/server/grammar.zig
+@@ -6,6 +6,7 @@ const errors = @import("errors.zig");
+ const pyrepr = @import("pyrepr.zig");
+ const tool_specs = @import("tool_specs.zig");
+ const structural_tag = @import("structural_tag.zig");
++const schema_normalize = @import("schema_normalize.zig");
+ const Value = json.Value;
+ const Cx = errors.Cx;
+ 
+@@ -91,7 +92,7 @@ pub fn schemaValue(cx: *Cx, raw: Value, where: []const u8) errors.Refused!Value
+     };
+     if (value == .bool) value = if (value.bool) .{ .object = try json.newObject(cx.a) } else .null;
+     if (value != .object) return cx.fail(.request, "{s} must be a JSON schema object", .{where});
+-    return value;
++    return schema_normalize.normalizeSchema(cx.a, value);
+ }
+ 
+ fn text(cx: *Cx, v: Value, where: []const u8) errors.Refused![]const u8 {
+@@ -219,3 +220,7 @@ test "grammar and regex nesting is refused before compiler recursion" {
+     const regex_class = "[()\\\\(]{2}";
+     try checkNesting(&cx, .regex, regex_class, "regex");
+ }
++
++test {
++    _ = schema_normalize;
++}
+diff --git a/zig/src/server/schema_normalize.zig b/zig/src/server/schema_normalize.zig
+new file mode 100644
+index 000000000..e02ef60db
+--- /dev/null
++++ b/zig/src/server/schema_normalize.zig
+@@ -0,0 +1,189 @@
++//! JSON Schema normalization for xgrammar: unanchored pattern search and required-first property ordering.
++const std = @import("std");
++const json = @import("json");
++const Value = json.Value;
++const Allocator = std.mem.Allocator;
++
++/// Normalizes a JSON Schema for xgrammar: rewrites unanchored string `pattern` to search semantics
++/// and places `required` object properties before optional ones (preserving relative order).
++pub fn normalizeSchema(a: Allocator, value: Value) Allocator.Error!Value {
++    return normalizeNode(a, value, 0, false, false);
++}
++
++/// Like `normalizeSchema`, but for XML-style tool parameters (`deepseek_v4_1_xml`, `qwen_xml`, etc.):
++/// top-level string properties are emitted unquoted before `</...>`, so unanchored `pattern` search
++/// uses `[^<]*` instead of `.*` to prevent swallowing closing XML parameter tags.
++pub fn normalizeXmlToolSchema(a: Allocator, value: Value) Allocator.Error!Value {
++    return normalizeNode(a, value, 0, true, false);
++}
++
++fn normalizeNode(a: Allocator, value: Value, depth: usize, xml_root: bool, xml_str: bool) Allocator.Error!Value {
++    if (depth > 64) return value;
++    if (value == .array) {
++        const out = try a.alloc(Value, value.array.len);
++        for (value.array, out) |item, *dst| dst.* = try normalizeNode(a, item, depth + 1, false, false);
++        return .{ .array = out };
++    }
++    if (value != .object) return value;
++    const req = value.get("required");
++    const out = try json.newObject(a);
++    for (value.object.keys(), value.object.values()) |k, v| {
++        if (std.mem.eql(u8, k, "properties") and v == .object) {
++            try out.put(a, k, .{ .object = try normalizeProperties(a, v.object, req, depth + 1, xml_root and depth == 0) });
++        } else if (std.mem.eql(u8, k, "pattern") and v == .string) {
++            try out.put(a, k, .{ .string = try searchPatternWith(a, v.string, xml_str) });
++        } else if ((std.mem.eql(u8, k, "$defs") or std.mem.eql(u8, k, "definitions") or
++            std.mem.eql(u8, k, "patternProperties") or std.mem.eql(u8, k, "dependentSchemas")) and v == .object)
++        {
++            const map = try json.newObject(a);
++            for (v.object.keys(), v.object.values()) |dk, dv| try map.put(a, dk, try normalizeNode(a, dv, depth + 1, false, false));
++            try out.put(a, k, .{ .object = map });
++        } else if (std.mem.eql(u8, k, "items") or std.mem.eql(u8, k, "additionalProperties") or
++            std.mem.eql(u8, k, "additionalItems") or std.mem.eql(u8, k, "contains") or
++            std.mem.eql(u8, k, "propertyNames") or std.mem.eql(u8, k, "not") or
++            std.mem.eql(u8, k, "if") or std.mem.eql(u8, k, "then") or std.mem.eql(u8, k, "else") or
++            std.mem.eql(u8, k, "prefixItems") or std.mem.eql(u8, k, "anyOf") or
++            std.mem.eql(u8, k, "oneOf") or std.mem.eql(u8, k, "allOf"))
++        {
++            try out.put(a, k, try normalizeNode(a, v, depth + 1, false, false));
++        } else {
++            try out.put(a, k, v);
++        }
++    }
++    return .{ .object = out };
++}
++
++fn isRequired(req: ?Value, key: []const u8) bool {
++    const r = req orelse return false;
++    if (r != .array) return false;
++    for (r.array) |item| if (item == .string and std.mem.eql(u8, item.string, key)) return true;
++    return false;
++}
++
++fn normalizeProperties(a: Allocator, props: *json.Object, req: ?Value, depth: usize, xml_props: bool) Allocator.Error!*json.Object {
++    const out = try json.newObject(a);
++    // Required properties first (preserving relative order), then optional properties (preserving relative order).
++    for (props.keys(), props.values()) |k, v| {
++        if (isRequired(req, k)) try out.put(a, k, try normalizeNode(a, v, depth, false, xml_props));
++    }
++    for (props.keys(), props.values()) |k, v| {
++        if (!isRequired(req, k)) try out.put(a, k, try normalizeNode(a, v, depth, false, xml_props));
++    }
++    return out;
++}
++
++fn isUnescapedEndAnchor(b: []const u8) bool {
++    if (b.len == 0 or b[b.len - 1] != '$') return false;
++    var slashes: usize = 0;
++    var i = b.len - 1;
++    while (i > 0 and b[i - 1] == '\\') : (i -= 1) slashes += 1;
++    return (slashes % 2) == 0;
++}
++
++/// Converts a JSON Schema `pattern` (search semantics) into an xgrammar full-match regex.
++pub fn searchPattern(a: Allocator, pat: []const u8) Allocator.Error![]const u8 {
++    return searchPatternWith(a, pat, false);
++}
++
++pub fn searchPatternWith(a: Allocator, pat: []const u8, xml_str: bool) Allocator.Error![]const u8 {
++    const wild: []const u8 = if (xml_str) "[^<]*" else ".*";
++    if (pat.len == 0) return if (xml_str) "^[^<]*$" else "^.*$";
++    var branches: std.ArrayList([]const u8) = .empty;
++    var start: usize = 0;
++    var depth: usize = 0;
++    var in_class = false;
++    var escaped = false;
++    for (pat, 0..) |ch, i| {
++        if (escaped) {
++            escaped = false;
++            continue;
++        }
++        if (ch == '\\') {
++            escaped = true;
++            continue;
++        }
++        if (in_class) {
++            if (ch == ']') in_class = false;
++            continue;
++        }
++        if (ch == '[') {
++            in_class = true;
++        } else if (ch == '(') {
++            depth += 1;
++        } else if (ch == ')') {
++            depth -|= 1;
++        } else if (ch == '|' and depth == 0) {
++            try branches.append(a, pat[start..i]);
++            start = i + 1;
++        }
++    }
++    try branches.append(a, pat[start..]);
++    if (branches.items.len == 1 and pat[0] == '^' and isUnescapedEndAnchor(pat)) return pat;
++    var buf: std.ArrayList(u8) = .empty;
++    try buf.append(a, '^');
++    if (branches.items.len > 1) try buf.appendSlice(a, "(?:");
++    for (branches.items, 0..) |raw, idx| {
++        if (idx > 0) try buf.append(a, '|');
++        var b = raw;
++        const anchored_start = b.len > 0 and b[0] == '^';
++        if (anchored_start) b = b[1..];
++        const anchored_end = isUnescapedEndAnchor(b);
++        if (anchored_end) b = b[0 .. b.len - 1];
++        if (b.len == 0) {
++            if (!anchored_start or !anchored_end) try buf.appendSlice(a, wild);
++            continue;
++        }
++        if (!anchored_start) try buf.appendSlice(a, wild);
++        if (!anchored_start or !anchored_end) {
++            try buf.appendSlice(a, "(?:");
++            try buf.appendSlice(a, b);
++            try buf.append(a, ')');
++        } else {
++            try buf.appendSlice(a, b);
++        }
++        if (!anchored_end) try buf.appendSlice(a, wild);
++    }
++    if (branches.items.len > 1) try buf.append(a, ')');
++    try buf.append(a, '$');
++    return buf.items;
++}
++
++test "searchPattern rewrites unanchored JSON Schema patterns to full-match search and stays idempotent" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cases = [_]struct { in: []const u8, want: []const u8 }{
++        .{ .in = "\\S", .want = "^.*(?:\\S).*$" },
++        .{ .in = "^[a-z]+$", .want = "^[a-z]+$" },
++        .{ .in = "^foo", .want = "^(?:foo).*$" },
++        .{ .in = "bar$", .want = "^.*(?:bar)$" },
++        .{ .in = "^a|b$", .want = "^(?:(?:a).*|.*(?:b))$" },
++        .{ .in = "foo\\$", .want = "^.*(?:foo\\$).*$" },
++        .{ .in = "foo\\\\$", .want = "^.*(?:foo\\\\)$" },
++        .{ .in = "", .want = "^.*$" },
++    };
++    for (cases) |c| {
++        const once = try searchPattern(a, c.in);
++        try std.testing.expectEqualStrings(c.want, once);
++        const twice = try searchPattern(a, once);
++        try std.testing.expectEqualStrings(once, twice);
++    }
++}
++
++test "normalizeSchema puts required properties before optional ones and preserves property named pattern" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const raw = (try json.parse(a,
++        \\{"type":"object","properties":{"description":{"type":"string","pattern":"\\S"},"pattern":{"type":"string"},"id":{"type":"integer"}},"required":["id"]}
++    )).ok;
++    const norm = try normalizeSchema(a, raw);
++    const props = norm.get("properties").?.object;
++    const keys = props.keys();
++    try std.testing.expectEqual(@as(usize, 3), keys.len);
++    try std.testing.expectEqualStrings("id", keys[0]);
++    try std.testing.expectEqualStrings("description", keys[1]);
++    try std.testing.expectEqualStrings("pattern", keys[2]);
++    try std.testing.expectEqualStrings("^.*(?:\\S).*$", props.get("description").?.strField("pattern").?);
++    try std.testing.expectEqualStrings("string", props.get("pattern").?.strField("type").?);
++}
+diff --git a/zig/src/server/tool_grammar.zig b/zig/src/server/tool_grammar.zig
+index 8a368a401..9e4960279 100644
+--- a/zig/src/server/tool_grammar.zig
++++ b/zig/src/server/tool_grammar.zig
+@@ -9,6 +9,7 @@ const lfm2 = @import("tool_grammar_lfm2.zig");
+ const deepseek = @import("tool_grammar_deepseek.zig");
+ const inkling = @import("tool_grammar_inkling.zig");
+ const max_text = @import("grammar.zig").max_text;
++const schema_normalize = @import("schema_normalize.zig");
+ const Server = @import("server.zig").Server;
+ const Value = json.Value;
+ const Cx = errors.Cx;
+@@ -87,7 +88,7 @@ pub fn optionalStructure(srv: *Server, cx: *Cx, tools: []const Value, all: bool,
+ 
+ /// The template's rendering of an assistant turn that calls `probe`; empty when it renders no such turn.
+ fn probed(srv: *Server, cx: *Cx) errors.Refused![]const u8 {
+-    const probe_turn = (try json.parse(cx.a, "[{\"role\": \"user\", \"content\": \"x\"}, {\"role\": \"assistant\", \"content\": \"\", \"tool_calls\": [{\"id\": \"call_0\", \"type\": \"function\", \"function\": {\"name\": \"" ++ probe ++ "\", \"arguments\": {\"" ++ key ++ "\": \"v\"}}}]}]")).ok;
++    const probe_turn = (try json.parse(cx.a, "[{\"role\": \"user\", \"content\": \"x\"}, {\"role\": \"assistant\", \"content\": \"\", \"tool_calls\": [{\"id\": \"call_0\", \"type\": \"function\", \"function\": {\"name\": \"" ++ probe ++ "\", \"arguments\": \"{\\\"" ++ key ++ "\\\":\\\"v\\\"}\"}}]}]")).ok;
+     var scratch: Cx = .{ .a = cx.a };
+     return if (prompt.renderIds(srv, &scratch, probe_turn, &.{}, false, null, false)) |ids| try srv.text.decode(cx.a, ids) else |err| switch (err) {
+         error.OutOfMemory => return error.OutOfMemory,
+@@ -237,6 +238,10 @@ fn call(a: Allocator, s: Style, name: []const u8, schema: Value, constrained: bo
+             try whole.put(a, "type", .{ .string = "object" });
+             try whole.put(a, "properties", .{ .object = props });
+             try whole.put(a, "required", try list(a, &.{ .{ .string = "name" }, .{ .string = "arguments" } }));
++            if (schema == .object) {
++                if (schema.get("$defs")) |defs| try whole.put(a, "$defs", defs);
++                if (schema.get("definitions")) |defs| try whole.put(a, "definitions", defs);
++            }
+             break :blk try list(a, &.{ try constant(a, "<tool_call>"), ws, try arguments(a, .{ .object = whole }, "json"), ws, try constant(a, "</tool_call>") });
+         },
+         .minimax => try list(a, &.{
+@@ -269,7 +274,11 @@ fn anyObject(a: Allocator) Allocator.Error!Value {
+ }
+ 
+ pub fn arguments(a: Allocator, schema: Value, style_name: []const u8) Allocator.Error!Value {
+-    return node(a, "json_schema", &.{ .{ "json_schema", schema }, .{ "style", .{ .string = style_name } }, .{ "max_whitespace_cnt", try json.intValue(a, value_blanks) } });
++    const normalized = if (std.mem.eql(u8, style_name, "json"))
++        try schema_normalize.normalizeSchema(a, schema)
++    else
++        try schema_normalize.normalizeXmlToolSchema(a, schema);
++    return node(a, "json_schema", &.{ .{ "json_schema", normalized }, .{ "style", .{ .string = style_name } }, .{ "max_whitespace_cnt", try json.intValue(a, value_blanks) } });
+ }
+ 
+ pub fn constant(a: Allocator, text: []const u8) Allocator.Error!Value {
+diff --git a/zig/src/server/tool_grammar_deepseek_test.zig b/zig/src/server/tool_grammar_deepseek_test.zig
+index fdf2f6119..c34e0de90 100644
+--- a/zig/src/server/tool_grammar_deepseek_test.zig
++++ b/zig/src/server/tool_grammar_deepseek_test.zig
+@@ -100,3 +100,19 @@ test "required tools: DeepSeek grammar shaped single and parallel replies reach
+     const named = try parse.parse(a, "<｜DSML｜function_calls>" ++ now ++ "</｜DSML｜function_calls>", tools[1..], null);
+     try std.testing.expectEqual(@as(usize, 1), named.calls.?.len);
+ }
++
++
++test "required tools: native DeepSeek accepts stringified tool_grammar probe turn" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const ds_req = @import("deepseek_request.zig");
++    var cx: errors.Cx = .{ .a = a };
++    const probe_turn = try value(a,
++        \\[{"role":"user","content":"x"},{"role":"assistant","content":"","tool_calls":[{"id":"call_0","type":"function","function":{"name":"tfprobe_fn","arguments":"{\"tfprobe_k\":\"v\"}"}}]}]
++    );
++    for (probe_turn.array) |m| try ds_req.message(&cx, m);
++    var why: template.Problem = .{};
++    const rendered = try template.render(a, probe_turn, .{ .thinking = false, .add_generation_prompt = false }, &why);
++    try std.testing.expectEqual(grammar.Style.deepseek, grammar.style(rendered).?);
++}
+diff --git a/zig/src/server/tool_grammar_xgrammar_test.zig b/zig/src/server/tool_grammar_xgrammar_test.zig
+index 3fc915a20..e86389acb 100644
+--- a/zig/src/server/tool_grammar_xgrammar_test.zig
++++ b/zig/src/server/tool_grammar_xgrammar_test.zig
+@@ -253,6 +253,76 @@ test "grammar compile through xgrammar: 8,000 optional properties are refused at
+     try std.testing.expect(try l.admits(g, "{}"));
+ }
+ 
++
++test "forced tools through xgrammar: local $defs, unanchored pattern search, and optional-before-required properties" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const l = try Lib.open(a);
++    defer l.f.close(l.h);
++
++    // #303 + #304 + #305 combined: Pydantic-style $defs, unanchored \S pattern, optional description before required id
++    const pydantic_tools = (try json.parse(a,
++        \\[{"type":"function","function":{"name":"plan","parameters":{"type":"object","properties":{"conclusion":{"type":"string","pattern":"\\S"},"tag":{"type":"string","pattern":"^[a-z]+$"},"steps":{"type":"array","items":{"$ref":"#/$defs/PlanStep"}}},"required":["conclusion","steps"],"$defs":{"PlanStep":{"type":"object","properties":{"description":{"type":"string","pattern":"\\S"},"id":{"type":"integer"}},"required":["id"]}}}}}]
++    )).ok.array;
++
++    for ([_]tool_grammar.Style{ .deepseek, .json }) |st| {
++        const text = try tool_grammar.build(a, st, pydantic_tools, false);
++        var err: [512]u8 = @splat(0);
++        const g = l.f.compile(l.h, @backingInt(lanes.grammar.Kind.structural_tag), text.ptr, text.len, &err, err.len) orelse {
++            std.debug.print("compile pydantic {s}: {s}\n", .{ @tagName(st), std.mem.sliceTo(&err, 0) });
++            return error.Grammar;
++        };
++        defer l.f.free(g);
++        if (st == .deepseek) {
++            // Multi-character + multiline string for \S, required id before optional description, optional tag omitted
++            try std.testing.expect(try l.admits(g,
++                "<｜DSML｜function_calls><｜DSML｜invoke name=\"plan\">" ++
++                    "<｜DSML｜ parameter name=\"conclusion\" string=\"true\">Line 1\nLine 2</｜DSML｜ parameter>" ++
++                    "<｜DSML｜ parameter name=\"steps\" string=\"false\">[{\"id\":1,\"description\":\"first step\"},{\"id\":2}]</｜DSML｜ parameter>" ++
++                    "</｜DSML｜invoke></｜DSML｜function_calls>"
++            ));
++            // Optional tag anchored ^[a-z]+$ accepts lowercase, rejects digits
++            try std.testing.expect(try l.admits(g,
++                "<｜DSML｜function_calls><｜DSML｜invoke name=\"plan\">" ++
++                    "<｜DSML｜ parameter name=\"conclusion\" string=\"true\">ok</｜DSML｜ parameter>" ++
++                    "<｜DSML｜ parameter name=\"steps\" string=\"false\">[{\"id\":1}]</｜DSML｜ parameter>" ++
++                    "<｜DSML｜ parameter name=\"tag\" string=\"true\">alpha</｜DSML｜ parameter>" ++
++                    "</｜DSML｜invoke></｜DSML｜function_calls>"
++            ));
++            try std.testing.expect(!try l.admits(g,
++                "<｜DSML｜function_calls><｜DSML｜invoke name=\"plan\">" ++
++                    "<｜DSML｜ parameter name=\"conclusion\" string=\"true\">ok</｜DSML｜ parameter>" ++
++                    "<｜DSML｜ parameter name=\"steps\" string=\"false\">[{\"id\":1}]</｜DSML｜ parameter>" ++
++                    "<｜DSML｜ parameter name=\"tag\" string=\"true\">bad1</｜DSML｜ parameter>" ++
++                    "</｜DSML｜invoke></｜DSML｜function_calls>"
++            ));
++            // Whitespace-only conclusion violates \S
++            try std.testing.expect(!try l.admits(g,
++                "<｜DSML｜function_calls><｜DSML｜invoke name=\"plan\">" ++
++                    "<｜DSML｜ parameter name=\"conclusion\" string=\"true\">   </｜DSML｜ parameter>" ++
++                    "<｜DSML｜ parameter name=\"steps\" string=\"false\">[{\"id\":1}]</｜DSML｜ parameter>" ++
++                    "</｜DSML｜invoke></｜DSML｜function_calls>"
++            ));
++            // Missing required id in PlanStep is rejected
++            try std.testing.expect(!try l.admits(g,
++                "<｜DSML｜function_calls><｜DSML｜invoke name=\"plan\">" ++
++                    "<｜DSML｜ parameter name=\"conclusion\" string=\"true\">ok</｜DSML｜ parameter>" ++
++                    "<｜DSML｜ parameter name=\"steps\" string=\"false\">[{\"description\":\"no id\"}]</｜DSML｜ parameter>" ++
++                    "</｜DSML｜invoke></｜DSML｜function_calls>"
++            ));
++        } else {
++            // .json style hoists $defs to root and enforces the same normalized schema
++            try std.testing.expect(try l.admits(g,
++                "<tool_call>{\"name\":\"plan\",\"arguments\":{\"conclusion\":\"multi char\",\"steps\":[{\"id\":1,\"description\":\"step one\"}]}}</tool_call>"
++            ));
++            try std.testing.expect(!try l.admits(g,
++                "<tool_call>{\"name\":\"plan\",\"arguments\":{\"conclusion\":\"   \",\"steps\":[{\"id\":1}]}}</tool_call>"
++            ));
++        }
++    }
++}
++
+ test {
+     _ = @import("structural_tag_xgrammar_test.zig");
+ }
+-- 
+2.43.0
+

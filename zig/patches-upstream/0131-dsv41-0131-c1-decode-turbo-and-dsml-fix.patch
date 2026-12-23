@@ -1,0 +1,995 @@
+From 13b307ab9c60d25a9181596b512e225290ae7297 Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 01:54:29 +0200
+Subject: [PATCH] 0131-dsv41-0131-c1-decode-turbo-and-dsml-fix
+
+---
+ zig/kernels/cuda/deepseek_v41/router_gemv.cu  |  48 +++++--
+ .../cuda/deepseek_v41/router_narrow.cuh       | 131 ++++++++++--------
+ zig/kernels/cuda/deepseek_v41/sampling.cu     |  56 +++++---
+ zig/kernels/cuda/exl3_block/x3ld_epi.cu       |  66 +++++++--
+ zig/src/cuda/exl3_block_exl3.zig              |   6 +-
+ zig/src/families/deepseek_v41/block_moe.zig   |   9 +-
+ .../families/deepseek_v41/block_prefetch.zig  |   2 +
+ zig/src/families/deepseek_v41/block_wide.zig  |  26 +++-
+ .../deepseek_v41/catalog_geometry.zig         |   2 +-
+ zig/src/families/deepseek_v41/dspark_rows.zig |  10 +-
+ .../families/deepseek_v41/dspark_slots.zig    |   2 +-
+ .../deepseek_v41/dspark_slots_device.zig      |  11 +-
+ zig/src/families/deepseek_v41/kernels_ops.zig |  14 +-
+ .../families/deepseek_v41/kernels_shapes.zig  |  10 +-
+ .../deepseek_v41/sampling_kernels.zig         |   2 +-
+ zig/src/server/tool_dsml.zig                  |  62 ++++++++-
+ zig/src/server/tool_dsml_reply_test.zig       |  20 +++
+ zig/src/server/tool_dsml_stream.zig           |  25 +++-
+ 18 files changed, 363 insertions(+), 139 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/router_gemv.cu b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
+index 88f98cbc2..e1e1ee192 100644
+--- a/zig/kernels/cuda/deepseek_v41/router_gemv.cu
++++ b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
+@@ -20,7 +20,7 @@ constexpr int EPL = 16;             // experts a lane in the selection: E <= 512
+ constexpr int KMAX = 8;             // top-k at most
+ static_assert(NV % JC == 0, "whole chunks");
+ 
+-__device__ __forceinline__ uint4 ldg_stream(const uint16_t* p) { return tf_common::ld_nc(reinterpret_cast<const uint4*>(p)); }
++__device__ __forceinline__ uint4 ldg_stream(const uint16_t* p) { return tf_common::ld_nc_evict_first(reinterpret_cast<const uint4*>(p)); }
+ 
+ // 8 bf16 (k ascending: the low half of each word first) -> fp32, exactly
+ __device__ __forceinline__ void widen8(const uint4 v, float (&f)[8]) {
+@@ -103,7 +103,28 @@ __device__ __noinline__ void prune_pass(const Prune& P, int K, int kit, int prot
+     }
+ }
+ 
++__device__ __forceinline__ int atomic_add_release_gpu(int* p, int v) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
++    int old;
++    asm volatile("atom.release.gpu.global.add.s32 %0, [%1], %2;" : "=r"(old) : "l"(p), "r"(v) : "memory");
++    return old;
++#else
++    __threadfence();
++    return atomicAdd(p, v);
++#endif
++}
++
++__device__ __forceinline__ void fence_acq_gpu() {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
++    asm volatile("fence.acq_rel.gpu;" ::: "memory");
++#else
++    __threadfence();
++#endif
++}
++
+ // One row's selection by one warp (lane l holds experts l + 32 i).
++// PRE_S=true: lg already holds s = sqrt(softplus(logit)) computed in parallel across all CTAs.
++template <bool PRE_S = false>
+ __device__ __forceinline__ void select_row(const float* lg, const float* __restrict__ bias, int E, int K, int slots,
+                                            float scale, float eps, int kit, int* pick, float* wts, int* psh,
+                                            int lane, const Prune& P) {
+@@ -112,8 +133,9 @@ __device__ __forceinline__ void select_row(const float* lg, const float* __restr
+     for (int i = 0; i < EPL; ++i) {
+         const int e = lane + 32 * i;
+         if (e < E) {
+-            s[i] = __fsqrt_rn(softplus(__ldcg(lg + e)));
+-            ch[i] = __fadd_rn(s[i], bias[e]);
++            const float lv = __ldcg(lg + e);
++            s[i] = PRE_S ? lv : __fsqrt_rn(softplus(lv));
++            ch[i] = __fadd_rn(s[i], __ldg(bias + e));
+         } else {
+             s[i] = 0.0f;
+             ch[i] = -INFINITY;
+@@ -249,21 +271,20 @@ __device__ __forceinline__ void group_rows(const Args& a, const int* psh, int* s
+ }
+ 
+ // Fused tail: the row tile's last CTA selects its rows, groups them (GROUP), resets the counter; sh: TAIL_INTS ints
+-template <int NW, bool GROUP>
++template <int NW, bool GROUP, bool PRE_S = false>
+ __device__ __forceinline__ void tail(const Args& a, int r0, int nr, int tid, int* sh) {
+     __shared__ int last_sh;
+     int* psh = sh;
+     const int lane = tid & 31, warp = tid >> 5;
+-    __threadfence();                                 // this CTA's logits visible device-wide before its arrival
+-    __syncthreads();                                 // (also: every thread is past the main loop's shared memory)
+-    if (tid == 0) last_sh = atomicAdd(a.cnt + blockIdx.y, 1) == (int)gridDim.x - 1;
++    __syncthreads();                                 // every thread is past the main loop's shared memory
++    if (tid == 0) last_sh = atomic_add_release_gpu(a.cnt + blockIdx.y, 1) == (int)gridDim.x - 1;
+     __syncthreads();
+     if (!last_sh) return;
+-    __threadfence();
++    fence_acq_gpu();
+     for (int r = warp; r < nr; r += NW)
+-        select_row(a.lg + (size_t)(r0 + r) * a.E, a.bias, a.E, a.K, a.slots, a.scale, a.eps, a.kit,
+-                   a.pick + (size_t)(r0 + r) * a.slots, a.wts + (size_t)(r0 + r) * a.slots, psh + r * a.slots, lane,
+-                   a.prune);
++        select_row<PRE_S>(a.lg + (size_t)(r0 + r) * a.E, a.bias, a.E, a.K, a.slots, a.scale, a.eps, a.kit,
++                          a.pick + (size_t)(r0 + r) * a.slots, a.wts + (size_t)(r0 + r) * a.slots, psh + r * a.slots, lane,
++                          a.prune);
+     if (a.prune.on && lane == 0)                    // the rule, then the kit rounding (each lane 0: its own rows)
+         for (int r = warp; r < nr; r += NW) {
+             const int prot = (a.anchor_stride > 0 && ((r0 + r) % a.anchor_stride == 0)) ? 1 : 0;
+@@ -530,7 +551,10 @@ template __global__ void dsv41_rg::narrow_kernel<16, 1>(const dsv41_rg::Args);
+ template __global__ void dsv41_rg::narrow_kernel<16, 2>(const dsv41_rg::Args);
+ template __global__ void dsv41_rg::narrow_kernel<16, 4>(const dsv41_rg::Args);
+ template __global__ void dsv41_rg::narrow_kernel<16, 8>(const dsv41_rg::Args);
+-// 0064: Dedicated narrow-only RT=9/10/12 specializations (NW=2) eliminating dead-row slots at R=9..12.
++// 0064 + 0113: Dedicated narrow-only specializations eliminating dead-row slots at R=3,5,6,9,10,12.
++template __global__ void dsv41_rg::narrow_kernel<3, 4>(const dsv41_rg::Args);
++template __global__ void dsv41_rg::narrow_kernel<5, 8>(const dsv41_rg::Args);
++template __global__ void dsv41_rg::narrow_kernel<6, 8>(const dsv41_rg::Args);
+ template __global__ void dsv41_rg::narrow_kernel<9, 2>(const dsv41_rg::Args);
+ template __global__ void dsv41_rg::narrow_kernel<10, 2>(const dsv41_rg::Args);
+ template __global__ void dsv41_rg::narrow_kernel<12, 2>(const dsv41_rg::Args);
+diff --git a/zig/kernels/cuda/deepseek_v41/router_narrow.cuh b/zig/kernels/cuda/deepseek_v41/router_narrow.cuh
+index 2b38f41ed..c55c6cf8e 100644
+--- a/zig/kernels/cuda/deepseek_v41/router_narrow.cuh
++++ b/zig/kernels/cuda/deepseek_v41/router_narrow.cuh
+@@ -1,4 +1,4 @@
+-// router_gemv.cu's narrow_kernel and its cp.async helpers, inside namespace dsv41_rg
++// router_gemv.cu's narrow_kernel (0113: L2 evict_first register-ring + shx2 + parallel softplus), inside namespace dsv41_rg
+ #pragma once
+ // x through L1 (ld.global.nc), volatile so it stays in the step loop (a plain __ldg was hoisted, spilling registers)
+ __device__ __forceinline__ uint4 ldg_keep(const uint16_t* p) {
+@@ -7,90 +7,107 @@ __device__ __forceinline__ uint4 ldg_keep(const uint16_t* p) {
+     return v;
+ }
+ 
+-__device__ __forceinline__ void cp_async16(void* dst, const void* src) {
+-    const unsigned d = (unsigned)__cvta_generic_to_shared(dst);
+-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(d), "l"(src) : "memory");
+-}
+-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+-template <int N>
+-__device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory"); }
+-// n a constant once the step loop is unrolled: the switch folds to one wait_group
+-__device__ __forceinline__ void cp_wait_n(int n) {
+-    switch (n) {
+-#define DSV41_RG_W(k) case k: cp_wait<k>(); break;
+-    DSV41_RG_W(0) DSV41_RG_W(1) DSV41_RG_W(2) DSV41_RG_W(3) DSV41_RG_W(4) DSV41_RG_W(5) DSV41_RG_W(6) DSV41_RG_W(7)
+-    DSV41_RG_W(8) DSV41_RG_W(9) DSV41_RG_W(10) DSV41_RG_W(11) DSV41_RG_W(12) DSV41_RG_W(13) DSV41_RG_W(14)
+-    DSV41_RG_W(15) DSV41_RG_W(16) DSV41_RG_W(17) DSV41_RG_W(18) DSV41_RG_W(19)
+-#undef DSV41_RG_W
+-    default: cp_wait<0>(); break;
+-    }
+-}
+-
+-// Narrow kernel (TF_DSV41_RG_NARROW = NW, rows <= 16): gemv_kernel's chains and bits; gate via cp.async, x via L1
++// Narrow kernel (rows <= 16): bit-exact to gemv_kernel; streaming gate via L2::evict_first, no 20KB wsh SMEM bottleneck.
++// RT >= 4 && NW >= 4 stages x in double-buffered shared memory (shx2); smaller tiles stream x via L1 directly.
++// When a.select && a.group (fused decode MoE where a.lg is internal scratch), computes s=sqrt(softplus(v)) in parallel.
+ template <int RT, int NW>
+ __global__ void __launch_bounds__(NW * 32) narrow_kernel(const Args a) {
+-    constexpr int PD = NW <= 4 && RT <= 4 ? NV : NV / 2;   // gate vectors in flight a lane
+-    constexpr int XP = RT <= 4 ? 2 : 0;             // steps of x in flight (0: loaded at use, L1)
+-    constexpr int TS = (GROUP_INTS * 4 + NW * 512 - 1) / (NW * 512);   // slots the tail needs
+-    __shared__ __align__(16) uint4 wsh[NW][PD > TS ? PD : TS][32];
++    constexpr int T = NW * 32;
++    constexpr int PD = 4;
++    constexpr bool USE_SHX = (RT >= 4 && NW >= 4);
++    union Smem {
++        uint16_t xsh[USE_SHX ? 2 : 1][USE_SHX ? RT : 1][USE_SHX ? CK : 1];
++        int tail_sh[GROUP_INTS];
++    };
++    __shared__ __align__(16) Smem smem;
+     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+     const int r0 = blockIdx.y * RT;
+     const int nr = min(RT, a.R - r0);
+     const int e = blockIdx.x * NW + warp;
+     const bool live = e < a.E;
+     const uint16_t* wrow = a.w + (size_t)(live ? e : 0) * D + (size_t)lane * 8;
++    const uint64_t ev_pol = tf_common::ld_nc_evict_pol();
++
++    // Pre-warm a.bias[e] into L2 while streaming weights so the serial tail never stalls on cold bias DRAM reads.
++    float bias_warm = 0.0f;
++    if (a.select && lane == 0 && live) bias_warm = __ldg(a.bias + e);
+ 
+-    auto wload = [&](int j) {                       // a dead warp's slots are never read: committed empty
+-        if (live) cp_async16(&wsh[warp][j % PD][lane], wrow + (size_t)j * 256);
+-        cp_commit();
++    uint4 wr[PD];
++    auto wload = [&](int j, uint4& dst) {
++        if (live) dst = tf_common::ld_nc_evict(reinterpret_cast<const uint4*>(wrow + (size_t)j * 256), ev_pol);
++        else dst = make_uint4(0u, 0u, 0u, 0u);
+     };
+-    auto xload = [&](int j, uint4 (&dst)[RT]) {
+ #pragma unroll
+-        for (int r = 0; r < RT; ++r)
+-            dst[r] = (live && r < nr)
+-                ? ldg_keep(a.x + (size_t)(r0 + r) * a.xs + (size_t)(j * 32 + lane) * 8)
+-                : make_uint4(0u, 0u, 0u, 0u);
+-    };
++    for (int j = 0; j < PD; ++j) wload(j, wr[j]);
+ 
+-#pragma unroll
+-    for (int j = 0; j < PD; ++j) wload(j);
+-    uint4 xr[XP > 0 ? XP : 1][RT];
+-#pragma unroll
+-    for (int j = 0; j < XP; ++j) xload(j, xr[j]);
+     float acc[RT];
+ #pragma unroll
+     for (int r = 0; r < RT; ++r) acc[r] = 0.0f;
+ 
++    if constexpr (USE_SHX) {
++        constexpr int XU = RT * (CK / 8);
++        auto load_xchunk = [&](int c, int buf) {
++            for (int u = tid; u < XU; u += T) {
++                const int row = u >> 6, col8 = u & 63;
++                uint4 v = make_uint4(0u, 0u, 0u, 0u);
++                if (row < nr) v = __ldg(reinterpret_cast<const uint4*>(a.x + (size_t)(r0 + row) * a.xs + c * CK + col8 * 8));
++                *reinterpret_cast<uint4*>(&smem.xsh[buf][row][col8 * 8]) = v;
++            }
++        };
++        load_xchunk(0, 0);
++        __syncthreads();
++#pragma unroll
++        for (int c = 0; c < NC; ++c) {
++            if (c + 1 < NC) load_xchunk(c + 1, (c + 1) & 1);
++#pragma unroll
++            for (int jj = 0; jj < JC; ++jj) {
++                const int j = c * JC + jj;
++                float wf[8];
++                widen8(wr[j % PD], wf);
++                if (j + PD < NV) wload(j + PD, wr[j % PD]);
+ #pragma unroll
+-    for (int j = 0; j < NV; ++j) {
+-        // groups committed before step j: min(NV, PD + j); group j done = at most that - j - 1 pending
+-        cp_wait_n(min(NV - j - 1, PD - 1));
+-        float wf[8];
+-        widen8(wsh[warp][j % PD][lane], wf);
+-        uint4 xc[RT];
+-        if constexpr (XP == 0) {
+-            xload(j, xc);
+-        } else {
++                for (int r = 0; r < RT; ++r) {
++                    float xf[8];
++                    widen8(*reinterpret_cast<const uint4*>(&smem.xsh[c & 1][r][(jj * 32 + lane) * 8]), xf);
+ #pragma unroll
+-            for (int r = 0; r < RT; ++r) xc[r] = xr[j % XP][r];
+-            if (j + XP < NV) xload(j + XP, xr[j % XP]);
++                    for (int i = 0; i < 8; ++i) acc[r] = __fmaf_rn(xf[i], wf[i], acc[r]);
++                }
++            }
++            if (c + 1 < NC) __syncthreads();
+         }
++    } else {
+ #pragma unroll
+-        for (int r = 0; r < RT; ++r) {
+-            float xf[8];
+-            widen8(xc[r], xf);
++        for (int j = 0; j < NV; ++j) {
++            float wf[8];
++            widen8(wr[j % PD], wf);
++            if (j + PD < NV) wload(j + PD, wr[j % PD]);
+ #pragma unroll
+-            for (int i = 0; i < 8; ++i) acc[r] = __fmaf_rn(xf[i], wf[i], acc[r]);
++            for (int r = 0; r < RT; ++r) {
++                if (live && r < nr) {
++                    const uint4 xv = ldg_keep(a.x + (size_t)(r0 + r) * a.xs + (size_t)(j * 32 + lane) * 8);
++                    float xf[8];
++                    widen8(xv, xf);
++#pragma unroll
++                    for (int i = 0; i < 8; ++i) acc[r] = __fmaf_rn(xf[i], wf[i], acc[r]);
++                }
++            }
+         }
+-        if (j + PD < NV) wload(j + PD);             // the slot just read (its value is in wf: used above)
+     }
+ 
++    const bool pre_s = (a.select != 0 && a.group != 0);
+ #pragma unroll
+     for (int r = 0; r < RT; ++r) {
+         float v = acc[r];
+ #pragma unroll
+         for (int o = 16; o > 0; o >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, o));
+-        if (lane == r && r < nr && live) a.lg[(size_t)(r0 + r) * a.E + e] = v;
++        if (lane == r && r < nr && live) {
++            if (pre_s) v = __fsqrt_rn(softplus(v));
++            a.lg[(size_t)(r0 + r) * a.E + e] = v;
++        }
++    }
++    if (a.select) {
++        if (pre_s) tail<NW, true, true>(a, r0, nr, tid, smem.tail_sh);
++        else tail<NW, true, false>(a, r0, nr, tid, smem.tail_sh);
+     }
+-    if (a.select) tail<NW, true>(a, r0, nr, tid, reinterpret_cast<int*>(&wsh[0][0][0]));
++    (void)bias_warm;
+ }
+diff --git a/zig/kernels/cuda/deepseek_v41/sampling.cu b/zig/kernels/cuda/deepseek_v41/sampling.cu
+index 2ca2653ba..79527fa83 100644
+--- a/zig/kernels/cuda/deepseek_v41/sampling.cu
++++ b/zig/kernels/cuda/deepseek_v41/sampling.cu
+@@ -2608,7 +2608,7 @@ struct FullSlotParam {
+     double temp;             // effective draft temperature (target_temp * draft_temp_scale)
+     double top_p;            // effective draft top_p (<=0 or >=1 => unrestricted)
+     int sampled;
+-    int _pad;
++    int top_k;               // 0 => off; 1..64 => exact top_k applied inside nuc64_merge_v2 (0113)
+ };
+ static_assert(sizeof(FullSlotParam) == 32, "FullSlotParam ABI");
+ 
+@@ -3298,7 +3298,8 @@ dsv41_ds_nuc64_merge_v2(const dsv41_sampling_gpu::DsNucRecord* __restrict__ gath
+     }
+     __syncthreads();
+ 
+-    const bool do_nuc = (pr.sampled != 0 && pr.top_p > 0.0 && pr.top_p < 1.0 && W * DS_NUC_K <= 128);
++    const bool do_topk = (pr.top_k > 0 && pr.top_k <= DS_NUC_K);
++    const bool do_nuc = (pr.sampled != 0 && ((pr.top_p > 0.0 && pr.top_p < 1.0) || do_topk) && W * DS_NUC_K <= 128);
+     if (!do_nuc) {
+         if (tid == 0) {
+             const int tok = s_r0_h ? (int)(0xFFFFFFFFull - (s_r0_k & 0xFFFFFFFFull)) : 0;
+@@ -3404,24 +3405,45 @@ dsv41_ds_nuc64_merge_v2(const dsv41_sampling_gpu::DsNucRecord* __restrict__ gath
+         s_w[tid] = (tid < cert) ? exp(((double)gb_key_val(s_keys[tid]) - max_m) / tt) : 0.0;
+         __syncthreads();
+         if (tid == 0) {
+-            const double z = s_z;
++            int keep = -1;
+             double cum = 0.0;
+-            int below = 0;
+-            bool crossed = false;
+-            for (int j = 0; j < cert; ++j) {
+-                cum += s_w[j] / z;
+-                if (cum < pr.top_p) {
+-                    below++;
++            if (do_topk && cert >= 1) {
++                const int lim = pr.top_k < cert ? pr.top_k : cert;
++                if (pr.top_p > 0.0 && pr.top_p < 1.0) {
++                    double zk = 0.0;
++                    for (int j = 0; j < lim; ++j) zk += s_w[j];
++                    int below = 0;
++                    if (zk > 0.0) {
++                        for (int j = 0; j < lim; ++j) {
++                            cum += s_w[j] / zk;
++                            if (cum < pr.top_p) below++;
++                            else break;
++                        }
++                    }
++                    int kp = below + 1;
++                    if (kp > lim) kp = lim;
++                    keep = kp > 1 ? kp : 1;
+                 } else {
+-                    crossed = true;
+-                    break;
++                    keep = lim > 1 ? lim : 1;
++                }
++            } else {
++                const double z = s_z;
++                int below = 0;
++                bool crossed = false;
++                for (int j = 0; j < cert; ++j) {
++                    cum += s_w[j] / z;
++                    if (cum < pr.top_p) {
++                        below++;
++                    } else {
++                        crossed = true;
++                        break;
++                    }
++                }
++                if (crossed || s_cut == 0ull) {
++                    int kp = below + 1;
++                    if (kp > cert) kp = cert;
++                    keep = kp > 1 ? kp : 1;
+                 }
+-            }
+-            int keep = -1;
+-            if (crossed || s_cut == 0ull) {
+-                int kp = below + 1;
+-                if (kp > cert) kp = cert;
+-                keep = kp > 1 ? kp : 1;
+             }
+             s_cum = cum;
+             s_keep = keep;
+diff --git a/zig/kernels/cuda/exl3_block/x3ld_epi.cu b/zig/kernels/cuda/exl3_block/x3ld_epi.cu
+index aad6774a4..3143c392a 100644
+--- a/zig/kernels/cuda/exl3_block/x3ld_epi.cu
++++ b/zig/kernels/cuda/exl3_block/x3ld_epi.cu
+@@ -14,6 +14,36 @@ using tf_exl3_experts::fwht128;
+ using tf_exl3_experts::HAD_SCALE;
+ using tf_exl3_experts::store_out;
+ 
++__device__ __forceinline__ int atomic_add_release_gpu(int* p, int v) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
++    int old;
++    asm volatile("atom.release.gpu.global.add.s32 %0, [%1], %2;" : "=r"(old) : "l"(p), "r"(v) : "memory");
++    return old;
++#else
++    __threadfence();
++    return atomicAdd(p, v);
++#endif
++}
++
++__device__ __forceinline__ void fence_acq_gpu() {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
++    asm volatile("fence.acq_rel.gpu;" ::: "memory");
++#else
++    __threadfence();
++#endif
++}
++
++__device__ __forceinline__ void st_f4_evict_last(float* p, float4 v) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
++    uint64_t pol;
++    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(pol));
++    asm volatile("st.global.L2::cache_hint.v4.f32 [%0], {%1, %2, %3, %4}, %5;\n"
++                 :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w), "l"(pol) : "memory");
++#else
++    *reinterpret_cast<float4*>(p) = v;
++#endif
++}
++
+ // The epilogue operands (one struct by value; the unused ones 0).
+ struct Epi {
+     const int* pick;      // int32 [rows, slots]
+@@ -91,7 +121,10 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+                                          int SK, int maxm, int slots, const Epi& a) {
+     static_assert(NT == 8, "a CTA's columns are one 128-column Hadamard block");
+     // ---- ld_kernel<CB, NT, PD, LO, HI, 0>, verbatim but for the Z store in MODE 1 ----
+-    const int u = blockIdx.z;
++    // 0113: MODE 1 (down) swizzles (u, nb) so all experts for a column block finish together in L2 (~10x smaller a.y footprint).
++    const int u = (MODE == 1) ? blockIdx.x : blockIdx.z;
++    const int nb = (MODE == 1) ? blockIdx.z : blockIdx.x;
++    const int nb_cnt = (MODE == 1) ? gridDim.z : gridDim.x;
+     const int MT = (maxm + 15) / 16;
+     const int mtile = blockIdx.y % MT;
+     const int split = (blockIdx.y / MT) % SK;
+@@ -121,7 +154,7 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+     const int KT = K >> 4, NTILES = N >> 4;
+     const int per_split = KT / SK, per_warp = per_split / W;
+     const int kt0 = split * per_split + warp * per_warp;
+-    const int nt0 = blockIdx.x * NT;
++    const int nt0 = nb * NT;
+     uint32_t* stage = reinterpret_cast<uint32_t*>(&red[warp][0][0]);
+ 
+     float acc[NT][2][4];
+@@ -211,7 +244,7 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+         }
+     } else {
+         // ---- down_combine's per-slot part from the complete Z in shared memory (SK 1) ----
+-        const int n = blockIdx.x * 128 + 4 * lane;
++        const int n = nb * 128 + 4 * lane;
+         for (int row = warp; row < nr; row += W) {
+             const int p = rows_sh[row];
+             if (p < 0) continue;
+@@ -223,17 +256,20 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+                 float z = red[0][row][4 * lane + j];                 // ld_kernel's Z value
+ #pragma unroll
+                 for (int w = 1; w < W; ++w) z += red[w][row][4 * lane + j];
+-                float s = 0.f;                                       // down_combine: the splits from 0.f (SK 1)
+-                s += z;
+-                v[j] = s;
++                v[j] = z;
+             }
+             fwht128(v, lane);
+-#pragma unroll
+-            for (int j = 0; j < 4; ++j)
+-                a.y[(size_t)p * N + n + j] = v[j] * HAD_SCALE * __half2float(a.sv0[(size_t)ep * N + n + j]);
++            const uint2 sv = __ldg(reinterpret_cast<const uint2*>(a.sv0 + (size_t)ep * N + n));
++            const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
++            const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
++            float4 out4;
++            out4.x = v[0] * HAD_SCALE * __half2float(__low2half(s0));
++            out4.y = v[1] * HAD_SCALE * __half2float(__high2half(s0));
++            out4.z = v[2] * HAD_SCALE * __half2float(__low2half(s1));
++            out4.w = v[3] * HAD_SCALE * __half2float(__high2half(s1));
++            st_f4_evict_last(a.y + (size_t)p * N + n, out4);
+         }
+         // ---- a ticket per (row, block): the arrival of the row's last live slot combines it ----
+-        __threadfence();
+         __syncthreads();
+         if (threadIdx.x < nr) {
+             int last = 0;
+@@ -245,8 +281,8 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+                     const int eq = a.pick[r * slots + q];
+                     live += eq >= 0 && eq < a.E;
+                 }
+-                int* tk = a.ticket + (size_t)r * gridDim.x + blockIdx.x;
+-                last = atomicAdd(tk, 1) == live - 1;
++                int* tk = a.ticket + (size_t)r * nb_cnt + nb;
++                last = atomic_add_release_gpu(tk, 1) == live - 1;
+                 if (last) *tk = 0;
+             }
+             last_sh[threadIdx.x] = last;
+@@ -254,11 +290,11 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+         __syncthreads();
+         bool fenced = false;
+         OutT* out = reinterpret_cast<OutT*>(a.out);
+-        const int d = blockIdx.x * 128 + threadIdx.x;                // a column a thread
++        const int d = nb * 128 + threadIdx.x;                        // a column a thread
+         for (int i = 0; i < nr; ++i) {
+             if (!last_sh[i]) continue;                               // CTA-uniform
+             if (!fenced) {
+-                __threadfence();
++                fence_acq_gpu();
+                 fenced = true;
+             }
+             const int r = rows_sh[i] / slots;
+@@ -275,7 +311,7 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+                     const int q = ci >> 2, cl = ci & 3;
+                     const int eq = a.pick[r * slots + q];
+                     if (eq >= 0 && eq < a.E) {
+-                        const float* yp = a.y + ((size_t)r * slots + q) * N + blockIdx.x * 128 + cl * 32;
++                        const float* yp = a.y + ((size_t)r * slots + q) * N + nb * 128 + cl * 32;
+                         asm volatile("discard.global.L2 [%0], 128;" :: "l"(yp) : "memory");
+                     }
+                 }
+diff --git a/zig/src/cuda/exl3_block_exl3.zig b/zig/src/cuda/exl3_block_exl3.zig
+index 6f984011b..9defd8d20 100644
+--- a/zig/src/cuda/exl3_block_exl3.zig
++++ b/zig/src/cuda/exl3_block_exl3.zig
+@@ -358,7 +358,11 @@ pub const Ops = struct {
+         var a: cuda.Args = .{};
+         g.add(&a);
+         a.add(epi);
+-        try go(o.f.epi[@backingInt(kind)][c.pd][c.range], o.s, .{ g.N / 128, g.mats * g.SK * mt, g.nexp }, 128, 0, false, &a);
++        const grid: [3]usize = if (kind == .gu)
++            .{ g.N / 128, g.mats * g.SK * mt, g.nexp }
++        else
++            .{ g.nexp, g.mats * g.SK * mt, g.N / 128 };
++        try go(o.f.epi[@backingInt(kind)][c.pd][c.range], o.s, grid, 128, 0, false, &a);
+     }
+ 
+     /// x3pf (expert_prefill.grouped): the same Z, MTL member tiles a program.
+diff --git a/zig/src/families/deepseek_v41/block_moe.zig b/zig/src/families/deepseek_v41/block_moe.zig
+index aca6cb8fd..a37911450 100644
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -300,11 +300,12 @@ pub fn moe(e: *E, L: u32) !void {
+             .{ .i = 2 }, .{ .i = 8 }, .{ .i = 1 },  .{ .i = gu[0] }, .{ .i = gu[1] }, pick,        svh_g,       svh_u,
+             suh_d,       xd,          .{ .i = Et }, limit,           .{ .i = 1 },     ticket,
+         });
++        const dn_pd: i64 = @intCast(@import("sys").environment.read(u32, "TF_DSV41_X3LD_EPI_PD", 2) catch 2);
+         try e.ext("tf_dsv41_x3ld_epi_v1.down", &.{
+-            xd,          xd,          tp_d,         tp_d,            k2_d,            k2_d,        uids,        ucount,
+-            members,     z,           .{ .i = 1 },  .{ .i = I },     .{ .i = D },     .{ .i = P }, .{ .i = 1 }, .{ .i = slots },
+-            .{ .i = 2 }, .{ .i = 8 }, .{ .i = 1 },  .{ .i = dn[0] }, .{ .i = dn[1] }, pick,        svh_d,       y,
+-            cw,          out,         .{ .i = Et }, ticket,
++            xd,          xd,          tp_d,            tp_d,            k2_d,            k2_d,        uids,        ucount,
++            members,     z,           .{ .i = 1 },     .{ .i = I },     .{ .i = D },     .{ .i = P }, .{ .i = 1 }, .{ .i = slots },
++            .{ .i = 2 }, .{ .i = 8 }, .{ .i = dn_pd }, .{ .i = dn[0] }, .{ .i = dn[1] }, pick,        svh_d,       y,
++            cw,          out,         .{ .i = Et },    ticket,
+         });
+         return;
+     }
+diff --git a/zig/src/families/deepseek_v41/block_prefetch.zig b/zig/src/families/deepseek_v41/block_prefetch.zig
+index 5a550488a..aac694fcf 100644
+--- a/zig/src/families/deepseek_v41/block_prefetch.zig
++++ b/zig/src/families/deepseek_v41/block_prefetch.zig
+@@ -55,8 +55,10 @@ pub fn l2pfSources(e: *Emitter, L: u32, site: L2Site) ![]const L2Src {
+             const k2: u64 = try e.w.k2(sh);
+             const shared: u64 = @as(u64, @intCast(@divExact(D, 16) * @divExact(I, 16))) * 8 * k2 * 2;
+             const gate_bytes: u64 = @as(u64, ex.count) * @as(u64, @intCast(D)) * 2;
++            const bias_bytes: u64 = @as(u64, ex.count) * 4;
+             const tp_g = try e.fmt("s.L{d}.ex.tp_g", .{L});
+             const tp_u = try e.fmt("s.L{d}.ex.tp_u", .{L});
++            try out.append(e.a, .{ .kind = .weight, .name = try e.fmt("L{d}.moe.bias", .{L}), .bytes = bias_bytes });
+             try out.append(e.a, .{ .kind = .weight, .name = try e.fmt("L{d}.moe.gate", .{L}), .bytes = gate_bytes });
+             const kt: u64 = @intCast(@divExact(D, 16));
+             const f_budget = e.o.siteBudget(.f);
+diff --git a/zig/src/families/deepseek_v41/block_wide.zig b/zig/src/families/deepseek_v41/block_wide.zig
+index 8ba703c75..30f40d7b8 100644
+--- a/zig/src/families/deepseek_v41/block_wide.zig
++++ b/zig/src/families/deepseek_v41/block_wide.zig
+@@ -154,16 +154,28 @@ pub fn decode(e: *E, layer: ?u32, which: []const u8, mode: anytype, in_place: bo
+ /// router_gemv config at `n` rows: (row tile, warps, experts a warp); past 16 rows the prefill config.
+ pub fn routerCfg(n: i64) [3]i64 {
+     if (n > cuda_rows) return .{ 16, 8, 2 };
+-    if (n == 9) return .{ 9, 2, 0 };
+-    if (n == 10) return .{ 10, 2, 0 };
+-    if (n == 11 or n == 12) return .{ 12, 2, 0 };
+-    const t = std.math.ceilPowerOfTwo(u64, @intCast(n)) catch unreachable;
+-    return .{ @intCast(t), 2, 0 };
++    return switch (n) {
++        1 => .{ 1, 4, 0 },
++        2 => .{ 2, 4, 0 },
++        3 => .{ 3, 4, 0 },
++        4 => .{ 4, 8, 0 },
++        5 => .{ 5, 8, 0 },
++        6 => .{ 6, 8, 0 },
++        7, 8 => .{ 8, 8, 0 },
++        9 => .{ 9, 2, 0 },
++        10 => .{ 10, 2, 0 },
++        11, 12 => .{ 12, 2, 0 },
++        else => .{ 16, 2, 0 },
++    };
+ }
+ 
+ test "wide rows: router config as router_gemv.config / row_tile" {
+-    try std.testing.expectEqual([3]i64{ 1, 2, 0 }, routerCfg(1));
+-    try std.testing.expectEqual([3]i64{ 8, 2, 0 }, routerCfg(5));
++    try std.testing.expectEqual([3]i64{ 1, 4, 0 }, routerCfg(1));
++    try std.testing.expectEqual([3]i64{ 3, 4, 0 }, routerCfg(3));
++    try std.testing.expectEqual([3]i64{ 4, 8, 0 }, routerCfg(4));
++    try std.testing.expectEqual([3]i64{ 5, 8, 0 }, routerCfg(5));
++    try std.testing.expectEqual([3]i64{ 6, 8, 0 }, routerCfg(6));
++    try std.testing.expectEqual([3]i64{ 8, 8, 0 }, routerCfg(8));
+     try std.testing.expectEqual([3]i64{ 9, 2, 0 }, routerCfg(9));
+     try std.testing.expectEqual([3]i64{ 10, 2, 0 }, routerCfg(10));
+     try std.testing.expectEqual([3]i64{ 12, 2, 0 }, routerCfg(11));
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index d6f0de84f..657b9a379 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -23,7 +23,7 @@ pub fn operators(f: dk.ops.Functions) void {
+     for (f.mhc_pf, 0..) |fun, i| note(fun, o.mhc_pf.NT, o.mhc_pf.smem(o.mhc_pf.instances[i].fn32), 1);
+     for (f.gemv) |row| for (row, 0..) |fun, i| note(fun, o.rg.wide[i][0] * 32, 0, 1);
+     for (f.narrow) |row| for (row, 0..) |fun, i| note(fun, o.rg.narrow[i] * 32, 0, 1);
+-    for (f.narrow_extra) |fun| note(fun, 2 * 32, 0, 1);
++    for (f.narrow_extra, 0..) |fun, i| note(fun, o.rg.narrow_extra[i][1] * 32, 0, 1);
+     for (f.pfd, 0..) |width, ki| for (width) |row| for (row, 0..) |fun, i| if (fun) |value| {
+         note(value, o.pfd.threads(i), o.pfd.smem(i, o.pfd.k2s[ki]), 1);
+     };
+diff --git a/zig/src/families/deepseek_v41/dspark_rows.zig b/zig/src/families/deepseek_v41/dspark_rows.zig
+index e2ef4d148..d43487cca 100644
+--- a/zig/src/families/deepseek_v41/dspark_rows.zig
++++ b/zig/src/families/deepseek_v41/dspark_rows.zig
+@@ -189,7 +189,7 @@ pub fn proposeOf(msg: []const i64, valid: []const u64, out: []Member) ![]Member
+     return out[0..k];
+ }
+ 
+-pub const FullSlotMsg = struct { seed: u64, temp: f64, top_p: f64 = 1.0 };
++pub const FullSlotMsg = struct { seed: u64, temp: f64, top_p: f64 = 1.0, top_k: u32 = 0 };
+ 
+ pub fn proposeFullMsg(ms: []const Member, params: []const FullSlotMsg, at: usize, width: u32, emit_j: u32, compact: bool, buf: []i64) ![]const i64 {
+     if (ms.len == 0 or ms.len != params.len or 4 + 6 * ms.len > buf.len) return error.BadPlan;
+@@ -199,7 +199,7 @@ pub fn proposeFullMsg(ms: []const Member, params: []const FullSlotMsg, at: usize
+     buf[2] = @intCast(at);
+     buf[3] = @intCast((width & 0xFF) | ((ej & 0xFF) << 8) | (if (compact) @as(u32, 1 << 16) else 0));
+     for (ms, params, 0..) |m, p, i| {
+-        buf[4 + 6 * i] = m.slot;
++        buf[4 + 6 * i] = @as(i64, m.slot) | (@as(i64, p.top_k) << 16);
+         buf[5 + 6 * i] = m.anchor;
+         buf[6 + 6 * i] = @intCast(m.start);
+         buf[7 + 6 * i] = @bitCast(p.seed);
+@@ -220,10 +220,12 @@ pub fn proposeFullOf(msg: []const i64, valid: []const u64, ms_out: []Member, par
+     const emit_j: u32 = if (ej_raw > 0 and ej_raw <= width) ej_raw else width;
+     const compact: bool = ((packed_wj >> 16) & 1) != 0;
+     for (ms_out[0..k], params_out[0..k], 0..) |*m, *p, i| {
+-        const slot: u32 = @intCast(msg[4 + 6 * i]);
++        const raw_st: u64 = @bitCast(msg[4 + 6 * i]);
++        const slot: u32 = @intCast(raw_st & 0xFFFF);
++        const top_k: u32 = @intCast((raw_st >> 16) & 0xFFFF);
+         if (slot >= valid.len) return error.BadPlan;
+         m.* = .{ .slot = slot, .anchor = @intCast(msg[5 + 6 * i]), .start = @intCast(msg[6 + 6 * i]), .valid = valid[slot] };
+-        p.* = .{ .seed = @bitCast(msg[7 + 6 * i]), .temp = @bitCast(msg[8 + 6 * i]), .top_p = @bitCast(msg[9 + 6 * i]) };
++        p.* = .{ .seed = @bitCast(msg[7 + 6 * i]), .temp = @bitCast(msg[8 + 6 * i]), .top_p = @bitCast(msg[9 + 6 * i]), .top_k = top_k };
+     }
+     return .{ .ms = ms_out[0..k], .params = params_out[0..k], .at = at, .width = width, .emit_j = emit_j, .compact = compact };
+ }
+diff --git a/zig/src/families/deepseek_v41/dspark_slots.zig b/zig/src/families/deepseek_v41/dspark_slots.zig
+index 6af005bdc..6b83b7c3e 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots.zig
+@@ -681,7 +681,7 @@ pub const SlotPass = struct {
+                 var fms: [4]rows.FullSlotMsg = undefined;
+                 const got = try rows.proposeFullOf(msg, x.valid, &ms, &fms);
+                 var fp: [4]FullSlotParam = undefined;
+-                for (got.params, 0..) |p, i| fp[i] = .{ .seed = p.seed, .temp = p.temp, .top_p = p.top_p, .sampled = 1 };
++                for (got.params, 0..) |p, i| fp[i] = .{ .seed = p.seed, .temp = p.temp, .top_p = p.top_p, .sampled = 1, .top_k = @intCast(p.top_k) };
+                 try x.devGroupFull(got.ms, fp[0..got.ms.len], got.at, got.width, got.emit_j, got.compact);
+                 try x.dev.?.settle();
+                 return;
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_device.zig b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+index 170d40610..8ccca80c9 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+@@ -33,7 +33,7 @@ fn resolveTopP(sampled: bool, top_p: f64) f64 {
+ }
+ 
+ fn needsNucleus(p: @import("dsv41_kernels").sampling.Functions.FullSlotParam) bool {
+-    return p.sampled != 0 and p.top_p > 0.0 and p.top_p < 1.0;
++    return p.sampled != 0 and ((p.top_p > 0.0 and p.top_p < 1.0) or (p.top_k > 0 and p.top_k <= 64));
+ }
+ 
+ fn fullAlg(d: *const dsd.Dev, fparams: []const @import("dsv41_kernels").sampling.Functions.FullSlotParam) u8 {
+@@ -192,7 +192,7 @@ pub fn tryLaunch(x: *SlotPass) !void {
+                 use_full = false;
+                 break;
+             };
+-            if (!am.sampled or !(si.temperature > 0.0) or si.top_k != 0 or si.min_p > 0.0) {
++            if (!am.sampled or !(si.temperature > 0.0) or si.top_k > 64 or (si.top_k > 0 and !d.fullNucReady()) or si.min_p > 0.0) {
+                 use_full = false;
+                 break;
+             }
+@@ -201,6 +201,7 @@ pub fn tryLaunch(x: *SlotPass) !void {
+                 .temp = si.temperature * x.draft_temp_scale,
+                 .top_p = resolveTopP(true, si.top_p),
+                 .sampled = 1,
++                .top_k = @intCast(si.top_k),
+             };
+         }
+     }
+@@ -403,13 +404,13 @@ pub fn devLaunchRound(x: *SlotPass, asks: []const iface.Ask) !void {
+     if (use_full) {
+         for (x.order[0..asks.len], 0..) |i, j| {
+             const a = asks[i];
+-            if (!a.params.sampled or !(a.params.temperature > 0.0) or a.params.top_k != 0 or a.params.min_p > 0.0) {
++            if (!a.params.sampled or !(a.params.temperature > 0.0) or a.params.top_k > 64 or (a.params.top_k > 0 and !d.fullNucReady()) or a.params.min_p > 0.0) {
+                 use_full = false;
+                 break;
+             }
+             const eff_p = resolveTopP(true, a.params.top_p);
+-            fp[j] = .{ .seed = a.params.seed, .temp = a.params.temperature, .top_p = eff_p, .sampled = 1 };
+-            fmsg[j] = .{ .seed = a.params.seed, .temp = a.params.temperature, .top_p = eff_p };
++            fp[j] = .{ .seed = a.params.seed, .temp = a.params.temperature, .top_p = eff_p, .sampled = 1, .top_k = @intCast(a.params.top_k) };
++            fmsg[j] = .{ .seed = a.params.seed, .temp = a.params.temperature, .top_p = eff_p, .top_k = a.params.top_k };
+         }
+     }
+     b.full = use_full;
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index ce749a031..c5ec81067 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -34,7 +34,7 @@ pub const Functions = struct {
+     mhc_pf: [mhc_pf.instances.len]cuda.Function,
+     gemv: [rg.rts.len][rg.wide.len]cuda.Function,
+     narrow: [rg.rts.len][rg.narrow.len]cuda.Function,
+-    narrow_extra: [rg.narrow_extra_rts.len]cuda.Function,
++    narrow_extra: [rg.narrow_extra.len]cuda.Function,
+     /// 0112 (TF_DSV41_PF_ROUTER_TC): select top-K from cuBLASLt fp32 logits; null in older fatbins
+     router_select_logits: ?cuda.Function = null,
+     pf_router_tc: bool = false,
+@@ -121,8 +121,8 @@ pub const Functions = struct {
+             inline for (rg.wide, 0..) |c, j| f.gemv[i][j] = try m_rg.function(rg.gemvSymbol(rt, c[0], c[1]));
+             inline for (rg.narrow, 0..) |nw, j| f.narrow[i][j] = try m_rg.function(rg.narrowSymbol(rt, nw));
+         }
+-        inline for (rg.narrow_extra_rts, 0..) |rt, i| {
+-            f.narrow_extra[i] = try m_rg.function(rg.narrowSymbol(rt, 2));
++        inline for (rg.narrow_extra, 0..) |p, i| {
++            f.narrow_extra[i] = try m_rg.function(rg.narrowSymbol(p[0], p[1]));
+         }
+         f.router_select_logits = m_rg.function("tf_dsv41_router_select_logits") catch null;
+         f.pf_router_tc = false;
+@@ -602,9 +602,11 @@ pub const Ops = struct {
+         var args: cuda.Args = .{};
+         args.add(a);
+         if (ew == 0) {
+-            if (nw == 2) if (std.mem.indexOfScalar(u32, &rg.narrow_extra_rts, rt)) |ei| {
+-                return o.go(o.f.narrow_extra[ei], .{ (E + nw - 1) / nw, (R + rt - 1) / rt, 1 }, nw * 32, 0, null, &args);
+-            };
++            for (rg.narrow_extra, 0..) |p, ei| {
++                if (p[0] == rt and p[1] == nw) {
++                    return o.go(o.f.narrow_extra[ei], .{ (E + nw - 1) / nw, (R + rt - 1) / rt, 1 }, nw * 32, 0, null, &args);
++                }
++            }
+             const ri = std.mem.indexOfScalar(u32, &rg.rts, rt).?;
+             const ni = std.mem.indexOfScalar(u32, &rg.narrow, nw).?;
+             return o.go(o.f.narrow[ri][ni], .{ (E + nw - 1) / nw, (R + rt - 1) / rt, 1 }, nw * 32, 0, null, &args);
+diff --git a/zig/src/families/deepseek_v41/kernels_shapes.zig b/zig/src/families/deepseek_v41/kernels_shapes.zig
+index e2e9d7317..e15fd72c7 100644
+--- a/zig/src/families/deepseek_v41/kernels_shapes.zig
++++ b/zig/src/families/deepseek_v41/kernels_shapes.zig
+@@ -281,7 +281,7 @@ pub const rg = struct {
+     pub const KMAX = 8;
+     pub const GE_MAX = 512;
+     pub const rts = [_]u32{ 1, 2, 4, 8, 16 };
+-    pub const narrow_extra_rts = [_]u32{ 9, 10, 12 };
++    pub const narrow_extra = [_][2]u32{ .{ 3, 4 }, .{ 5, 8 }, .{ 6, 8 }, .{ 9, 2 }, .{ 10, 2 }, .{ 12, 2 } };
+     pub const wide = [_][2]u32{ .{ 8, 1 }, .{ 4, 1 }, .{ 8, 2 }, .{ 4, 2 } };
+     pub const narrow = [_]u32{ 1, 2, 4, 8 };
+ 
+@@ -345,8 +345,12 @@ pub const rg = struct {
+         if (a.select != 0 and cnt_len < (R + rt - 1) / rt) return error.Shape;
+         const is_wide = (nw == 4 or nw == 8) and (ew == 1 or ew == 2);
+         const is_narrow = ew == 0 and (nw == 1 or nw == 2 or nw == 4 or nw == 8);
+-        const rt_ok = (std.mem.indexOfScalar(u32, &rts, rt) != null and (is_wide or is_narrow)) or
+-            (ew == 0 and nw == 2 and std.mem.indexOfScalar(u32, &narrow_extra_rts, rt) != null);
++        const extra_ok = blk: {
++            if (ew != 0) break :blk false;
++            for (narrow_extra) |p| if (p[0] == rt and p[1] == nw) break :blk true;
++            break :blk false;
++        };
++        const rt_ok = (std.mem.indexOfScalar(u32, &rts, rt) != null and (is_wide or is_narrow)) or extra_ok;
+         if (!rt_ok) return error.Unsupported;
+         if (a.group != 0 and (a.select == 0 or !is_narrow or R > rt or a.GE < 1 or a.GE > GE_MAX)) return error.Shape;
+     }
+diff --git a/zig/src/families/deepseek_v41/sampling_kernels.zig b/zig/src/families/deepseek_v41/sampling_kernels.zig
+index 2cd2844c4..af2266d84 100644
+--- a/zig/src/families/deepseek_v41/sampling_kernels.zig
++++ b/zig/src/families/deepseek_v41/sampling_kernels.zig
+@@ -59,7 +59,7 @@ pub const Functions = struct {
+         temp: f64 = 1.0,
+         top_p: f64 = 1.0,
+         sampled: i32 = 0,
+-        _pad: i32 = 0,
++        top_k: i32 = 0,
+     };
+ 
+     pub const EmcFns = struct {
+diff --git a/zig/src/server/tool_dsml.zig b/zig/src/server/tool_dsml.zig
+index 087174f65..951c48cb8 100644
+--- a/zig/src/server/tool_dsml.zig
++++ b/zig/src/server/tool_dsml.zig
+@@ -226,6 +226,36 @@ fn skipSpace(text: []const u8, from: usize) usize {
+     return i;
+ }
+ 
++pub const Aborted = union(enum) { no, wait, skip: usize };
++
++fn abortedParamEndOpen(text: []const u8, i: usize, param_open: []const u8) Aborted {
++    if (param_open.len < 3) return .no;
++    const prefix = param_open[0 .. param_open.len - 2]; // strips trailing `="`
++    const rest = text[i..];
++    if (!std.mem.startsWith(u8, rest, prefix)) return .no;
++    if (std.mem.startsWith(u8, rest, param_open)) return .no;
++    const after = prefix.len;
++    if (after >= rest.len) return .wait;
++    if (rest[after] == '=' or rest[after] == '"') return .no;
++    const lim = @min(rest.len, after + 64);
++    for (rest[after..lim], after..) |c, off| {
++        if (c == '>') return .{ .skip = i + off + 1 };
++        if (c == '=' or c == '"' or c == '\n' or c == '\r') return .no;
++    }
++    return if (rest.len < after + 64) .wait else .no;
++}
++
++/// Detects a self-aborted orphan parameter opener like `<｜DSML｜ parameter name<|/dev/null>` (no `="`).
++pub fn abortedParamEnd(text: []const u8, i: usize, sp: *const Spelling, locked: ?[]const u8) Aborted {
++    if (locked) |open| return abortedParamEndOpen(text, i, open);
++    switch (abortedParamEndOpen(text, i, sp.param_open)) {
++        .no => {},
++        else => |r| return r,
++    }
++    if (sp.alt_param_open) |alt| return abortedParamEndOpen(text, i, alt);
++    return .no;
++}
++
+ const ParamPair = struct { open: []const u8, close: []const u8 };
+ 
+ fn matchParamOpen(rest: []const u8, sp: *const Spelling, chosen: *?ParamPair) enum { matched, part, no } {
+@@ -270,18 +300,32 @@ fn scanBlock(text: []const u8, after_open: usize, sp: *const Spelling) ScanResul
+             if (text[q + 1] != '>') return .malformed;
+             pos = q + 2;
+             invokes_seen += 1;
++            var skipped_orphan = false;
++            var params_seen: usize = 0;
+             while (true) {
+                 pos = skipSpace(text, pos);
+                 if (pos >= text.len) return .incomplete;
+                 const prest = text[pos..];
+                 if (std.mem.startsWith(u8, prest, sp.invoke_close)) {
++                    if (skipped_orphan and params_seen == 0) return .malformed;
+                     pos += sp.invoke_close.len;
+                     break;
+                 }
+                 switch (matchParamOpen(prest, sp, &chosen)) {
+-                    .matched => {},
++                    .matched => params_seen += 1,
+                     .part => return .incomplete,
+-                    .no => return if (std.mem.startsWith(u8, sp.invoke_close, prest)) .incomplete else .malformed,
++                    .no => {
++                        const locked = if (chosen) |cp| cp.open else null;
++                        switch (abortedParamEnd(text, pos, sp, locked)) {
++                            .skip => |next| {
++                                skipped_orphan = true;
++                                pos = next;
++                                continue;
++                            },
++                            .wait => return .incomplete,
++                            .no => return if (std.mem.startsWith(u8, sp.invoke_close, prest)) .incomplete else .malformed,
++                        }
++                    },
+                 }
+                 const pair = chosen.?;
+                 const ns = pos + pair.open.len;
+@@ -376,15 +420,27 @@ pub fn calls(a: Allocator, block: []const u8, sp: *const Spelling) Error![]Call
+         const invoke_name = reply_text.pyStrip(block[name_start..q]);
+         pos = q + 2;
+         const arguments = try json.newObject(a);
++        var skipped_orphan = false;
+         while (true) {
+             pos = skipSpace(block, pos);
+             if (pos >= block.len) return error.Invalid;
+             const rest = block[pos..];
+             if (std.mem.startsWith(u8, rest, sp.invoke_close)) {
++                if (skipped_orphan and arguments.count() == 0) return error.Invalid;
+                 pos += sp.invoke_close.len;
+                 break;
+             }
+-            if (matchParamOpen(rest, sp, &chosen) != .matched) return error.Invalid;
++            if (matchParamOpen(rest, sp, &chosen) != .matched) {
++                const locked = if (chosen) |cp| cp.open else null;
++                switch (abortedParamEnd(block, pos, sp, locked)) {
++                    .skip => |next| {
++                        skipped_orphan = true;
++                        pos = next;
++                        continue;
++                    },
++                    else => return error.Invalid,
++                }
++            }
+             const pair = chosen.?;
+             const ns = pos + pair.open.len;
+             const nq = std.mem.indexOfScalarPos(u8, block, ns, '"') orelse return error.Invalid;
+diff --git a/zig/src/server/tool_dsml_reply_test.zig b/zig/src/server/tool_dsml_reply_test.zig
+index 4a998bd55..d579eac5a 100644
+--- a/zig/src/server/tool_dsml_reply_test.zig
++++ b/zig/src/server/tool_dsml_reply_test.zig
+@@ -345,3 +345,23 @@ test "DSML string argument containing nested DSML markup and malformed opener pa
+     try std.testing.expectEqual(@as(usize, 0), seen_m[0].calls);
+     try std.testing.expectEqualStrings("stop", seen_m[0].finish);
+ }
++
++test "DSML recovers invoke when aborted orphan parameter opener precedes valid parameters (0121)" {
++    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const body = try chatBody(a, t.tools_text, ",\"max_tokens\":2000");
++    const sp = &spellings[1];
++    const orphan = "<\u{ff5c}DSML\u{ff5c} parameter name<|/dev/null> ";
++    const inv = try std.mem.concat(a, u8, &.{
++        sp.invoke_open, "lookup\">", orphan,
++        sp.param_open, "q\" string=\"true\">ok", sp.param_close,
++        sp.invoke_close,
++    });
++    const seen = try both(a, try t.block(a, sp, &.{inv}), body, false);
++    try std.testing.expectEqual(@as(usize, 1), seen[0].calls);
++    try std.testing.expectEqualStrings("{\"q\":\"ok\"}", seen[0].args);
++    try std.testing.expectEqualStrings("tool_calls", seen[0].finish);
++    try std.testing.expectEqualStrings("{\"q\":\"ok\"}", seen[1].args);
++    try std.testing.expectEqualStrings("tool_calls", seen[1].finish);
++}
+diff --git a/zig/src/server/tool_dsml_stream.zig b/zig/src/server/tool_dsml_stream.zig
+index b02046b10..07d71d49f 100644
+--- a/zig/src/server/tool_dsml_stream.zig
++++ b/zig/src/server/tool_dsml_stream.zig
+@@ -39,6 +39,7 @@ pub const Dsml = struct {
+     flushed: bool = false, // true once deltas from this block were already flushed on an earlier chunk
+     index_start: i64 = -1,
+     streamed_start: bool = false,
++    skipped_orphan: bool = false,
+ };
+ 
+ /// The reply's ``text`` so far: the deltas the open DSML block adds, and what the Streamer should do next.
+@@ -105,6 +106,7 @@ fn name(s: anytype, text: []const u8, out: *std.ArrayList(Value)) Allocator.Erro
+     try s.begin(d.name, out);
+     d.sent += 1;
+     d.at = at + 2;
++    d.skipped_orphan = false;
+     d.stage = .params;
+     return .more;
+ }
+@@ -115,6 +117,7 @@ fn params(s: anytype, text: []const u8, out: *std.ArrayList(Value)) Allocator.Er
+     const i = word(text, &d.at) orelse return .wait;
+     const close = tagAt(text, i, d.sp.invoke_close);
+     if (close == .whole) {
++        if (d.skipped_orphan and !s.args_open) return .rejected;
+         try send(s, out, if (s.args_open) "}" else "{}");
+         d.at = i + d.sp.invoke_close.len;
+         d.stage = .invokes;
+@@ -128,7 +131,16 @@ fn params(s: anytype, text: []const u8, out: *std.ArrayList(Value)) Allocator.Er
+             d.stage = .key;
+             return .more;
+         }
+-        return if (param == .part or close == .part) .wait else .rejected;
++        if (param == .part or close == .part) return .wait;
++        switch (tool_dsml.abortedParamEnd(text, i, d.sp, p_open)) {
++            .skip => |next| {
++                d.skipped_orphan = true;
++                d.at = next;
++                return .more;
++            },
++            .wait => return .wait,
++            .no => return .rejected,
++        }
+     }
+     const primary = tagAt(text, i, d.sp.param_open);
+     if (primary == .whole) {
+@@ -151,7 +163,16 @@ fn params(s: anytype, text: []const u8, out: *std.ArrayList(Value)) Allocator.Er
+         }
+         if (alt == .part) return .wait;
+     }
+-    return if (primary == .part or close == .part) .wait else .rejected;
++    if (primary == .part or close == .part) return .wait;
++    switch (tool_dsml.abortedParamEnd(text, i, d.sp, null)) {
++        .skip => |next| {
++            d.skipped_orphan = true;
++            d.at = next;
++            return .more;
++        },
++        .wait => return .wait,
++        .no => return .rejected,
++    }
+ }
+ 
+ /// A parameter's key: the bytes to the first quote, then its ``string`` flag; its JSON key goes out.
+-- 
+2.43.0
+

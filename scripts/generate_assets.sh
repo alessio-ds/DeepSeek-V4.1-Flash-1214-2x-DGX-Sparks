@@ -79,13 +79,21 @@ dsv41_engine_env AOT_ENV
 ENV_FLAGS=()
 for kv in "${AOT_ENV[@]}"; do ENV_FLAGS+=(-e "$kv"); done
 
+# Both ranks at once: each enumeration is about one CPU core for several minutes and under 100 MB of memory.
+NEEDS_PIDS=()
+trap 'kill "${NEEDS_PIDS[@]}" 2>/dev/null || true' EXIT
 for r in 0 1; do
   log "Enumerating Triton AOT needs for rank $r (CONTEXT=$CONTEXT, POOL_TOKENS=$POOL_TOKENS, SLOTS=$PARALLEL, DRAFTS=$DRAFTS)"
-  docker run --rm --network none --user "$(id -u):$(id -g)" \
+  docker run --rm --init --network none --user "$(id -u):$(id -g)" \
     "${ENV_FLAGS[@]}" -e "TF_TP_RANK=$r" \
     -v "$ASSETS_DIR:/assets" \
-    "$IMAGE" tf-dsv41-assets aot-needs /assets/sigs.json "/assets/needs-r${r}.json"
+    "$IMAGE" tf-dsv41-assets aot-needs /assets/sigs.json "/assets/needs-r${r}.json" &
+  NEEDS_PIDS+=($!)
+done
+for r in 0 1; do wait "${NEEDS_PIDS[$r]}" || die "Enumerating the AOT needs of rank $r failed"; done
+NEEDS_PIDS=()
 
+for r in 0 1; do
   log "Compiling missing sm_121 Triton AOT cubins for rank $r"
   docker run --rm --network none --gpus all --user "$(id -u):$(id -g)" \
     -e HOME=/tmp -e TRITON_CACHE_DIR=/tmp/triton-cache \

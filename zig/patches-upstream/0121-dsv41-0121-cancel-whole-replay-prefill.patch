@@ -1,0 +1,194 @@
+From 530dd582525e4009cb77f52277026ff373c19e56 Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 01:54:10 +0200
+Subject: [PATCH] 0121-dsv41-0121-cancel-whole-replay-prefill
+
+---
+ zig/src/families/deepseek_v41/draft/iface.zig |  8 +-
+ zig/src/families/deepseek_v41/draft/lanes.zig |  2 +-
+ .../families/deepseek_v41/draft_host_test.zig |  1 +
+ zig/src/families/deepseek_v41/target.zig      | 19 ++++-
+ .../families/deepseek_v41/whole_prefill.zig   | 77 +++++++++++++++++++
+ 5 files changed, 101 insertions(+), 6 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/whole_prefill.zig
+
+diff --git a/zig/src/families/deepseek_v41/draft/iface.zig b/zig/src/families/deepseek_v41/draft/iface.zig
+index 3eb1d42f3..0f7da87da 100644
+--- a/zig/src/families/deepseek_v41/draft/iface.zig
++++ b/zig/src/families/deepseek_v41/draft/iface.zig
+@@ -33,8 +33,12 @@ pub const Segment = struct {
+ /// A slot's last rows' taps (bf16 [rows, 3 x hidden] at `address`); `map`: tree window row -> taps row (branches.zig).
+ pub const Taps = struct { address: u64, rows: u32, stride: u32, map: ?[]const u32 = null };
+ 
+-/// A request's prompt cut hints (lanes Stream `message_starts`, `shared_prefixes`), in prompt rows.
+-pub const Marks = struct { starts: []const u32 = &.{}, shared: []const u32 = &.{} };
++/// Per-request prompt boundaries and the host's cancellation check, borrowed for this pass only.
++pub const Marks = struct {
++    starts: []const u32 = &.{},
++    shared: []const u32 = &.{},
++    cancel: ?lanes.stream.CancelCheck = null,
++};
+ 
+ pub const Target = struct {
+     ptr: *anyopaque,
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index 83b4aba4e..0bbe5ad93 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -201,8 +201,8 @@ pub const Lanes = struct {
+         x.target.admit(slot, s.max_new);
+         if (s.images.len > 0) try x.target.setImages(slot, s.images);
+         try x.target.setKey(slot, s.key);
+-        try x.target.setMarks(slot, .{ .starts = s.message_starts, .shared = s.shared_prefixes });
+         try x.target.firstMask(slot, try first_mask.take(x, st, s));
++        try x.target.setMarks(slot, .{ .starts = s.message_starts, .shared = s.shared_prefixes, .cancel = s.cancel_check });
+         st.first = if (s.logprobs) |k| try x.target.scoredPrompt(slot, ids, s.sampling, ids.len, k, &st.first_row, false) else try x.target.prefill(slot, ids, s.sampling, ids.len);
+         s.cached = @intCast(x.target.resumedRows(slot));
+         if (x.target.lastMiss(slot)) |m| s.cache_why = iface.Target.missWhy(m);
+diff --git a/zig/src/families/deepseek_v41/draft_host_test.zig b/zig/src/families/deepseek_v41/draft_host_test.zig
+index d38479adf..d0ba56dfc 100644
+--- a/zig/src/families/deepseek_v41/draft_host_test.zig
++++ b/zig/src/families/deepseek_v41/draft_host_test.zig
+@@ -11,4 +11,5 @@ test {
+ 
+ test {
+     _ = @import("draft/review_release_test.zig");
++    _ = @import("whole_prefill.zig");
+ }
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index ac9df0268..ae4583873 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -228,8 +228,22 @@ pub const GpuTarget = struct {
+         return if (finish_) finish(p, slot, ids, sampling, draw) else prefill(p, slot, ids, sampling, draw);
+     }
+ 
++    // Only the leader sees the client. Stop between complete Forward operations, never while a
++    // follower is still expecting more rows of the same op_prefill. A poll is not a session cut.
++    fn prefillRange(t: *GpuTarget, ids: []const u32, cancel: ?lanes.stream.CancelCheck) !void {
++        const st = pf.state(t.f);
++        if (cancel == null or st.mode != .replay) return t.f.prefill(ids);
++        const rows: usize = if (st.k4) pf.K4.rows else @intCast(t.f.opts.prefill_rows);
++        var pass = @import("whole_prefill.zig").Pass.init(ids, rows, t.f.opts.pf_tbo, cancel.?);
++        while (try pass.next()) |part| {
++            if (part.ahead.len > 0) try t.f.prefillAhead(part.ahead);
++            try t.f.prefill(part.ids);
++        }
++    }
++
+     fn prefill(p: *anyopaque, slot: u32, ids: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!u32 {
+         const t = self_(p);
++        const hints = t.takeMarks(slot);
+         const bits = t.takeFirst(slot);
+         if (!available(p, slot)) return error.SlotUnavailable;
+         if (t.rows) |b| try b.beginPrefill(slot) else if (slot != 0) return error.Slots;
+@@ -252,7 +266,6 @@ pub const GpuTarget = struct {
+         errdefer if (t.sessions != null) t.abandon(slot);
+         const imgs = t.takeImages(slot);
+         const prompt_key = t.takeKey(slot);
+-        const hints = t.takeMarks(slot);
+         var vid_ids_owned: ?[]u32 = null;
+         defer if (vid_ids_owned) |b| t.f.gpa.free(b);
+         var vrows: ?@import("vision_cuda.zig").Rows = null;
+@@ -324,13 +337,13 @@ pub const GpuTarget = struct {
+             for (moved_cuts) |s_at| {
+                 const cut: usize = @intCast(s_at);
+                 if (cut < from or cut > at + sp.prefill) return error.BadMark;
+-                try t.f.prefill(eff_ids[from..cut]);
++                try t.prefillRange(eff_ids[from..cut], hints.cancel);
+                 // full mode: the piece's last rows to the drafter first, so the snapshot's drafter rings hold them
+                 if (pf.state(t.f).mode == .full) try t.handTaps(slot);
+                 _ = try t.sessions.?.savePrompt();
+                 from = cut;
+             }
+-            try t.f.prefill(eff_ids[from .. at + sp.prefill]);
++            try t.prefillRange(eff_ids[from .. at + sp.prefill], hints.cancel);
+             const marked = moved_cuts.len - @intFromBool(planned.saved_final);
+             t.marks_saved += marked;
+             if (!quiet and marked > 0) std.log.scoped(.dsv41).info("sessions: slot {d} prompt {d} resumed {d}, snapshots at {any} ({d} marks so far)", .{ slot, eff_ids.len, at, moved_cuts, t.marks_saved });
+diff --git a/zig/src/families/deepseek_v41/whole_prefill.zig b/zig/src/families/deepseek_v41/whole_prefill.zig
+new file mode 100644
+index 000000000..7f0a7805e
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/whole_prefill.zig
+@@ -0,0 +1,77 @@
++//! Whole-prompt replay: keep the existing snapshot boundaries, but give the leader a chance to
++//! stop dispatching work between them. The pieces planner owns its own cancellation points.
++const std = @import("std");
++const CancelCheck = @import("lanes").stream.CancelCheck;
++
++pub const Pass = struct {
++    rest: []const u32,
++    rows: usize,
++    group: usize,
++    cancel: CancelCheck,
++
++    pub fn init(ids: []const u32, rows: usize, tbo: bool, cancel: CancelCheck) Pass {
++        return .{ .rest = ids, .rows = rows, .group = if (tbo) 2 * rows else rows, .cancel = cancel };
++    }
++
++    const Part = struct { ids: []const u32, ahead: []const u32 };
++
++    pub fn next(p: *Pass) error{Cancelled}!?Part {
++        // Check even after the last dispatch: a cancelled cut must not start a snapshot or replay.
++        if (p.cancel.check(p.cancel.ptr)) return error.Cancelled;
++        if (p.rest.len == 0) return null;
++        const ids = p.rest[0..@min(p.group, p.rest.len)];
++        p.rest = p.rest[ids.len..];
++        return .{ .ids = ids, .ahead = p.rest[0..@min(p.rows, p.rest.len)] };
++    }
++};
++
++const Stop = struct {
++    requested: bool = false,
++
++    fn check(ptr: *anyopaque) bool {
++        const stop: *Stop = @ptrCast(@alignCast(ptr));
++        return stop.requested;
++    }
++
++    fn hook(s: *Stop) CancelCheck {
++        return .{ .ptr = s, .check = check };
++    }
++};
++
++test "whole prefill: cancel before dispatch, between groups and before a snapshot" {
++    const t = std.testing;
++    const ids: [9000]u32 = @splat(7);
++    for ([_]bool{ false, true }) |tbo| {
++        const width: usize = if (tbo) 8192 else 4096;
++        for ([_]usize{ 0, width, ids.len }) |stop_at| {
++            var stop: Stop = .{};
++            var pass = Pass.init(&ids, 4096, tbo, stop.hook());
++            var done: usize = 0;
++            while (done < stop_at) done += (try pass.next()).?.ids.len;
++            try t.expectEqual(stop_at, done);
++            stop.requested = true;
++            try t.expectError(error.Cancelled, pass.next());
++        }
++    }
++}
++
++test "whole prefill: a resumed range across image rows retains absolute vision indices and stops at the cache cut" {
++    const t = std.testing;
++    const vp = @import("kv").vision_pieces;
++    const text: [10001]u32 = @splat(42);
++    const images = [_]struct { at: u32, tokens: u32 }{.{ .at = 5000, .tokens = 1500 }};
++    const ids = try vp.modelIds(t.allocator, &text, &images);
++    defer t.allocator.free(ids);
++    const cut = 9984;
++    for ([_]bool{ false, true }) |tbo| {
++        var stop: Stop = .{};
++        var at: usize = 1024;
++        var pass = Pass.init(ids[at..cut], 2048, tbo, stop.hook());
++        while (try pass.next()) |part| {
++            try t.expectEqualSlices(u32, ids[at..][0..part.ids.len], part.ids);
++            at += part.ids.len;
++            try t.expectEqualSlices(u32, ids[at..@min(at + 2048, cut)], part.ahead);
++        }
++        try t.expectEqual(@as(usize, cut), at);
++    }
++}
+-- 
+2.43.0
+

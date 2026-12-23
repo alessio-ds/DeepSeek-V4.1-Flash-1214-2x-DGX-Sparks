@@ -155,6 +155,22 @@ for port_dir in sorted(glob.glob("/sys/class/infiniband/*/ports/*")):
             return ""
     state = rd(f"{port_dir}/state")
     rate = rd(f"{port_dir}/rate")
+    active_mtu_raw = rd(f"{port_dir}/active_mtu")
+    active_mtu = int(active_mtu_raw.split()[0]) if active_mtu_raw and active_mtu_raw.split()[0].isdigit() else None
+    dev_dir = f"/sys/class/infiniband/{dev}/device"
+    domain = ""
+    try:
+        pci = os.path.basename(os.path.realpath(dev_dir))
+        if ":" in pci:
+            domain = pci.split(":", 1)[0]
+    except Exception:
+        pass
+    net_mtu = None
+    for nd in sorted(glob.glob(f"{dev_dir}/net/*")):
+        m = rd(f"{nd}/mtu")
+        if m.isdigit():
+            net_mtu = int(m)
+            break
     errs = {}
     for cdir in ("counters", "hw_counters"):
         for cname in ("port_rcv_errors", "port_xmit_discards", "symbol_error",
@@ -163,7 +179,8 @@ for port_dir in sorted(glob.glob("/sys/class/infiniband/*/ports/*")):
             val = rd(f"{port_dir}/{cdir}/{cname}")
             if val.isdigit() and int(val) > 0:
                 errs[cname] = int(val)
-    nics.append({"dev": dev, "port": port, "state": state, "rate": rate, "errors": errs})
+    nics.append({"dev": dev, "port": port, "state": state, "rate": rate,
+                 "active_mtu": active_mtu, "net_mtu": net_mtu, "domain": domain, "errors": errs})
 out["roce"] = nics
 
 print(json.dumps(out))
@@ -179,22 +196,48 @@ def parse_config(root: Path = ROOT) -> dict:
         "HOST": "0.0.0.0",
         "PORT": "8888",
     }
-    for fname in ("scripts/config.sh", "scripts/local.sh"):
-        p = root / fname
-        if not p.exists():
-            continue
-        text = p.read_text()
-        for k in list(cfg.keys()):
-            m = re.search(rf'^\s*(?:export\s+)?{k}=(?:"([^"]*)"|\'([^\']*)\'|([^\s#]+))', text, re.M)
-            if m:
-                val = next((g for g in m.groups() if g is not None), "")
-                # Strip ${VAR:-default} wrapper if present in config.sh
-                m_def = re.fullmatch(r'\$\{' + re.escape(k) + r':-([^}]*)\}', val)
-                if m_def:
-                    val = m_def.group(1)
-                if val and "$" not in val:
-                    cfg[k] = val
-    for k in list(cfg.keys()):
+    keys = list(cfg.keys())
+    # Resolve scripts/local.sh + scripts/config.sh via a read-only bash subshell so dynamic
+    # assignments (e.g. sourced node maps, : "${WORKER:=...}", $HOME expansion) work accurately.
+    script_files = [root / fname for fname in ("scripts/local.sh", "scripts/config.sh") if (root / fname).exists()]
+    resolved_via_bash = False
+    if script_files:
+        bash_src = (
+            'for f in "$@"; do source "$f" >/dev/null 2>&1 || exit 1; done; '
+            + "".join(f'printf "%s=%s\\0" "{k}" "${{{k}:-}}"; ' for k in keys)
+        )
+        try:
+            r = subprocess.run(
+                ["bash", "-c", bash_src, "bash", *[str(f) for f in script_files]],
+                capture_output=True,
+                timeout=10,
+            )
+            if r.returncode == 0 and r.stdout:
+                for entry in r.stdout.decode("utf-8", "replace").split("\0"):
+                    if "=" in entry:
+                        k, v = entry.split("=", 1)
+                        if k in cfg and v:
+                            cfg[k] = v
+                resolved_via_bash = True
+        except Exception:
+            pass
+    if not resolved_via_bash:
+        # Fallback for config/local files that cannot be sourced (literal assignments only).
+        for fname in ("scripts/config.sh", "scripts/local.sh"):
+            p = root / fname
+            if not p.exists():
+                continue
+            text = p.read_text()
+            for k in keys:
+                m = re.search(rf'^\s*(?:export\s+)?{k}=(?:"([^"]*)"|\'([^\']*)\'|([^\s#]+))', text, re.M)
+                if m:
+                    val = next((g for g in m.groups() if g is not None), "")
+                    m_def = re.fullmatch(r'\$\{' + re.escape(k) + r':-([^}]*)\}', val)
+                    if m_def:
+                        val = m_def.group(1)
+                    if val and "$" not in val:
+                        cfg[k] = val
+    for k in keys:
         if os.environ.get(k):
             cfg[k] = os.environ[k]
     return cfg
@@ -306,13 +349,23 @@ def evaluate_fleet(results: list[dict], min_avail_gib: float = 2.0, max_skew_s: 
         if gpu.get("hw_thermal_throttle") == "Active" or gpu.get("sw_thermal_throttle") == "Active":
             warnings.append(f"{r['host']}: GPU thermal throttling active ({gpu.get('temp_c')}C)")
 
+    active_mtus = set()
+    net_mtus = set()
     for r in ok_nodes:
         active = [n for n in r.get("roce", []) if "ACTIVE" in n.get("state", "")]
         if not active:
             issues.append(f"{r['host']}: no ACTIVE InfiniBand/RoCE port found")
         for n in active:
+            if n.get("active_mtu") is not None:
+                active_mtus.add(n["active_mtu"])
+            if n.get("net_mtu") is not None:
+                net_mtus.add(n["net_mtu"])
             if n.get("errors"):
                 warnings.append(f"{r['host']} {n['dev']}:{n['port']} non-zero RDMA error counters: {n['errors']}")
+    if len(active_mtus) > 1:
+        warnings.append(f"Mismatched RDMA active_mtu across ACTIVE ports: {sorted(active_mtus)}")
+    if len(net_mtus) > 1:
+        warnings.append(f"Mismatched RoCE net_mtu across ACTIVE ports: {sorted(net_mtus)}")
 
     return issues, warnings
 

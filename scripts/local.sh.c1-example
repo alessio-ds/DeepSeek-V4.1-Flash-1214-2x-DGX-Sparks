@@ -72,9 +72,9 @@ PF_WS_SHARE=1
 GM_GU2=1
 PREFILL_PIECES=0
 
-# Vision & video sidecar (set VISION_ON_WORKER=1 if the head Spark is tighter on RAM).
+# Vision & video sidecar (set VISION_ON_WORKER=auto or 1 if the head Spark is tighter on RAM).
 # VISION=1
-# VISION_ON_WORKER=0
+# VISION_ON_WORKER=0             # 0 (head) | 1 (worker) | auto
 # VISION_MAX_IMAGES=50
 # VISION_MAX_ROWS=40000
 

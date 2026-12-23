@@ -144,12 +144,50 @@ export -f docker ss tar ssh scp
         vlines_h60 = [l for l in res_h60.stderr.splitlines() if "vision_encoder.py" in l]
         self.assertIn("-e VISION_PRELOAD=0", vlines_h60[0])
 
+    def test_warmup_idle_unload_warning(self):
+        msg = "VISION_WARMUP=1 has no effect while VISION_IDLE_UNLOAD_S>0; set VISION_IDLE_UNLOAD_S=0 to keep the warm-up"
+        for env in (
+            {"VISION_ON_WORKER": "1", "VISION_WARMUP": "1", "DRY_RUN": "1"},
+            {"VISION_ON_WORKER": "0", "VISION_IDLE_UNLOAD_S": "60", "VISION_WARMUP": "1", "DRY_RUN": "1"},
+        ):
+            with self.subTest(warn=True, env=env):
+                res = self.launch(**env)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn(msg, res.stderr)
+        for env in (
+            {"VISION_ON_WORKER": "1", "VISION_IDLE_UNLOAD_S": "0", "VISION_WARMUP": "1", "DRY_RUN": "1"},
+            {"VISION_ON_WORKER": "0", "VISION_WARMUP": "1", "DRY_RUN": "1"},
+            {"VISION_ON_WORKER": "1", "VISION_WARMUP": "0", "DRY_RUN": "1"},
+        ):
+            with self.subTest(warn=False, env=env):
+                res = self.launch(**env)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertNotIn(msg, res.stderr)
+
     def test_invalid_setting_and_vision_off(self):
         bad = self.launch(VISION_WARMUP="yes")
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("VISION_WARMUP must be 0 or 1", bad.stderr)
-        off = self.launch(VISION="0", VISION_WARMUP="1", DRY_RUN="1")
+        bad_adaptive = self.launch(VISION_ADAPTIVE_TOKENS="yes")
+        self.assertNotEqual(bad_adaptive.returncode, 0)
+        self.assertIn("VISION_ADAPTIVE_TOKENS must be 0 or 1", bad_adaptive.stderr)
+        off = self.launch(VISION="0", VISION_WARMUP="1", VISION_ADAPTIVE_TOKENS="1", DRY_RUN="1")
         self.assertEqual(off.returncode, 0, off.stdout + off.stderr)
+
+    def test_adaptive_tokens_flag_on_head_and_worker(self):
+        for worker, location in (("0", "head"), ("1", "worker")):
+            for val in (None, "0", "1"):
+                with self.subTest(worker=worker, val=val):
+                    extra = {} if val is None else {"VISION_ADAPTIVE_TOKENS": val}
+                    result = self.launch(VISION_ON_WORKER=worker, **extra)
+                    self.assertEqual(result.returncode, 42, result.stdout + result.stderr)
+                    vlines = [l for l in result.stderr.splitlines() if "vision_encoder.py" in l]
+                    self.assertEqual(len(vlines), 1, result.stderr)
+                    self.assertTrue(vlines[0].startswith(location + " "), vlines[0])
+                    self.assertEqual("--adaptive-tokens" in vlines[0], val == "1")
+                    dry = self.launch(VISION_ON_WORKER=worker, DRY_RUN="1", **extra)
+                    self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+                    self.assertIn("adaptive_tokens=" + (val or "0"), dry.stdout)
 
 
 if __name__ == "__main__":

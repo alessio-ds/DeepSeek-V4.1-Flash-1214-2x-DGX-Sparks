@@ -69,5 +69,61 @@ detect_links() {
                     self.assertIn("WORKER is not set" if n <= upper else key + " is ", result.stderr)
 
 
+    def test_pf_moe_fp8_forwarded_to_both_ranks(self):
+        for setting, expected in [(None, "0"), ("0", "0"), ("1", "1")]:
+            with self.subTest(PF_MOE_FP8=setting):
+                extra = {} if setting is None else {"PF_MOE_FP8": setting}
+                result = self.launch(WORKER="test-peer", **extra)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                commands = [shlex.split(s) for s in result.stdout.splitlines() if "docker run " in s]
+                self.assertEqual(len(commands), 2)
+                for cmd in commands:
+                    self.assertEqual(
+                        [x for x in cmd if x.startswith("TF_DSV41_PF_MOE_FP8=")],
+                        [f"TF_DSV41_PF_MOE_FP8={expected}"],
+                    )
+
+    def test_pf_followups_opt_in_only(self):
+        default = self.launch(WORKER="test-peer")
+        self.assertEqual(default.returncode, 0, default.stderr)
+        for cmd in [shlex.split(s) for s in default.stdout.splitlines() if "docker run " in s]:
+            for key in ("TF_DSV41_PF_MOE_BF16_Y", "TF_DSV41_PF_ROUTER_TC", "TF_DSV41_PF_WS_KEEP"):
+                self.assertFalse(any(x.startswith(key + "=") for x in cmd))
+        enabled = self.launch(
+            WORKER="test-peer",
+            PF_MOE_BF16_Y="1",
+            PF_ROUTER_TC="1",
+            PF_WS_KEEP="1",
+            PF_WS_FLOOR_GIB="3.0",
+        )
+        self.assertEqual(enabled.returncode, 0, enabled.stderr)
+        for cmd in [shlex.split(s) for s in enabled.stdout.splitlines() if "docker run " in s]:
+            for kv in (
+                "TF_DSV41_PF_MOE_BF16_Y=1",
+                "TF_DSV41_PF_ROUTER_TC=1",
+                "TF_DSV41_PF_WS_KEEP=1",
+                "TF_DSV41_PF_WS_FLOOR_GIB=3.0",
+            ):
+                self.assertIn(kv, cmd)
+
+    def test_0132_engram_fp8_and_cuda_fuse_dec_forwarded(self):
+        default = self.launch(WORKER="test-peer")
+        self.assertEqual(default.returncode, 0, default.stderr)
+        default_cmds = [shlex.split(s) for s in default.stdout.splitlines() if "docker run " in s]
+        self.assertEqual(len(default_cmds), 2)
+        for cmd in default_cmds:
+            self.assertFalse(any(x.startswith("TF_DSV41_ENGRAM_WKV_FP8=") for x in cmd))
+            self.assertFalse(any(x.startswith("TF_DSV41_CUDA_FUSE_DEC=") for x in cmd))
+        for setting in ("0", "1"):
+            with self.subTest(setting=setting):
+                result = self.launch(WORKER="test-peer", ENGRAM_WKV_FP8=setting, CUDA_FUSE_DEC=setting)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                commands = [shlex.split(s) for s in result.stdout.splitlines() if "docker run " in s]
+                self.assertEqual(len(commands), 2)
+                for cmd in commands:
+                    self.assertIn(f"TF_DSV41_ENGRAM_WKV_FP8={setting}", cmd)
+                    self.assertIn(f"TF_DSV41_CUDA_FUSE_DEC={setting}", cmd)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,19 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: sparky-head <sparky-head@sparky-head.tailce62.ts.net>
-Date: Sun, 20 Dec 2026 14:30:00 +0000
-Subject: [PATCH] server: 0119 admit slow body uploads within a bounded deadline
-
-A 30-second base plus one second per 64 KiB declared expired during
-legitimate slow uploads from a remote tailnet client (captured 211-405 KB
-bodies arriving at about 4-11 KiB/s), so the server refused complete-looking
-requests with HTTP 400 "incomplete request body".
-
-Keep the deadline per request and finite while admitting those uploads:
-allow one second per 4 KiB declared and cap the whole body deadline at
-600 seconds. This preserves the 32 MiB body-size limit, connection
-admission, chunked-body accounting and refusal of trickled slowloris
-bodies while keeping the worst-case body budget bounded near its previous
-9-minute ceiling.
+From 738fc02879f2a7a5cc51e14d4e442224bf17c30e Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 01:54:10 +0200
+Subject: [PATCH] 0122-server-0122-body-read-deadline-slow-uploads
 
 ---
  RUNBOOK.md                          |  4 ++--
@@ -72,7 +60,7 @@ index 5ace5165c..4c483dbae 100644
  
      pub fn wait(b: Budget, now: i64, idle_ms: i32) Error!i32 {
 diff --git a/zig/src/server/http_limits_test.zig b/zig/src/server/http_limits_test.zig
-index 34bf2f3ee..7a7dcb162 100644
+index 698235b5a..ea4e8d04c 100644
 --- a/zig/src/server/http_limits_test.zig
 +++ b/zig/src/server/http_limits_test.zig
 @@ -234,11 +234,31 @@ test "HTTP limits: defaults and the maximum declared body have finite total budg
@@ -109,3 +97,6 @@ index 34bf2f3ee..7a7dcb162 100644
  test "security: one remote address holds at most its share of the connection slots" {
      const Ip = std.Io.net.IpAddress;
      var peers: admission.Peers = .{};
+-- 
+2.43.0
+

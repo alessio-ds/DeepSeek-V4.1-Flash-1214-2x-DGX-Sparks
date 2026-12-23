@@ -5,9 +5,12 @@ Runs on plain host Python (no GPU, PyTorch, or Pillow required) by stubbing the
 torch/PIL/model imports around an isolated load of vision_encoder.py.
 """
 
+import contextlib
 import hashlib
 import importlib.util
 import json
+import math
+import os
 import struct
 import sys
 import tracemalloc
@@ -51,6 +54,7 @@ def _load_encoder(argv):
     fake_torch.int16 = "int16"
     fake_torch.bfloat16 = "bfloat16"
     fake_torch.inference_mode = lambda: (lambda fn: fn)
+    fake_torch.device = lambda _dev: contextlib.nullcontext()
     fake_torch.cuda = types.SimpleNamespace(
         synchronize=lambda: None,
         empty_cache=lambda: None,
@@ -301,6 +305,152 @@ class VisionLruCacheTests(unittest.TestCase):
         self.assertEqual(unload_result, [False])
         self.assertIsNotNone(mod._model)
         self.assertEqual(len(mod._cache), 1)
+
+
+def _ref_plan_grid(width: int, height: int, args):
+    """Pure-Python mirror of image_processor.plan_image_grid for host tests without torch/PIL."""
+    p = args.vision_patch_size
+    d = args.vision_downsample_ratio
+    if args.vision_max_wh_ratio is not None and width > height * args.vision_max_wh_ratio:
+        width = height * args.vision_max_wh_ratio
+    if 0 < width * height < args.vision_min_pixels:
+        ratio = (args.vision_min_pixels / (width * height)) ** 0.5
+        width = int(width * ratio)
+        height = int(height * ratio)
+    best_w = math.ceil(width / p) * p
+    best_h = math.ceil(height / p) * p
+
+    def grid(bh, bw):
+        return math.ceil((bh // p) / d), math.ceil((bw // p) / d)
+
+    def ntok(lh, lw):
+        return lh * (lw + 1) + 2
+
+    lh, lw = grid(best_h, best_w)
+    if ntok(lh, lw) > args.vision_max_n_token:
+        r = height / width
+        max_w = math.sqrt((args.vision_max_n_token - 2) / r + 0.25) - 0.5
+        max_h = max_w * r
+        cell = p * d
+        if max_w < 1.0:
+            best_h, best_w = (args.vision_max_n_token - 2) // 2 * cell, cell
+        elif max_h < 1.0:
+            best_h, best_w = cell, (args.vision_max_n_token - 3) * cell
+        else:
+            beta = min(math.floor(max_w) * cell / width, math.floor(max_h) * cell / height)
+            best_h = math.floor(height * beta / p) * p
+            best_w = math.floor(width * beta / p) * p
+        lh, lw = grid(best_h, best_w)
+        assert ntok(lh, lw) <= args.vision_max_n_token
+    return best_h // p, best_w // p, lh, lw
+
+
+class VisionAdaptiveTokensTests(unittest.TestCase):
+    def _wire_grid_stubs(self, mod, sizes):
+        encode_calls = []
+        seen_caps = []
+        mod.fetch = lambda rec: rec["raw"]
+
+        def fake_load_image(record, proc_args):
+            seen_caps.append(proc_args.vision_max_n_token)
+            w, h = sizes[record["data"]]
+            vh, vw, lh, lw = _ref_plan_grid(w, h, proc_args)
+            return None, vh, vw, lh, lw
+
+        mod.ip.load_image = fake_load_image
+        mod.ip.image_token_types = lambda lh, lw: _FakeTypes(lh * (lw + 1) + 2)
+
+        def fake_encode(_patches, types_obj, grid):
+            encode_calls.append(grid)
+            return _FakeSpan(types_obj.numel(), b"\x11" * (types_obj.numel() * 16)), grid
+
+        mod.encode = fake_encode
+        return encode_calls, seen_caps
+
+    def test_disabled_by_default_still_rejects_over_max_rows(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("VISION_ADAPTIVE_TOKENS", None)
+            mod = _load_encoder(["--model", str(ENCODER_PATH.parent)])
+        self.assertFalse(mod.a.adaptive_tokens)
+        mod.args.vision_max_n_token = 2048
+        enc, _ = self._wire_grid_stubs(mod, {b"2560x1440": (2560, 1440)})
+        # 2560x1440 at vision_max_n_token=2048 exceeds max_rows=1969 when adaptive mode is off.
+        with self.assertRaises(mod.TooManyRows):
+            mod.handle({"images": [{"raw": b"2560x1440"}], "max_rows": 1969})
+        self.assertEqual(enc, [])
+
+    def test_env_var_enables_adaptive_tokens(self):
+        with patch.dict(os.environ, {"VISION_ADAPTIVE_TOKENS": "1"}):
+            mod = _load_encoder(["--model", str(ENCODER_PATH.parent)])
+        self.assertTrue(mod.a.adaptive_tokens)
+
+    def test_adaptive_resize_progression_and_hash_and_cache_isolation(self):
+        mod = _load_encoder(["--model", str(ENCODER_PATH.parent), "--cache-mib", "4", "--adaptive-tokens"])
+        mod.args.vision_max_n_token = 2048
+        enc, seen_caps = self._wire_grid_stubs(mod, {b"2560x1440": (2560, 1440)})
+
+        # Issue #302 scenario: 2560x1440 image across decreasing per-image max_rows caps.
+        out_2048, _ = mod.handle({"images": [{"raw": b"2560x1440"}], "max_rows": 2048})
+        out_1969, _ = mod.handle({"images": [{"raw": b"2560x1440"}], "max_rows": 1969})
+        out_1900, _ = mod.handle({"images": [{"raw": b"2560x1440"}], "max_rows": 1900})
+        out_1600, _ = mod.handle({"images": [{"raw": b"2560x1440"}], "max_rows": 1600})
+        out_1024, _ = mod.handle({"images": [{"raw": b"2560x1440"}], "max_rows": 1024})
+
+        # Global checkpoint config must never be mutated.
+        self.assertEqual(mod.args.vision_max_n_token, 2048)
+        self.assertEqual(seen_caps, [2048, 1969, 1900, 1600, 1024])
+        for cap, out in [(2048, out_2048), (1969, out_1969), (1900, out_1900), (1600, out_1600), (1024, out_1024)]:
+            self.assertLessEqual(out[0]["rows"], cap)
+
+        # Resized grids must produce distinct content hashes so TensorFold KV cache never collides.
+        self.assertNotEqual(out_2048[0]["grid"], out_1969[0]["grid"])
+        self.assertNotEqual(out_2048[0]["hash"], out_1969[0]["hash"])
+        self.assertNotEqual(out_1969[0]["hash"], out_1600[0]["hash"])
+        self.assertNotEqual(out_1600[0]["hash"], out_1024[0]["hash"])
+
+        # Two caps that land on the exact same grid must keep the exact same content hash for prefix reuse.
+        self.assertEqual(out_1969[0]["grid"], out_1900[0]["grid"])
+        self.assertEqual(out_1969[0]["hash"], out_1900[0]["hash"])
+
+        # Repeating a previously seen (digest, cap) hits the CPU LRU cache without re-encoding.
+        before = len(enc)
+        out_1969_cached, _ = mod.handle({"images": [{"raw": b"2560x1440"}], "max_rows": 1969})
+        self.assertEqual(len(enc), before)
+        self.assertEqual(out_1969_cached[0]["rows"], out_1969[0]["rows"])
+        self.assertEqual(out_1969_cached[0]["hash"], out_1969[0]["hash"])
+        self.assertEqual(out_1969_cached[0]["grid"], out_1969[0]["grid"])
+
+    def test_multi_image_batch_and_min_token_boundary(self):
+        mod = _load_encoder(["--model", str(ENCODER_PATH.parent), "--adaptive-tokens"])
+        sizes = {f"img{i}".encode(): (2560, 1440) for i in range(5)}
+        enc, seen_caps = self._wire_grid_stubs(mod, sizes)
+
+        # 5 large images in one RPC with max_rows=1000 -> equal share cap=200 each -> total <= 1000.
+        out, blobs = mod.handle({
+            "images": [{"raw": f"img{i}".encode()} for i in range(5)],
+            "max_rows": 1000,
+        })
+        self.assertEqual(len(out), 5)
+        self.assertEqual(len(blobs), 5)
+        self.assertEqual(seen_caps, [200] * 5)
+        self.assertLessEqual(sum(x["rows"] for x in out), 1000)
+
+        # Exact minimum boundary: 4 tokens per image (1x1 grid = 1 * (1 + 1) + 2 = 4).
+        out_min, _ = mod.handle({
+            "images": [{"raw": b"img0"}, {"raw": b"img1"}, {"raw": b"img2"}],
+            "max_rows": 12,
+        })
+        self.assertEqual([x["rows"] for x in out_min], [4, 4, 4])
+        self.assertEqual([x["grid"][2:] for x in out_min], [(1, 1), (1, 1), (1, 1)])
+
+        # Below minimum (11 // 3 = 3 < 4): fails fast with TooManyRows before fetching or encoding.
+        enc_before = len(enc)
+        with self.assertRaises(mod.TooManyRows):
+            mod.handle({
+                "images": [{"raw": b"img0"}, {"raw": b"img1"}, {"raw": b"img2"}],
+                "max_rows": 11,
+            })
+        self.assertEqual(len(enc), enc_before)
 
 
 if __name__ == "__main__":

@@ -66,6 +66,30 @@ class FleetDoctorTests(unittest.TestCase):
         self.assertIn("Clock skew", joined)
         self.assertIn("RDMA error counters", joined)
 
+    def test_warns_on_rdma_mtu_mismatch(self):
+        n0 = make_node("spark5")
+        n1 = make_node("spark6")
+        n0["roce"][0]["active_mtu"] = 4096
+        n1["roce"][0]["active_mtu"] = 1024
+        issues, warnings = fleet_doctor.evaluate_fleet([n0, n1])
+        self.assertEqual(issues, [])
+        self.assertTrue(any("active_mtu" in w for w in warnings), warnings)
+
+    def test_parse_config_resolves_dynamic_local_sh(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "scripts").mkdir()
+            (root / "scripts" / "nodes.map").write_text('TARGET_WORKER="zurih@spark2"\n')
+            (root / "scripts" / "local.sh").write_text(
+                f'source "{root / "scripts" / "nodes.map"}"\n'
+                ': "${WORKER:=$TARGET_WORKER}"\n'
+                'PORT="${PORT:-9999}"\n'
+            )
+            (root / "scripts" / "config.sh").write_text(': "${WORKER:=}"\n: "${PORT:=8888}"\n')
+            cfg = fleet_doctor.parse_config(root)
+            self.assertEqual(cfg["WORKER"], "zurih@spark2")
+            self.assertEqual(cfg["PORT"], "9999")
+
 
 class WeightsIntegrityTests(unittest.TestCase):
     def test_verify_ranks_detects_clean_and_corrupted_artifacts(self):

@@ -1,0 +1,1083 @@
+From 3f8a39b2e1b81da64532576500d72a2ed653acb9 Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 01:54:10 +0200
+Subject: [PATCH] 0127-dsv41-0127-engram-inplace
+
+---
+ zig/build/dsv41_shared.zig                    |  24 ++-
+ .../families/deepseek_v41/engram_inplace.zig  |  66 ++++++
+ .../deepseek_v41/engram_inplace_test.zig      | 175 ++++++++++++++++
+ zig/src/families/deepseek_v41/engram_io.zig   | 189 ++++++++++++------
+ zig/src/families/deepseek_v41/engram_pack.zig |  89 +++++++++
+ zig/src/families/deepseek_v41/engram_rows.zig |   5 +
+ .../deepseek_v41/engram_rows_linux.zig        |  65 ++++--
+ .../families/deepseek_v41/forward_engram.zig  |  25 ++-
+ zig/src/families/deepseek_v41/shared_test.zig |   5 +-
+ zig/tools/dsv41_engram_pack.zig               |  38 +++-
+ 10 files changed, 590 insertions(+), 91 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/engram_inplace.zig
+ create mode 100644 zig/src/families/deepseek_v41/engram_inplace_test.zig
+
+diff --git a/zig/build/dsv41_shared.zig b/zig/build/dsv41_shared.zig
+index 93d78ae93..b906ca3b5 100644
+--- a/zig/build/dsv41_shared.zig
++++ b/zig/build/dsv41_shared.zig
+@@ -28,7 +28,8 @@ pub fn steps(b: *std.Build, prepared_optimize: std.builtin.OptimizeMode) void {
+     }
+     const host = b.addTest(.{ .root_module = module(b, b.graph.host, "shared_test.zig") });
+     b.step("test-dsv41-engram-alloc", "Actual Engram startup failure sweeps with varying remap behavior").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host.root_module, .filters = &.{ "production batch", "engram alloc:" } })).step);
+-    const arm = b.addTest(.{ .root_module = module(b, b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu }), "shared_test.zig"), .filters = &.{ "production batch", "engram alloc:" } });
++    const arm_target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu });
++    const arm = b.addTest(.{ .root_module = module(b, arm_target, "shared_test.zig"), .filters = &.{ "production batch", "engram alloc:", "engram in place:" } });
+     _ = arm.getEmittedBin();
+     b.step("compile-dsv41-engram-alloc-aarch64", "Emit Linux ARM64 Engram failure controls; never execute").dependOn(&arm.step);
+     const run = b.addRunArtifact(host);
+@@ -49,14 +50,25 @@ pub fn steps(b: *std.Build, prepared_optimize: std.builtin.OptimizeMode) void {
+     b.step("test-dsv41-token-map", "PCG64 and Unicode normalization without Metal").dependOn(&token_tests.step);
+     const tool = b.addExecutable(.{ .name = "tf-dsv41-token-map", .root_module = builder });
+     b.step("compile-dsv41-token-map", "Compile actual token-map CLI without running or Metal").dependOn(&tool.step);
+-    const pack_host = moduleAt(b, b.graph.host, .ReleaseSafe, "neutral.zig");
+-    @import("dsv41_draft.zig").addImportsAt(b, pack_host, b.graph.host, .ReleaseSafe);
+-    const pack_tool = b.addExecutable(.{ .name = "tf-dsv41-engram-pack", .root_module = b.createModule(.{
++    b.step("dsv41-engram-pack", "Build and install tf-dsv41-engram-pack (release Engram tables to packed row shards)").dependOn(&b.addInstallArtifact(packTool(b, b.graph.host), .{}).step);
++    const inplace_arm = b.step("compile-dsv41-engram-inplace-aarch64", "Compile Linux ARM64 in-place tests, forward and pack tool; never execute");
++    inplace_arm.dependOn(&arm.step);
++    const arm_pack = packTool(b, arm_target);
++    _ = arm_pack.getEmittedBin();
++    inplace_arm.dependOn(&arm_pack.step);
++    const arm_forward = b.addTest(.{ .root_module = @import("dsv41_cuda.zig").module(b, arm_target, "state_test.zig", true) });
++    _ = arm_forward.getEmittedBin();
++    inplace_arm.dependOn(&arm_forward.step);
++}
++
++fn packTool(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Step.Compile {
++    const pack_host = moduleAt(b, target, .ReleaseSafe, "neutral.zig");
++    @import("dsv41_draft.zig").addImportsAt(b, pack_host, target, .ReleaseSafe);
++    return b.addExecutable(.{ .name = "tf-dsv41-engram-pack", .root_module = b.createModule(.{
+         .root_source_file = b.path("zig/tools/dsv41_engram_pack.zig"),
+-        .target = b.graph.host,
++        .target = target,
+         .optimize = .ReleaseSafe,
+         .link_libc = true,
+         .imports = &.{.{ .name = "dsv41", .module = pack_host }},
+     }) });
+-    b.step("dsv41-engram-pack", "Build and install tf-dsv41-engram-pack (release Engram tables to packed row shards)").dependOn(&b.addInstallArtifact(pack_tool, .{}).step);
+ }
+diff --git a/zig/src/families/deepseek_v41/engram_inplace.zig b/zig/src/families/deepseek_v41/engram_inplace.zig
+new file mode 100644
+index 000000000..a7b01d468
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/engram_inplace.zig
+@@ -0,0 +1,66 @@
++//! Linux release arrays, validated before the row reader can submit any IO.
++const std = @import("std");
++const linux = std.os.linux;
++const pk = @import("pack.zig");
++const ep = @import("engram_pack.zig");
++const er = @import("engram_rows.zig");
++const io = @import("engram_io.zig");
++const dio = @import("engram_dio.zig");
++
++pub fn openTable(a: std.mem.Allocator, pack: *const pk.Pack, layer: u32, span: ep.Span, cap: u32) !io.Table {
++    const plan = try ep.tableOf(pack, layer);
++    if (plan.rows != span.total) return error.EngramGeometryMismatch;
++    var probe: [er.page]u8 align(er.page) = undefined;
++    const weight = try openArray(pack, plan.weight, layer, span, .weight, &probe);
++    errdefer _ = linux.close(weight.fd);
++    const scale = try openArray(pack, plan.scale, layer, span, .scale, &probe);
++    errdefer _ = linux.close(scale.fd);
++    const h: er.Header = .{ .layer = layer, .lo = span.lo, .hi = span.hi, .total = span.total, .row_bytes = er.row_bytes };
++    var table = try io.tableStorage(a, weight.fd, weight.direct, h, weight.size, cap);
++    table.split = .{ .weight_start = plan.weight.start, .scale_start = plan.scale.start, .scale = scale };
++    return table;
++}
++
++const Array = enum { weight, scale };
++fn openArray(pack: *const pk.Pack, info: pk.Info, layer: u32, span: ep.Span, array: Array, probe: []align(er.page) u8) !io.File {
++    const width: u64 = if (array == .weight) er.values else 8;
++    if (info.nbytes != span.total * width) return error.InvalidEngramTable;
++    // Open a new file description to set O_DIRECT without changing Pack's reference reads.
++    const original = pack.handles.items[info.file].handle;
++    var name: [4096]u8 = undefined;
++    var file = try io.openFile(try std.mem.printSentinel(&name, "{s}/{s}", .{ pack.dir, pack.files.items[info.file] }, 0));
++    errdefer _ = linux.close(file.fd);
++    const mask: linux.STATX = .{ .INO = true };
++    var parsed: linux.Statx = undefined;
++    var opened: linux.Statx = undefined;
++    if (linux.errno(linux.statx(original, "", linux.AT.EMPTY_PATH, mask, &parsed)) != .SUCCESS or
++        linux.errno(linux.statx(file.fd, "", linux.AT.EMPTY_PATH, mask, &opened)) != .SUCCESS) return error.StatFailed;
++    if (parsed.ino != opened.ino or parsed.dev_major != opened.dev_major or parsed.dev_minor != opened.dev_minor)
++        return error.EngramSourceChanged;
++    if (info.start > file.size or info.nbytes > file.size - info.start) return error.InvalidEngramTable;
++    const lo = info.start + span.lo * width;
++    const hi = info.start + span.hi * width;
++    if (lo != hi) try requireData(file.fd, layer, array, lo, hi);
++    if (file.direct) file.direct = try dio.direct(file.fd, probe);
++    return file;
++}
++
++fn requireData(fd: linux.fd_t, layer: u32, array: Array, lo: u64, hi: u64) !void {
++    // Linux UAPI whence values; std.os.linux.SEEK only names SET/CUR/END.
++    const seek_data = 3;
++    const seek_hole = 4;
++    const data = linux.lseek(fd, @intCast(lo), seek_data);
++    const first_hole = switch (linux.errno(data)) {
++        .NXIO => lo,
++        .SUCCESS => if (data != lo) lo else blk: {
++            const hole = linux.lseek(fd, @intCast(lo), seek_hole);
++            if (linux.errno(hole) != .SUCCESS) return error.EngramHoleCheckFailed;
++            break :blk hole;
++        },
++        else => return error.EngramHoleCheckFailed,
++    };
++    if (first_hole < hi) {
++        if (!@import("builtin").is_test) std.log.scoped(.dsv41).err("engram: layer {d} {s} first hole at byte {d}", .{ layer, @tagName(array), first_hole });
++        return error.EngramSourceHole;
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/engram_inplace_test.zig b/zig/src/families/deepseek_v41/engram_inplace_test.zig
+new file mode 100644
+index 000000000..c5b19ec6c
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/engram_inplace_test.zig
+@@ -0,0 +1,175 @@
++//! Compare the async in-place reader against real packed rows, without a model or GPU.
++const std = @import("std");
++const t = std.testing;
++const linux = std.os.linux;
++const er = @import("engram_rows.zig");
++const ep = @import("engram_pack.zig");
++const pk = @import("pack.zig");
++const aio = @import("engram_io.zig").Aio;
++const layers = [_]u32{ 1, 14 };
++const total = 1600;
++
++fn shard(dir: std.Io.Dir, name: []const u8, specs: []const pk.Spec) !void {
++    const img = try pk.image(t.allocator, specs);
++    defer t.allocator.free(img);
++    const payload = img[img.len - total * (if (specs.len == 2) @as(usize, er.row_bytes) else specs[0].shape[1]) ..];
++    // Nonzero finite values, varying per row and per column. Both scale and weight mutations change bf16.
++    for (payload, 0..) |*byte, i| byte.* = @intCast(56 + (i *% 173 ^ (i >> 5) ^ (i >> 10)) % 8);
++    try dir.writeFile(t.io, .{ .sub_path = name, .data = img });
++}
++
++fn release(dir: std.Io.Dir) !void {
++    try shard(dir, "weights.safetensors", &.{.{ .name = "layers.1.engram.embed.weight", .dtype = "F8_E4M3", .shape = &.{ total, 256 }, .fill = 0 }});
++    try shard(dir, "scales.safetensors", &.{.{ .name = "layers.1.engram.embed.scale", .dtype = "F8_E8M0", .shape = &.{ total, 8 }, .fill = 0 }});
++    try shard(dir, "both.safetensors", &.{
++        .{ .name = "layers.14.engram.embed.weight", .dtype = "F8_E4M3", .shape = &.{ total, 256 }, .fill = 0 },
++        .{ .name = "layers.14.engram.embed.scale", .dtype = "F8_E8M0", .shape = &.{ total, 8 }, .fill = 0 },
++    });
++    try dir.writeFile(t.io, .{ .sub_path = "model.safetensors.index.json", .data =
++        \\{"weight_map":{"layers.1.engram.embed.weight":"weights.safetensors",
++        \\"layers.1.engram.embed.scale":"scales.safetensors","layers.14.engram.embed.weight":"both.safetensors",
++        \\"layers.14.engram.embed.scale":"both.safetensors","missing.weight":"absent.safetensors"}}
++    });
++}
++
++const Path = enum { uring, native_aio, pool, serial };
++fn readerPath(r: *er.Rows, path: Path) !bool {
++    if (r.ring) |*g| g.deinit();
++    r.ring = null;
++    if (r.aio) |*a| a.deinit();
++    r.aio = null;
++    r.stopPool();
++    switch (path) {
++        .uring => r.ring = linux.IoUring.init(256, 0) catch |e| switch (e) {
++            error.PermissionDenied, error.SystemOutdated => return false,
++            else => return e,
++        },
++        .native_aio => r.aio = aio.init() catch |e| switch (e) {
++            error.AioRefused => return false,
++            else => return e,
++        },
++        .pool => try r.startPool(2),
++        .serial => {},
++    }
++    return true;
++}
++
++test "engram in place: every rank row matches packed bf16 on every available reader path" {
++    const a = t.allocator;
++    var src = t.tmpDir(.{});
++    defer src.cleanup();
++    var dst = t.tmpDir(.{});
++    defer dst.cleanup();
++    try release(src.dir);
++    const source = try src.dir.realPathFileAlloc(t.io, ".", a);
++    defer a.free(source);
++    const packed_dir = try dst.dir.realPathFileAlloc(t.io, ".", a);
++    defer a.free(packed_dir);
++    var p = try pk.Pack.open(a, t.io, source);
++    defer p.deinit();
++    try t.expectEqual(@as(u32, 1), p.missing);
++    for (layers) |l| {
++        const table = try ep.tableOf(&p, l);
++        try t.expectEqual(l == 14, table.weight.file == table.scale.file);
++        try t.expect(table.weight.start % er.sector != 0 and table.scale.start % er.sector != 0);
++    }
++
++    const spans_by_world = [_][2]ep.Span{
++        .{ .{ .rank = 1, .world = 2, .lo = 541, .hi = total, .total = total }, .{ .rank = 1, .world = 2, .lo = 589, .hi = total, .total = total } },
++        .{ .{ .rank = 2, .world = 4, .lo = 511, .hi = 1053, .total = total }, .{ .rank = 2, .world = 4, .lo = 513, .hi = 1083, .total = total } },
++    };
++    for (spans_by_world) |spans| {
++        for (layers, spans) |l, sp| _ = try ep.pack(a, t.io, &p, dst.dir, l, sp, 61, null);
++        for ([_]Path{ .uring, .native_aio, .pool, .serial }) |path| {
++            const actual = try er.openInplace(a, &p, &layers, &spans, 4096);
++            defer actual.close();
++            if (!try readerPath(actual, path)) continue;
++            const expected = try er.Rows.open(a, packed_dir, spans[0].rank, spans[0].world, &layers, 4096);
++            defer expected.close();
++            try t.expect(try readerPath(expected, path));
++            for (spans, 0..) |sp, li| {
++                var want: [64 * er.values]u16 = undefined;
++                var got: [64 * er.values]u16 = undefined;
++                var ids: [64]i64 = undefined;
++                var r = sp.lo;
++                while (r < sp.hi) {
++                    const n: usize = @intCast(@min(ids.len, sp.hi - r));
++                    for (ids[0..n], 0..) |*id, k| id.* = @intCast(r + k);
++                    // Exercise both in-flight prefetch and demand submission.
++                    if (r == sp.lo) try actual.issue(li, ids[0..n]);
++                    try actual.rows(li, ids[0..n], er.values, got[0 .. n * er.values]);
++                    try expected.rows(li, ids[0..n], er.values, want[0 .. n * er.values]);
++                    try t.expectEqualSlices(u16, want[0 .. n * er.values], got[0 .. n * er.values]);
++                    r += n;
++                }
++                const hits = actual.stats.hits;
++                const reads = actual.stats.reads;
++                try actual.rows(li, &.{ @intCast(sp.hi - 1), @intCast(sp.lo) }, er.values, got[0 .. 2 * er.values]);
++                try t.expectEqual(hits + 2, actual.stats.hits);
++                try t.expectEqual(reads, actual.stats.reads);
++                for ([_]i64{ @as(i64, @intCast(sp.lo)) - 1, @intCast(sp.hi) }) |outside| {
++                    try t.expectError(error.EngramRowOutsideShard, actual.rows(li, &.{outside}, er.values, got[0..er.values]));
++                    try t.expectError(error.EngramRowOutsideShard, expected.rows(li, &.{outside}, er.values, got[0..er.values]));
++                }
++            }
++            try t.expectEqual(2 * expected.stats.reads, actual.stats.reads);
++        }
++    }
++}
++
++test "engram in place: reject an allocated-data gap only when inside the rank span" {
++    const a = t.allocator;
++    var src = t.tmpDir(.{});
++    defer src.cleanup();
++    try release(src.dir);
++    const source = try src.dir.realPathFileAlloc(t.io, ".", a);
++    defer a.free(source);
++    const f = try src.dir.openFile(t.io, "weights.safetensors", .{ .mode = .read_write });
++    defer f.close(t.io);
++    try t.expectEqual(linux.E.SUCCESS, linux.errno(linux.fallocate(f.handle, linux.FALLOC.FL_PUNCH_HOLE | linux.FALLOC.FL_KEEP_SIZE, 8192, 4096)));
++    var p = try pk.Pack.open(a, t.io, source);
++    defer p.deinit();
++    const outside: ep.Span = .{ .rank = 1, .world = 2, .lo = 80, .hi = 120, .total = total };
++    const ok = try er.openInplace(a, &p, &.{1}, &.{outside}, 4096);
++    defer ok.close();
++    const inside: ep.Span = .{ .rank = 0, .world = 2, .lo = 0, .hi = 80, .total = total };
++    try t.expectError(error.EngramSourceHole, er.openInplace(a, &p, &.{1}, &.{inside}, 4096));
++    const empty: ep.Span = .{ .rank = 3, .world = 4, .lo = 39, .hi = 39, .total = total };
++    const no_rows = try er.openInplace(a, &p, &.{1}, &.{empty}, 4096);
++    defer no_rows.close();
++}
++
++test "engram in place: verifier accepts release and packed rows but detects either packed byte mutation" {
++    const a = t.allocator;
++    var src = t.tmpDir(.{});
++    defer src.cleanup();
++    var dst = t.tmpDir(.{});
++    defer dst.cleanup();
++    try release(src.dir);
++    const source = try src.dir.realPathFileAlloc(t.io, ".", a);
++    defer a.free(source);
++    const packed_dir = try dst.dir.realPathFileAlloc(t.io, ".", a);
++    defer a.free(packed_dir);
++    var p = try pk.Pack.open(a, t.io, source);
++    defer p.deinit();
++    const sp: ep.Span = .{ .rank = 1, .world = 4, .lo = 500, .hi = 1100, .total = total };
++    _ = try ep.pack(a, t.io, &p, dst.dir, 1, sp, 64, null);
++    for ([_]?[]const u8{ null, packed_dir }) |dir| {
++        const good = try ep.verifyInplace(a, t.io, &p, dir, &.{1}, &.{sp}, 17, 3);
++        try t.expectEqual(@as(u64, 0), good.bad);
++        try t.expect(good.rows > 19 and good.reads > 0 and good.bytes > 0);
++    }
++    var nb: [64]u8 = undefined;
++    const f = try dst.dir.openFile(t.io, try ep.shardName(&nb, 1, sp), .{ .mode = .read_write });
++    defer f.close(t.io);
++    // Last row must be checked even with no random samples. Restore the byte between mutations.
++    for ([_]u64{ 0, er.values }) |offset| {
++        const at = er.header_bytes + (sp.hi - sp.lo - 1) * er.row_bytes + offset;
++        var byte: [1]u8 = undefined;
++        try t.expectEqual(@as(usize, 1), try f.readPositionalAll(t.io, &byte, at));
++        try f.writePositionalAll(t.io, &.{byte[0] ^ 1}, at);
++        const bad = try ep.verifyInplace(a, t.io, &p, packed_dir, &.{1}, &.{sp}, 0, 3);
++        try t.expectEqual(@as(u64, 1), bad.bad);
++        try f.writePositionalAll(t.io, &byte, at);
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/engram_io.zig b/zig/src/families/deepseek_v41/engram_io.zig
+index bac83ae24..c92ddb9a6 100644
+--- a/zig/src/families/deepseek_v41/engram_io.zig
++++ b/zig/src/families/deepseek_v41/engram_io.zig
+@@ -14,6 +14,7 @@ const page = engram_rows.page;
+ 
+ /// One extent of a batch: file bytes [off, off + len) into the batch buffer at `at`, its rows `first .. + count`.
+ const Extent = struct { off: u64, len: u64, at: usize, first: u32, count: u32 };
++const Read = struct { off: u64, len: u64, at: usize };
+ 
+ pub const Batch = struct {
+     table: u32,
+@@ -21,6 +22,8 @@ pub const Batch = struct {
+     rows: []u64,
+     ext: []Extent,
+     buf: []align(page) u8,
++    split_reads: []const [2]Read = &.{},
++    assembled: bool = false,
+     left: u32,
+     failed: bool = false,
+     in_use: bool = true,
+@@ -41,8 +44,59 @@ pub const Batch = struct {
+         const at = e.at + @as(usize, @intCast(header_bytes + (b.rows[k] - lo) * row_bytes - e.off));
+         return b.buf[at..][0..row_bytes];
+     }
++
++    fn readCount(b: *const Batch) usize {
++        return if (b.split_reads.len == 0) b.ext.len else 2 * b.split_reads.len;
++    }
++
++    fn job(b: *const Batch, t: *const Table, bi: u32, k: usize) Job {
++        var file: File = .{ .fd = t.fd, .size = t.size, .direct = t.direct };
++        const read = if (b.split_reads.len > 0) blk: {
++            if (k % 2 == 1) file = t.split.?.scale;
++            break :blk b.split_reads[k / 2][k % 2];
++        } else toRead(b.ext[k]);
++        return .{ .bi = bi, .fd = file.fd, .size = file.size, .direct = file.direct, .buf = b.buf[read.at..][0..@intCast(read.len)], .off = read.off };
++    }
++
++    /// Turn only the requested rows into packed records after both reads have landed.
++    pub fn assemble(b: *Batch, t: *const Table) void {
++        if (b.split_reads.len == 0 or b.assembled) return;
++        std.debug.assert(b.left == 0 and !b.failed);
++        const src = t.split.?;
++        for (b.ext, b.split_reads) |e, reads| {
++            const w, const s = .{ reads[0], reads[1] };
++            for (b.rows[e.first..][0..e.count]) |row| {
++                const at = e.at + @as(usize, @intCast(header_bytes + (row - t.h.lo) * row_bytes - e.off));
++                const wc = w.at + @as(usize, @intCast(src.weight_start + row * engram_rows.values - w.off));
++                const sc = s.at + @as(usize, @intCast(src.scale_start + row * 8 - s.off));
++                @memcpy(b.buf[at..][0..engram_rows.values], b.buf[wc..][0..engram_rows.values]);
++                @memcpy(b.buf[at + engram_rows.values ..][0..8], b.buf[sc..][0..8]);
++            }
++        }
++        b.assembled = true;
++    }
++
++    pub fn release(b: *Batch, gpa: std.mem.Allocator) void {
++        gpa.free(b.rows);
++        gpa.free(b.ext);
++        gpa.free(b.buf);
++        gpa.free(b.split_reads);
++        b.in_use = false;
++    }
+ };
+ 
++fn toRead(e: Extent) Read {
++    return .{ .off = e.off, .len = e.len, .at = e.at };
++}
++
++fn splitRead(data_start: u64, width: u64, first: u64, last: u64, total: *usize) Read {
++    const off = std.mem.alignBackward(u64, data_start + first * width, sector);
++    const len = std.mem.alignForward(u64, data_start + (last + 1) * width, sector) - off;
++    const at = std.mem.alignForward(usize, total.*, page);
++    total.* = at + @as(usize, @intCast(len));
++    return .{ .off = off, .len = len, .at = at };
++}
++
+ const Entry = union(enum) { ready: u32, pending: u32 };
+ const none: u32 = std.math.maxInt(u32);
+ 
+@@ -201,11 +255,15 @@ pub const RecordMap = struct {
+ };
+ 
+ /// One layer's shard and record cache.
++pub const File = struct { fd: linux.fd_t, size: u64, direct: bool };
++
+ pub const Table = struct {
+     fd: linux.fd_t,
+     direct: bool,
+     h: Header,
+     size: u64,
++    // In this mode fd/size/direct are for the weights; the scales can use another file.
++    split: ?struct { weight_start: u64, scale_start: u64, scale: File } = null,
+     map: RecordMap = .empty,
+     /// cap records, their ids, and the LRU links (head: most recent)
+     recs: []u8,
+@@ -253,7 +311,18 @@ pub const Table = struct {
+ };
+ 
+ /// One extent for a pool thread: file bytes [off, off + buf.len) into `buf` (the batch's own buffer), batch `bi`.
+-const Job = struct { bi: u32, fd: linux.fd_t, size: u64, direct: bool, buf: []u8, off: u64 };
++const Job = struct {
++    bi: u32,
++    fd: linux.fd_t,
++    size: u64,
++    direct: bool,
++    buf: []u8,
++    off: u64,
++
++    fn expected(j: Job) u64 {
++        return @min(j.buf.len, j.size - j.off);
++    }
++};
+ 
+ /// The reader threads without io_uring; `mu` guards the queue, every batch's `left` / `failed`, and the batch list.
+ pub const Pool = struct {
+@@ -504,7 +573,7 @@ pub fn worker(r: *Rows) void {
+     }
+ }
+ 
+-pub fn openTable(gpa: std.mem.Allocator, path: [:0]const u8, cap: u32) !Table {
++pub fn openFile(path: [:0]const u8) !File {
+     var direct = true;
+     var rc = linux.openat(linux.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .DIRECT = true }, 0);
+     if (linux.errno(rc) != .SUCCESS) {
+@@ -519,14 +588,20 @@ pub fn openTable(gpa: std.mem.Allocator, path: [:0]const u8, cap: u32) !Table {
+     errdefer _ = linux.close(fd);
+     var st: linux.Statx = undefined;
+     if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .SIZE = true }, &st)) != .SUCCESS) return error.StatFailed;
++    return .{ .fd = fd, .size = st.size, .direct = direct };
++}
++
++pub fn openTable(gpa: std.mem.Allocator, path: [:0]const u8, cap: u32) !Table {
++    var f = try openFile(path);
++    errdefer _ = linux.close(f.fd);
+     const hb = try gpa.alignedAlloc(u8, .fromByteUnits(page), page);
+     defer gpa.free(hb);
+-    // a disk or file system whose direct reads need more than a sector (4 KiB blocks) reads this shard buffered
+-    if (direct) direct = try dio.direct(fd, hb);
+-    try preadAll(fd, hb, 0);
+-    if (!direct) _ = linux.fadvise(fd, 0, page, linux.POSIX_FADV.DONTNEED);
+-    const h = try Header.parse(hb[0..48], st.size);
+-    return tableStorage(gpa, fd, direct, h, st.size, cap);
++    // A file system with a direct-IO alignment larger than a sector reads buffered.
++    if (f.direct) f.direct = try dio.direct(f.fd, hb);
++    try preadAll(f.fd, hb, 0);
++    if (!f.direct) _ = linux.fadvise(f.fd, 0, page, linux.POSIX_FADV.DONTNEED);
++    const h = try Header.parse(hb[0..48], f.size);
++    return tableStorage(gpa, f.fd, f.direct, h, f.size, cap);
+ }
+ pub fn tableStorage(gpa: std.mem.Allocator, fd: linux.fd_t, direct: bool, h: Header, size: u64, cap: u32) !Table {
+     const recs = try gpa.alloc(u8, try std.math.mul(usize, cap, row_bytes));
+@@ -551,6 +626,7 @@ pub fn closeTable(r: *Rows, t: *Table) void {
+         });
+     }
+     _ = linux.close(t.fd);
++    if (t.split) |src| _ = linux.close(src.scale.fd);
+     t.map.deinit(r.gpa);
+     r.gpa.free(t.recs);
+     r.gpa.free(t.ids);
+@@ -593,15 +669,23 @@ pub fn start(r: anytype, ti: u32, rows_in: []const u64, urgent: bool) !u32 {
+         try ext.append(gpa, .{ .off = s0, .len = s1 - s0, .at = total, .first = @intCast(k), .count = 1 });
+         total += @intCast(s1 - s0);
+     }
+-    // extents keep their buffer offsets page aligned (O_DIRECT)
+-    const buf = try gpa.alignedAlloc(u8, .fromByteUnits(page), std.mem.alignForward(usize, total, page));
++    // The packed-space buffer is followed by aligned staging for the two arrays.
++    const split_reads: [][2]Read = if (t.split != null) try gpa.alloc([2]Read, ext.items.len) else &.{};
+     var published = false;
++    errdefer if (!published) gpa.free(split_reads);
++    if (t.split) |src| for (ext.items, split_reads) |e, *reads| {
++        const first = rows_in[e.first];
++        const last = rows_in[e.first + e.count - 1];
++        reads[0] = splitRead(src.weight_start, engram_rows.values, first, last, &total);
++        reads[1] = splitRead(src.scale_start, 8, first, last, &total);
++    };
++    const buf = try gpa.alignedAlloc(u8, .fromByteUnits(page), std.mem.alignForward(usize, total, page));
+     errdefer if (!published) gpa.free(buf);
+     const owned = try gpa.dupe(u64, rows_in);
+     errdefer if (!published) gpa.free(owned);
+     const extents = try ext.toOwnedSlice(gpa);
+     errdefer if (!published) gpa.free(extents);
+-    const b: Batch = .{ .table = ti, .rows = owned, .ext = extents, .buf = buf, .left = 0 };
++    const b: Batch = .{ .table = ti, .rows = owned, .ext = extents, .buf = buf, .split_reads = split_reads, .left = 0 };
+     try t.map.ensureUnusedCapacity(gpa, @intCast(owned.len));
+     if (r.pool) |p| {
+         // the batch's slot and its extents queued under the pool's lock (a worker settles batches.items[bi])
+@@ -623,8 +707,11 @@ pub fn start(r: anytype, ti: u32, rows_in: []const u64, urgent: bool) !u32 {
+     }
+     for (owned) |x| t.map.putAssumeCapacity(x, .{ .pending = bi });
+     const bp = &r.batches.items[bi];
+-    r.stats.reads += bp.ext.len;
+-    for (bp.ext) |e| r.stats.bytes += e.len;
++    r.stats.reads += bp.readCount();
++    for (0..bp.readCount()) |k| {
++        const j = bp.job(t, bi, k);
++        r.stats.bytes += if (t.split == null) j.buf.len else j.expected();
++    }
+     if (@hasDecl(@TypeOf(r.*), "submitBatch")) try r.submitBatch(bi) else try submitBatch(r, bi);
+ 
+     return bi;
+@@ -662,26 +749,30 @@ fn flushSq(r: *Rows, g: *linux.IoUring) !void {
+ fn submitBatch(r: *Rows, bi: u32) !void {
+     const bp = &r.batches.items[bi];
+     const t = &r.tables[bp.table];
++    const n = bp.readCount();
+     if (r.ring) |*g| {
+-        for (bp.ext, 0..) |e, k| {
+-            const sqe = g.read(@as(u64, bi) << 32 | k, t.fd, .{ .buffer = bp.buf[e.at..][0..@intCast(e.len)] }, e.off) catch blk: {
++        for (0..n) |k| {
++            const j = bp.job(t, bi, k);
++            const tag = @as(u64, bi) << 32 | k;
++            const sqe = g.read(tag, j.fd, .{ .buffer = j.buf }, j.off) catch blk: {
+                 // a full submission queue: flush what is queued and reap ready completions, then retry
+                 try flushSq(r, g);
+                 try reapReady(r);
+-                break :blk try g.read(@as(u64, bi) << 32 | k, t.fd, .{ .buffer = bp.buf[e.at..][0..@intCast(e.len)] }, e.off);
++                break :blk try g.read(tag, j.fd, .{ .buffer = j.buf }, j.off);
+             };
+             _ = sqe;
+             bp.left += 1;
+         }
+         try flushSq(r, g);
+-        if (bp.ext.len > 0) r.last_io_ns.store(nowNs(), .monotonic);
+     } else if (r.aio != null) {
+         try r.aioSubmit(bi, t);
+-        if (bp.ext.len > 0) r.last_io_ns.store(nowNs(), .monotonic);
+     } else {
+-        for (bp.ext) |e| try r.readExtent(t, bp.buf[e.at..][0..@intCast(e.len)], e.off);
+-        if (bp.ext.len > 0) r.last_io_ns.store(nowNs(), .monotonic);
++        for (0..n) |k| {
++            const j = bp.job(t, bi, k);
++            try readAt(j.fd, j.size, j.direct, j.buf, j.off);
++        }
+     }
++    if (n > 0) r.last_io_ns.store(nowNs(), .monotonic);
+ }
+ 
+ pub fn slotFor(r: anytype, b: Batch) !u32 {
+@@ -695,11 +786,11 @@ pub fn slotFor(r: anytype, b: Batch) !u32 {
+ 
+ /// A batch `b` in a free slot, its extents queued on `p` (locked): at the end, or `urgent` at the head.
+ pub fn queue(r: anytype, p: *Pool, t: *const Table, b: Batch, urgent: bool) !u32 {
+-    try p.jobs.ensureUnusedCapacity(r.gpa, b.ext.len);
++    const n = b.readCount();
++    try p.jobs.ensureUnusedCapacity(r.gpa, n);
+     const bi = try r.slotFor(b);
+     const bp = &r.batches.items[bi];
+-    r.stats.reads += bp.ext.len;
+-    const n = bp.ext.len;
++    r.stats.reads += n;
+     const at = if (urgent) p.head else p.jobs.items.len;
+     if (urgent) {
+         // one shift of the queued jobs past the head, then this batch's in their place
+@@ -707,19 +798,14 @@ pub fn queue(r: anytype, p: *Pool, t: *const Table, b: Batch, urgent: bool) !u32
+         p.jobs.items.len += n;
+         std.mem.copyBackwards(Job, p.jobs.items[at + n ..], p.jobs.items[at..old]);
+     } else p.jobs.items.len += n;
+-    for (bp.ext, p.jobs.items[at..][0..n]) |e, *j| {
+-        r.stats.bytes += e.len;
+-        j.* = .{ .bi = bi, .fd = t.fd, .size = t.size, .direct = t.direct, .buf = bp.buf[e.at..][0..@intCast(e.len)], .off = e.off };
++    for (p.jobs.items[at..][0..n], 0..) |*j, k| {
++        j.* = bp.job(t, bi, k);
++        r.stats.bytes += if (t.split == null) j.buf.len else j.expected();
+     }
+-    bp.left = @intCast(bp.ext.len);
++    bp.left = @intCast(n);
+     return bi;
+ }
+ 
+-pub fn readExtent(r: *Rows, t: *const Table, buf: []u8, off: u64) !void {
+-    _ = r;
+-    return readAt(t.fd, t.size, t.direct, buf, off);
+-}
+-
+ /// Batch `bi`'s extents on the AIO context (all of them, reaping finished reads while the context is full).
+ pub fn aioSubmit(r: *Rows, bi: u32, t: *const Table) !void {
+     const a = &r.aio.?;
+@@ -727,11 +813,12 @@ pub fn aioSubmit(r: *Rows, bi: u32, t: *const Table) !void {
+     var cbs: [64]Aio.Iocb = undefined;
+     var ptrs: [64]*Aio.Iocb = undefined;
+     var k: usize = 0;
+-    while (k < bp.ext.len) {
++    while (k < bp.readCount()) {
+         if (a.in_flight == Aio.depth) try r.reap(1);
+-        const n = @min(bp.ext.len - k, cbs.len, Aio.depth - a.in_flight);
+-        for (cbs[0..n], ptrs[0..n], bp.ext[k..][0..n], 0..) |*cb, *pp, e, j| {
+-            cb.* = .{ .data = @as(u64, bi) << 32 | (k + j), .fildes = @intCast(t.fd), .buf = @intFromPtr(bp.buf[e.at..].ptr), .nbytes = e.len, .offset = @intCast(e.off) };
++        const n = @min(bp.readCount() - k, cbs.len, Aio.depth - a.in_flight);
++        for (cbs[0..n], ptrs[0..n], k..) |*cb, *pp, i| {
++            const j = bp.job(t, bi, i);
++            cb.* = .{ .data = @as(u64, bi) << 32 | i, .fildes = @intCast(j.fd), .buf = @intFromPtr(j.buf.ptr), .nbytes = j.buf.len, .offset = @intCast(j.off) };
+             pp.* = cb;
+         }
+         const rc = linux.syscall3(.io_submit, a.ctx, n, @intFromPtr(&ptrs));
+@@ -770,13 +857,7 @@ pub fn aioReap(r: *Rows, at_least: u32) !void {
+             else => return error.EngramReadFailed,
+         }
+         for (evs[0..rc]) |ev| {
+-            const b = &r.batches.items[@intCast(ev.data >> 32)];
+-            const e = b.ext[@intCast(ev.data & 0xFFFF_FFFF)];
+-            const t = &r.tables[b.table];
+-            const want = @min(e.len, t.size - e.off);
+-            if (ev.res < 0 or @as(u64, @intCast(ev.res)) < want) b.failed = true;
+-            if (!t.direct) _ = linux.fadvise(t.fd, @intCast(e.off), @intCast(e.len), linux.POSIX_FADV.DONTNEED);
+-            b.left -= 1;
++            complete(r, ev.data, ev.res);
+             a.in_flight -= 1;
+         }
+         need -|= @intCast(rc);
+@@ -785,13 +866,12 @@ pub fn aioReap(r: *Rows, at_least: u32) !void {
+     }
+ }
+ 
+-fn applyCqe(r: *Rows, c: linux.io_uring_cqe) void {
+-    const b = &r.batches.items[@intCast(c.user_data >> 32)];
+-    const e = b.ext[@intCast(c.user_data & 0xFFFF_FFFF)];
+-    const t = &r.tables[b.table];
+-    const want = @min(e.len, t.size - e.off);
+-    if (c.res < 0 or @as(u64, @intCast(c.res)) < want) b.failed = true;
+-    if (!t.direct) _ = linux.fadvise(t.fd, @intCast(e.off), @intCast(e.len), linux.POSIX_FADV.DONTNEED);
++fn complete(r: *Rows, tag: u64, result: i64) void {
++    const bi: u32 = @intCast(tag >> 32);
++    const b = &r.batches.items[bi];
++    const j = b.job(&r.tables[b.table], bi, @as(u32, @truncate(tag)));
++    if (result < 0 or @as(u64, @intCast(result)) < j.expected()) b.failed = true;
++    if (!j.direct) _ = linux.fadvise(j.fd, @intCast(j.off), @intCast(j.buf.len), linux.POSIX_FADV.DONTNEED);
+     b.left -= 1;
+ }
+ 
+@@ -802,7 +882,7 @@ pub fn reapReady(r: *Rows) !void {
+     while (true) {
+         const n = try g.copy_cqes(&cqes, 0);
+         if (n == 0) return;
+-        for (cqes[0..n]) |c| applyCqe(r, c);
++        for (cqes[0..n]) |c| complete(r, c.user_data, c.res);
+         if (n < cqes.len) return;
+     }
+ }
+@@ -816,7 +896,7 @@ pub fn reap(r: *Rows, at_least: u32) !void {
+     var need = at_least;
+     while (true) {
+         const n = try g.copy_cqes(&cqes, need);
+-        for (cqes[0..n]) |c| applyCqe(r, c);
++        for (cqes[0..n]) |c| complete(r, c.user_data, c.res);
+         need -|= n;
+         if (need == 0) return;
+     }
+@@ -847,10 +927,7 @@ pub fn discard(r: anytype, bi: u32) void {
+         },
+         .ready => {},
+     };
+-    r.gpa.free(b.rows);
+-    r.gpa.free(b.ext);
+-    r.gpa.free(b.buf);
+-    b.in_use = false;
++    b.release(r.gpa);
+ }
+ 
+ /// Blocks until batch `bi`'s reads are done.
+diff --git a/zig/src/families/deepseek_v41/engram_pack.zig b/zig/src/families/deepseek_v41/engram_pack.zig
+index 205096fa2..af64a1931 100644
+--- a/zig/src/families/deepseek_v41/engram_pack.zig
++++ b/zig/src/families/deepseek_v41/engram_pack.zig
+@@ -114,6 +114,95 @@ pub fn pack(a: std.mem.Allocator, io: Io, p: *const Pack, dir: Io.Dir, layer: u3
+ 
+ pub const Verified = struct { rows: u64, bad: u64 };
+ 
++pub const InplaceVerified = struct { rows: u64 = 0, bad: u64 = 0, reads: u64 = 0, bytes: u64 = 0, elapsed_ns: u64 = 0 };
++
++fn addEdge(ids: *[18]i64, count: *usize, row: u64) void {
++    const id: i64 = @intCast(row);
++    if (std.mem.indexOfScalar(i64, ids[0..count.*], id) != null) return;
++    ids[count.*] = id;
++    count.* += 1;
++}
++
++/// Both sides of the first/last internal sector and page boundaries of either array's rank range.
++fn edgeRows(plan: Plan, span: Span, ids: *[18]i64) usize {
++    if (span.lo == span.hi) return 0;
++    var n: usize = 0;
++    addEdge(ids, &n, span.lo);
++    addEdge(ids, &n, span.hi - 1);
++    for ([_]Info{ plan.weight, plan.scale }, [_]u64{ er.values, 8 }) |info, width| {
++        const begin = info.start + span.lo * width;
++        const end = info.start + span.hi * width;
++        for ([_]u64{ er.sector, er.page }) |align_bytes| {
++            const first = std.mem.alignForward(u64, begin + 1, align_bytes);
++            const last = std.mem.alignBackward(u64, end - 1, align_bytes);
++            if (first > last) continue;
++            for ([_]u64{ first, last }) |border| {
++                addEdge(ids, &n, (border - 1 - info.start) / width);
++                addEdge(ids, &n, (border - info.start) / width);
++            }
++        }
++    }
++    return n;
++}
++
++/// The server's reader, independently checked against release bytes, and optionally the packed reader.
++pub fn verifyInplace(a: std.mem.Allocator, io: Io, p: *const Pack, packed_dir: ?[]const u8, layers: []const u32, spans: []const Span, n: u64, seed: u64) !InplaceVerified {
++    if (comptime @import("builtin").os.tag != .linux) return error.EngramInplaceRequiresLinux;
++    const nowNs = @import("engram_io.zig").nowNs;
++    const started = nowNs();
++    const rows = try er.openInplace(a, p, layers, spans, 4096);
++    defer rows.close();
++    const packed_rows = if (packed_dir) |dir| try er.Rows.open(a, dir, spans[0].rank, spans[0].world, layers, 4096) else null;
++    defer if (packed_rows) |r| r.close();
++    var rng = std.Random.DefaultPrng.init(seed);
++    var v: InplaceVerified = .{};
++    const batch = 64;
++    var ids: [batch]i64 = undefined;
++    var got: [batch * er.values]u16 = undefined;
++    var actual: [batch * er.row_bytes]u8 = undefined;
++    var packed_bf16: [batch * er.values]u16 = undefined;
++    var packed_bytes: [batch * er.row_bytes]u8 = undefined;
++    for (layers, spans, 0..) |layer, span, li| {
++        const plan = try tableOf(p, layer);
++        if (packed_rows) |r| if (!std.meta.eql(r.tables[li].h, rows.tables[li].h)) return error.InvalidEngramSpan;
++        var edges: [18]i64 = undefined;
++        const edge_count = edgeRows(plan, span, &edges);
++        if (edge_count == 0) continue;
++        const count = try std.math.add(u64, n, edge_count);
++        var done: u64 = 0;
++        while (done < count) {
++            const k: usize = @intCast(@min(batch, count - done));
++            for (ids[0..k], 0..) |*id, i| {
++                const at = done + i;
++                id.* = if (at < edge_count) edges[at] else @intCast(span.lo + rng.random().uintLessThan(u64, span.hi - span.lo));
++            }
++            try rows.rowsWithRecords(li, ids[0..k], got[0 .. k * er.values], actual[0 .. k * er.row_bytes]);
++            if (packed_rows) |r| try r.rowsWithRecords(li, ids[0..k], packed_bf16[0 .. k * er.values], packed_bytes[0 .. k * er.row_bytes]);
++            for (ids[0..k], 0..) |id, i| {
++                const row: u64 = @intCast(id);
++                var reference: [er.row_bytes]u8 = undefined;
++                const weights = reference[0..er.values];
++                const scales = reference[er.values..];
++                try p.read(io, plan.weight, .{ .offset = row * weights.len, .len = weights.len }, weights);
++                try p.read(io, plan.scale, .{ .offset = row * scales.len, .len = scales.len }, scales);
++                var expected: [er.values]u16 = undefined;
++                try (er.Table{ .weights = weights, .scales = scales, .rows = 1 }).row(0, &expected);
++                const codes = actual[i * er.row_bytes ..][0..er.row_bytes];
++                const bits = got[i * er.values ..][0..er.values];
++                if (!std.mem.eql(u8, codes, &reference) or !std.mem.eql(u16, bits, &expected) or
++                    (packed_rows != null and (!std.mem.eql(u8, codes, packed_bytes[i * er.row_bytes ..][0..er.row_bytes]) or
++                        !std.mem.eql(u16, bits, packed_bf16[i * er.values ..][0..er.values])))) v.bad += 1;
++            }
++            v.rows += k;
++            done += k;
++        }
++    }
++    v.reads = rows.stats.reads;
++    v.bytes = rows.stats.bytes;
++    v.elapsed_ns = nowNs() - started;
++    return v;
++}
++
+ /// Reads rows of each layer's span through `engram_rows` and compares them with the release bytes decoded by `Table`.
+ pub fn verify(a: std.mem.Allocator, io: Io, p: *const Pack, dir_path: []const u8, layers: []const u32, spans: []const Span, n: u64, seed: u64) !Verified {
+     if (spans.len != layers.len or layers.len == 0) return error.InvalidEngramSpan;
+diff --git a/zig/src/families/deepseek_v41/engram_rows.zig b/zig/src/families/deepseek_v41/engram_rows.zig
+index 4503a9a4b..a35e5dc4d 100644
+--- a/zig/src/families/deepseek_v41/engram_rows.zig
++++ b/zig/src/families/deepseek_v41/engram_rows.zig
+@@ -67,6 +67,11 @@ pub const Rows = switch (@import("builtin").os.tag) {
+ /// The platform reader's counters (hits, misses, reads, and where they exist pending rows and the wait).
+ pub const Stats = @FieldType(Rows, "stats");
+ 
++pub fn openInplace(a: std.mem.Allocator, pack: *const @import("pack.zig").Pack, layers: []const u32, spans: []const @import("engram_tables.zig").Span, cap: u32) !*Rows {
++    if (comptime @import("builtin").os.tag != .linux) return error.EngramInplaceRequiresLinux;
++    return Rows.openInplace(a, pack, layers, spans, cap);
++}
++
+ /// UE8M0, including its minimum exponent and reserved NaN, as the #826 reference equations.
+ pub fn scale(code: u8) f32 {
+     if (code == 255) return std.math.nan(f32);
+diff --git a/zig/src/families/deepseek_v41/engram_rows_linux.zig b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+index 34b8e02e7..3514fd425 100644
+--- a/zig/src/families/deepseek_v41/engram_rows_linux.zig
++++ b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+@@ -48,6 +48,21 @@ pub const Rows = struct {
+ 
+     /// Opens rank `rank` of `world`'s shard of every Engram layer in `layer_ids` under `dir`, `cap` records a layer.
+     pub fn open(gpa: std.mem.Allocator, dir: []const u8, rank: u32, world: u32, layer_ids: []const u32, cap: u32) !*Rows {
++        return openRows(gpa, dir, rank, world, layer_ids, cap, null);
++    }
++
++    const Release = struct { pack: *const @import("pack.zig").Pack, spans: []const @import("engram_tables.zig").Span };
++
++    pub fn openInplace(gpa: std.mem.Allocator, pack: *const @import("pack.zig").Pack, layers: []const u32, spans: []const @import("engram_tables.zig").Span, cap: u32) !*Rows {
++        if (spans.len == 0 or spans.len != layers.len) return error.InvalidEngramSpan;
++        const rank = spans[0].rank;
++        const world = spans[0].world;
++        if (rank >= world) return error.InvalidEngramSpan;
++        for (spans) |sp| if (sp.rank != rank or sp.world != world or sp.lo > sp.hi or sp.hi > sp.total) return error.InvalidEngramSpan;
++        return openRows(gpa, pack.dir, rank, world, layers, cap, .{ .pack = pack, .spans = spans });
++    }
++
++    fn openRows(gpa: std.mem.Allocator, dir: []const u8, rank: u32, world: u32, layer_ids: []const u32, cap: u32, release: ?Release) !*Rows {
+         if (cap < 4096) return error.EngramCacheTooSmall;
+         const r = try gpa.create(Rows);
+         errdefer gpa.destroy(r);
+@@ -62,15 +77,17 @@ pub const Rows = struct {
+         errdefer {
+             for (r.tables[0..made]) |*t| r.closeTable(t);
+         }
+-        for (layer_ids, r.tables) |l, *t| {
+-            var nb: [4096]u8 = undefined;
+-            const p = try std.fmt.bufPrint(nb[0 .. nb.len - 1], "{s}/engram-l{d}-r{d}of{d}.bin", .{ dir, l, rank, world });
+-            nb[p.len] = 0;
+-            const path = nb[0..p.len :0];
+-            t.* = try openTable(gpa, path, cap);
++        for (layer_ids, r.tables, 0..) |l, *t, i| {
++            if (release) |src| {
++                t.* = try @import("engram_inplace.zig").openTable(gpa, src.pack, l, src.spans[i], cap);
++            } else {
++                var nb: [4096]u8 = undefined;
++                const p = try std.mem.printSentinel(&nb, "{s}/engram-l{d}-r{d}of{d}.bin", .{ dir, l, rank, world }, 0);
++                t.* = try openTable(gpa, p, cap);
++            }
+             made += 1;
+             if (t.h.layer != l) return error.BadEngramShard;
+-            if (!quiet) std.log.scoped(.dsv41).info("engram: layer {d} shard r{d}/{d} opened (cap={d}, O_DIRECT={})", .{ l, rank, world, cap, t.direct });
++            if (!quiet) std.log.scoped(.dsv41).info("engram: layer {d} shard r{d}/{d} opened{s} (cap={d}, O_DIRECT={})", .{ l, rank, world, if (release == null) "" else " in place", cap, t.direct and (t.split == null or t.split.?.scale.direct) });
+         }
+         r.reap_batch = try reapBatchEnv();
+         // TF_DSV41_ENGRAM_URING=0: the reader threads even where io_uring works (a container that allows it, A/B)
+@@ -91,18 +108,27 @@ pub const Rows = struct {
+             break :blk null;
+         };
+         const ka_ms = engram_io.keepaliveMsEnv() catch 25;
+-        if (ka_ms > 0 and r.tables.len > 0 and r.tables[0].direct and r.tables[0].size >= page) {
+-            r.ka = engram_io.Keepalive.start(gpa, r.tables[0].fd, &r.last_io_ns, ka_ms) catch |e| blk: {
++        if (ka_ms > 0) if (keepaliveFd(r.tables, release != null)) |fd| {
++            r.ka = engram_io.Keepalive.start(gpa, fd, &r.last_io_ns, ka_ms) catch |e| blk: {
+                 if (!quiet) std.log.scoped(.dsv41).warn("engram: keepalive start failed ({t}); continuing without keepalive", .{e});
+                 break :blk null;
+             };
+             if (r.ka != null and !quiet) {
+                 std.log.scoped(.dsv41).info("engram: NVMe keepalive on (interval={d} ms, active-only, O_DIRECT)", .{ka_ms});
+             }
+-        }
++        };
+         return r;
+     }
+ 
++    fn keepaliveFd(tables: []const Table, inplace: bool) ?linux.fd_t {
++        for (tables) |t| {
++            if (t.direct and t.size >= page) return t.fd;
++            if (!inplace) break; // Packed mode uses only its first shard.
++            if (t.split) |src| if (src.scale.direct and src.scale.size >= page) return src.scale.fd;
++        }
++        return null;
++    }
++
+     pub fn reapCap(r: *const Rows) u32 {
+         return if (r.reap_batch) 64 else 1;
+     }
+@@ -203,7 +229,6 @@ pub const Rows = struct {
+     const start = engram_io.start;
+     pub const slotFor = engram_io.slotFor;
+     pub const queue = engram_io.queue;
+-    pub const readExtent = engram_io.readExtent;
+     pub const aioSubmit = engram_io.aioSubmit;
+     pub const aioReap = engram_io.aioReap;
+     pub const reapReady = engram_io.reapReady;
+@@ -227,6 +252,7 @@ pub const Rows = struct {
+                 if (li == b.table) b.unread += 1;
+                 continue;
+             }
++            if (keep) b.assemble(t);
+             for (b.rows, 0..) |x, k| {
+                 if (!keep) {
+                     t.drop(x);
+@@ -239,15 +265,22 @@ pub const Rows = struct {
+                 // the entry is this batch's (a row is in one batch at most; evictions only remove ready entries)
+                 t.map.getPtr(x).?.* = .{ .ready = s };
+             }
+-            r.gpa.free(b.rows);
+-            r.gpa.free(b.ext);
+-            r.gpa.free(b.buf);
+-            b.in_use = false;
++            b.release(r.gpa);
+         }
+     }
+ 
+     /// Layer `li`'s rows `idx` (global row ids this rank owns, any order, duplicates allowed) as bf16 [idx.len, dim].
+     pub fn rows(r: anytype, li: usize, idx: []const i64, dim: usize, out: []u16) !void {
++        return readRows(r, li, idx, dim, out, null);
++    }
++
++    /// The same reader plus the original codes, for verification even if two codes round to the same bf16.
++    pub fn rowsWithRecords(r: *Rows, li: usize, idx: []const i64, out: []u16, records: []u8) !void {
++        if (records.len != idx.len * row_bytes) return error.BadEngramRows;
++        return readRows(r, li, idx, values, out, records);
++    }
++
++    inline fn readRows(r: anytype, li: usize, idx: []const i64, dim: usize, out: []u16, records: ?[]u8) !void {
+         if (dim > values or dim % 32 != 0 or out.len != idx.len * dim) return error.BadEngramRows;
+         const t = &r.tables[li];
+         try r.unique(t, idx);
+@@ -285,6 +318,7 @@ pub const Rows = struct {
+         for (r.want.items) |bi| {
+             try r.wait(bi);
+             const b = &r.batches.items[bi];
++            b.assemble(t);
+             if (2 * @as(usize, b.taken) >= b.rows.len) b.read = true;
+             b.taken = 0;
+         }
+@@ -299,6 +333,7 @@ pub const Rows = struct {
+         // every position: its record's values through the table (scale byte of each 32 values, then the e4m3 byte)
+         for (idx, 0..) |i, p| {
+             const rec = r.recs.items[std.sort.binarySearch(u64, u, @as(u64, @intCast(i)), orderU64).?];
++            if (records) |bytes| @memcpy(bytes[p * row_bytes ..][0..row_bytes], rec[0..row_bytes]);
+             const o = out[p * dim ..][0..dim];
+             for (o, 0..) |*v, j| v.* = r.lut[@as(usize, rec[values + j / 32]) << 8 | rec[j]];
+         }
+diff --git a/zig/src/families/deepseek_v41/forward_engram.zig b/zig/src/families/deepseek_v41/forward_engram.zig
+index 9a9dd77f8..c42bd6b17 100644
+--- a/zig/src/families/deepseek_v41/forward_engram.zig
++++ b/zig/src/families/deepseek_v41/forward_engram.zig
+@@ -75,19 +75,36 @@ pub fn fillEngramRows(f: *Forward, h: *const eh.Host, L: u32, out: []u16) !void
+ /// The Engram rows' source, opened on first use (TF_DSV41_ENGRAM_DIR; TF_DSV41_ENGRAM_CACHE records a layer).
+ pub fn engramSource(f: *Forward, h: *const eh.Host) !?eh.Source {
+     if (!f.engram_opened) {
+-        f.engram_opened = true;
++        const env = @import("sys").environment;
++        const raw = env.rawText("TF_DSV41_ENGRAM_INPLACE") orelse "0";
++        const inplace = std.mem.eql(u8, raw, "1");
++        if (!inplace and !std.mem.eql(u8, raw, "0")) return error.BadEngramInplaceSetting;
++        if (inplace and @import("builtin").os.tag != .linux) return error.EngramInplaceRequiresLinux;
++        f.engram_opened = !inplace; // A failed speculative in-place open must not silently switch to synthetic rows.
+         f.engram_prefetch = try @import("sys").environment.read(bool, "TF_DSV41_ENGRAM_PREFETCH", f.engram_prefetch);
+         if (try @import("sys").environment.path("TF_DSV41_ENGRAM_DIR", @import("sys").environment.Process.get(.{}, "TF_DSV41_ENGRAM_DIR"))) |dir| {
+             const cap = try @import("env_validate.zig").engramCache(@import("sys").environment.rawText("TF_DSV41_ENGRAM_CACHE"));
+-            f.engram_rows = try er.Rows.open(f.gpa, dir, f.comm.rank(), f.comm.world(), h.layer_ids, cap);
+-            std.log.scoped(.dsv41).info("engram: rows from {s} (io_uring {s}, {d} records a layer cached)", .{ dir, if (@hasField(er.Rows, "ring") and f.engram_rows.?.ring != null) "on" else "off", cap });
+-        } else if (!quiet) std.log.scoped(.dsv41).warn("engram: TF_DSV41_ENGRAM_DIR unset: synthetic index rows (the forward gate's), not the model's table", .{});
++            f.engram_rows = if (inplace) try openReleaseRows(f, h.layer_ids, dir, cap) else try er.Rows.open(f.gpa, dir, f.comm.rank(), f.comm.world(), h.layer_ids, cap);
++            std.log.scoped(.dsv41).info("engram: rows from {s}{s} (io_uring {s}, {d} records a layer cached)", .{ dir, if (inplace) " in place" else "", if (@hasField(er.Rows, "ring") and f.engram_rows.?.ring != null) "on" else "off", cap });
++        } else if (inplace) return error.EngramInplaceNeedsDirectory else if (!quiet) std.log.scoped(.dsv41).warn("engram: TF_DSV41_ENGRAM_DIR unset: synthetic index rows (the forward gate's), not the model's table", .{});
++        f.engram_opened = true;
+         try (try hooks.gate()).open(f, h);
+     }
+     if (f.gate) |g| return hooks.set.gate.?.source(g);
+     return if (f.engram_rows) |x| x.source() else null;
+ }
+ 
++fn openReleaseRows(f: *Forward, layers: []const u32, dir: []const u8, cap: u32) !*er.Rows {
++    const et = @import("engram_tables.zig");
++    var storage: [eh.max_layers]et.Span = undefined;
++    if (layers.len > storage.len) return error.InvalidEngramSpan;
++    const spans = storage[0..layers.len];
++    for (layers, spans) |layer, *sp| sp.* = try et.rankRows(f.cfg, layer, f.comm.rank(), f.comm.world());
++    var p = try @import("pack.zig").Pack.open(f.gpa, std.Io.Threaded.global_single_threaded.io(), dir);
++    defer p.deinit();
++    return er.openInplace(f.gpa, &p, layers, spans, cap);
++}
++
+ /// TF_DSV41_ENGRAM_GATE: arms the gate for a window over `items`; false when off or too wide (rows staged instead).
+ pub fn armEngram(f: *Forward, items: []const ft.Item, fill: u32) !bool {
+     const h = f.engram orelse return false;
+diff --git a/zig/src/families/deepseek_v41/shared_test.zig b/zig/src/families/deepseek_v41/shared_test.zig
+index 3148ff955..d9f2f7a75 100644
+--- a/zig/src/families/deepseek_v41/shared_test.zig
++++ b/zig/src/families/deepseek_v41/shared_test.zig
+@@ -6,7 +6,10 @@ test {
+     _ = @import("engram_shared_test.zig");
+     if (@import("builtin").os.tag == .linux or @import("builtin").os.tag == .macos) _ = @import("engram_rows_test.zig");
+     if (@import("builtin").os.tag == .macos) _ = @import("engram_rows_darwin_test.zig");
+-    if (@import("builtin").os.tag == .linux) _ = @import("engram_dio_test.zig");
++    if (@import("builtin").os.tag == .linux) {
++        _ = @import("engram_dio_test.zig");
++        _ = @import("engram_inplace_test.zig");
++    }
+     if (@import("builtin").os.tag == .linux or @import("builtin").os.tag == .macos) _ = @import("engram_pack_test.zig");
+     if (@import("builtin").os.tag == .linux or @import("builtin").os.tag == .macos) _ = @import("engram_manifest_test.zig");
+     std.testing.refAllDecls(@import("engram_rows.zig").Rows);
+diff --git a/zig/tools/dsv41_engram_pack.zig b/zig/tools/dsv41_engram_pack.zig
+index be532c388..122d79b9c 100644
+--- a/zig/tools/dsv41_engram_pack.zig
++++ b/zig/tools/dsv41_engram_pack.zig
+@@ -10,12 +10,14 @@ const usage =
+     \\usage: tf-dsv41-engram-pack pack     RELEASE_DIR OUT_DIR [--layers 1,14] [--chunk-rows N] [--seed S] [--rank R --world W]
+     \\       tf-dsv41-engram-pack manifest RELEASE_DIR TABLES_DIR [--seed S]
+     \\       tf-dsv41-engram-pack verify   RELEASE_DIR TABLES_DIR [--layers 1,14] [--samples N] [--seed S] [--rank R --world W]
++    \\       tf-dsv41-engram-pack verify-inplace RELEASE_DIR [--packed TABLES_DIR] [--layers 1,14] [--samples N] [--seed S] --rank R --world W
+     \\RELEASE_DIR holds the release's safetensors shards, index and config.json; OUT_DIR gets engram-l<L>-r<R>of<W>.bin
+     \\(rank R of W's whole hash columns, the rows that rank reads; default rank 0 of 1, the whole table), the engram_dir
+     \\of the server, and the engram-manifest.json beside them. pack streams each table (never holding it); manifest
+     \\rebuilds the manifest for shards that already exist, proving its sampled rows against the release before it
+     \\writes; verify decodes N random rows (default 100000, plus the first and last) of each shard through the
+     \\server's reader and compares them with the release's own bytes.
++    \\verify-inplace reads Linux release rows in place and also checks the rows at the rank span's alignment boundaries.
+     \\
+ ;
+ 
+@@ -34,7 +36,8 @@ pub fn main(init: std.process.Init) !void {
+     const a = init.gpa;
+     const io = init.io;
+     const args = try init.minimal.args.toSlice(init.arena.allocator());
+-    if (args.len < 4 or !(std.mem.eql(u8, args[1], "pack") or std.mem.eql(u8, args[1], "manifest") or std.mem.eql(u8, args[1], "verify"))) {
++    const inplace = args.len >= 2 and std.mem.eql(u8, args[1], "verify-inplace");
++    if (args.len < (if (inplace) @as(usize, 3) else 4) or !(inplace or std.mem.eql(u8, args[1], "pack") or std.mem.eql(u8, args[1], "manifest") or std.mem.eql(u8, args[1], "verify"))) {
+         std.debug.print("{s}", .{usage});
+         return error.Usage;
+     }
+@@ -42,28 +45,45 @@ pub fn main(init: std.process.Init) !void {
+     var chunk: u64 = ep.default_chunk;
+     var samples: u64 = 100_000;
+     var seed: u64 = 1;
+-    var rank: u32 = 0;
+-    var world: u32 = 1;
+-    var i: usize = 4;
++    if (inplace and @import("builtin").os.tag != .linux) return error.EngramInplaceRequiresLinux;
++    var rank_arg: ?u32 = null;
++    var world_arg: ?u32 = null;
++    var packed_dir: ?[]const u8 = null;
++    var i: usize = if (inplace) 3 else 4;
+     while (i < args.len) : (i += 2) {
+         if (i + 1 >= args.len) return error.Usage;
+         const v = args[i + 1];
+-        if (std.mem.eql(u8, args[i], "--layers")) layers = try layerList(init.arena.allocator(), v) else if (std.mem.eql(u8, args[i], "--chunk-rows")) chunk = try std.fmt.parseInt(u64, v, 10) else if (std.mem.eql(u8, args[i], "--samples")) samples = try std.fmt.parseInt(u64, v, 10) else if (std.mem.eql(u8, args[i], "--seed")) seed = try std.fmt.parseInt(u64, v, 10) else if (std.mem.eql(u8, args[i], "--rank")) rank = try std.fmt.parseInt(u32, v, 10) else if (std.mem.eql(u8, args[i], "--world")) world = try std.fmt.parseInt(u32, v, 10) else return error.Usage;
++        if (std.mem.eql(u8, args[i], "--layers")) layers = try layerList(init.arena.allocator(), v) else if (!inplace and std.mem.eql(u8, args[i], "--chunk-rows")) chunk = try std.fmt.parseInt(u64, v, 10) else if (std.mem.eql(u8, args[i], "--samples")) samples = try std.fmt.parseInt(u64, v, 10) else if (std.mem.eql(u8, args[i], "--seed")) seed = try std.fmt.parseInt(u64, v, 10) else if (std.mem.eql(u8, args[i], "--rank")) rank_arg = try std.fmt.parseInt(u32, v, 10) else if (std.mem.eql(u8, args[i], "--world")) world_arg = try std.fmt.parseInt(u32, v, 10) else if (inplace and std.mem.eql(u8, args[i], "--packed")) packed_dir = v else return error.Usage;
+     }
++    if (inplace and (rank_arg == null or world_arg == null)) return error.InvalidEngramSpan;
++    const rank = rank_arg orelse 0;
++    const world = world_arg orelse 1;
++    if (inplace and rank >= world) return error.InvalidEngramSpan;
+     var pack = try host.pack.Pack.open(a, io, args[2]);
+     defer pack.deinit();
+-    const found = try ep.layersOf(a, &pack);
++    const found: []const u32 = if (inplace) &.{} else try ep.layersOf(a, &pack);
+     defer a.free(found);
+-    const ls = layers orelse found;
+-    if (ls.len == 0) return error.NoEngramTables;
++    const selected = layers orelse found;
++    if (!inplace and selected.len == 0) return error.NoEngramTables;
+     if (world == 0 or rank >= world) return error.Usage;
+     // each layer's rows for this rank: its whole hash columns under the release's own Engram geometry
+-    const cfg = try host.config.Config.read(a, io, args[2]);
++    const cfg = if (inplace) try host.config.Config.readBound(a, io, args[2], null, true) else try host.config.Config.read(a, io, args[2]);
++    const ls = if (inplace and layers == null) cfg.engram_layers.items() else selected;
++    if (ls.len == 0) return error.NoEngramTables;
++    if (inplace and (cfg.engram_vocab == 0 or cfg.engram_vocab > std.math.maxInt(u32))) return error.EngramGeometryMismatch;
++    if (inplace and world > std.math.maxInt(u32) - (cfg.engram_max_ngram - 1) * cfg.engram_heads) return error.InvalidEngramSpan;
+     const spans = try init.arena.allocator().alloc(ep.Span, ls.len);
+     for (ls, spans) |l, *sp| {
+         sp.* = try et.rankRows(&cfg, l, rank, world);
+         if (sp.total != (try ep.tableOf(&pack, l)).rows) return error.EngramGeometryMismatch;
+     }
++    if (inplace) {
++        const v = try ep.verifyInplace(a, io, &pack, packed_dir, ls, spans, samples, seed);
++        const seconds = @as(f64, @floatFromInt(v.elapsed_ns)) / std.time.ns_per_s;
++        std.debug.print("{s}: {d} rows checked, {d} differing, {d} reads, {d} bytes read, {d:.3} seconds\n", .{ if (v.bad == 0) "PASS" else "FAIL", v.rows, v.bad, v.reads, v.bytes, seconds });
++        if (v.bad != 0) return error.VerifyFailed;
++        return;
++    }
+     if (std.mem.eql(u8, args[1], "manifest")) {
+         const r = try em.manifestFor(a, io, args[2], args[3], seed);
+         std.debug.print("{s}: {d} tables, {d} sampled rows against the release\n", .{ em.filename, r.tables, r.samples });
+-- 
+2.43.0
+

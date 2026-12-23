@@ -1,0 +1,1697 @@
+From e84a1a9faee7a8868c202a34fe88e4698c29f237 Mon Sep 17 00:00:00 2001
+From: MiaAI-Lab <MiaAI-Lab@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 01:54:10 +0200
+Subject: [PATCH] 0126-dsv41-0126-prepared-only-boot
+
+---
+ build.zig                                     |   5 +-
+ zig/build/dsv41_cuda.zig                      |   3 +
+ zig/build/dsv41_shared.zig                    |   6 +-
+ zig/src/families/deepseek_v41/cuda_model.zig  |  22 +-
+ .../deepseek_v41/env_validate_test.zig        |  10 +-
+ zig/src/families/deepseek_v41/prepared.zig    |  61 +--
+ .../deepseek_v41/prepared_admission_test.zig  |  49 +++
+ .../deepseek_v41/prepared_env_test.zig        |  47 +++
+ .../deepseek_v41/prepared_geometry.zig        | 141 +++++++
+ .../families/deepseek_v41/prepared_json.zig   |  51 +++
+ .../families/deepseek_v41/prepared_only.zig   | 275 ++++++++++++
+ .../deepseek_v41/prepared_only_test.zig       | 355 ++++++++++++++++
+ .../deepseek_v41/prepared_safety_test.zig     | 393 ++++++++++++++++++
+ zig/src/platform/environment_dsv41_rules.zig  |   2 +
+ 14 files changed, 1362 insertions(+), 58 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/prepared_admission_test.zig
+ create mode 100644 zig/src/families/deepseek_v41/prepared_env_test.zig
+ create mode 100644 zig/src/families/deepseek_v41/prepared_geometry.zig
+ create mode 100644 zig/src/families/deepseek_v41/prepared_json.zig
+ create mode 100644 zig/src/families/deepseek_v41/prepared_only.zig
+ create mode 100644 zig/src/families/deepseek_v41/prepared_only_test.zig
+ create mode 100644 zig/src/families/deepseek_v41/prepared_safety_test.zig
+
+diff --git a/build.zig b/build.zig
+index 0796dbb8b..18265e416 100644
+--- a/build.zig
++++ b/build.zig
+@@ -76,7 +76,8 @@ pub fn build(b: *std.Build) void {
+     @import("zig/build/lane_halt_host.zig").steps(b);
+     @import("zig/build/lane_status_host.zig").steps(b);
+     @import("zig/build/cache_replay.zig").steps(b);
+-    @import("zig/build/dsv41_shared.zig").steps(b);
++    const selected_optimize = b.option(std.builtin.OptimizeMode, "optimize", "debug, safe, fast or small (default fast)");
++    @import("zig/build/dsv41_shared.zig").steps(b, selected_optimize orelse .Debug);
+     @import("zig/build/dsv41_cuda.zig").steps(b);
+     @import("zig/build/dsv41_state.zig").steps(b);
+     @import("zig/build/dsv41_handoff.zig").steps(b);
+@@ -101,7 +102,7 @@ pub fn build(b: *std.Build) void {
+     build_options.addOption(bool, "slide_test_hooks", slide_test_hooks);
+     // One shared module: every consumer imports the same instance, so no compilation sees two roots for one file.
+     const build_options_module = build_options.createModule();
+-    const optimize = b.option(std.builtin.OptimizeMode, "optimize", "debug, safe, fast or small (default fast)") orelse .fast;
++    const optimize = selected_optimize orelse .fast;
+     // Nemotron's draft vocabulary (zig/src/families/nemotron/draft_ids.txt), for every backend
+     const ids_files = b.addWriteFiles();
+     _ = ids_files.addCopyFile(b.path("zig/src/families/nemotron/draft_ids.txt"), "draft_ids.txt");
+diff --git a/zig/build/dsv41_cuda.zig b/zig/build/dsv41_cuda.zig
+index 5389dc980..4bb5f00dc 100644
+--- a/zig/build/dsv41_cuda.zig
++++ b/zig/build/dsv41_cuda.zig
+@@ -52,6 +52,9 @@ pub fn assemble(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
+     return m;
+ }
+ pub fn steps(b: *std.Build) void {
++    const prepared_admission = b.addRunArtifact(b.addTest(.{ .root_module = module(b, b.graph.host, "prepared_admission_test.zig", false), .filters = &.{"prepared admission:"} }));
++    prepared_admission.setCwd(b.path("."));
++    b.step("test-dsv41-prepared-admission-host", "Prepared pack ownership through actual CUDA admission refusals").dependOn(&prepared_admission.step);
+     const real = @import("dsv41_images.zig").images(b, b.option([]const u8, "dsv41-nvcc", "Optional family nvcc compiler"), b.option([]const u8, "dsv41-fatbins", "Optional complete family prebuilt image directory"));
+     _ = @import("dsv41_images.zig").module(b, b.graph.host, .Debug, runtime(b, b.graph.host, false), null);
+     const check_target = b.resolveTargetQuery(.{ .cpu_arch = b.graph.host.result.cpu.arch, .os_tag = .linux, .abi = .gnu });
+diff --git a/zig/build/dsv41_shared.zig b/zig/build/dsv41_shared.zig
+index f599252ec..93d78ae93 100644
+--- a/zig/build/dsv41_shared.zig
++++ b/zig/build/dsv41_shared.zig
+@@ -11,9 +11,13 @@ pub fn moduleAt(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
+     const canon = b.createModule(.{ .root_source_file = b.path("zig/src/cluster/canon.zig"), .target = target, .optimize = optimize });
+     return b.createModule(.{ .root_source_file = b.path(b.fmt("zig/src/families/deepseek_v41/{s}", .{file})), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{ .{ .name = "core", .module = core }, .{ .name = "lanes", .module = lanes }, .{ .name = "canon", .module = canon }, .{ .name = "mesh", .module = @import("mesh.zig").module(b, target, optimize, canon) } } });
+ }
+-pub fn steps(b: *std.Build) void {
++pub fn steps(b: *std.Build, prepared_optimize: std.builtin.OptimizeMode) void {
+     const env_tests = b.addRunArtifact(b.addTest(.{ .root_module = module(b, b.graph.host, "env_validate.zig") }));
+     b.step("test-dsv41-env-host", "Named DeepSeek environment refusals and unchanged valid forms").dependOn(&env_tests.step);
++    const prepared_tests = b.addRunArtifact(b.addTest(.{ .root_module = moduleAt(b, b.graph.host, prepared_optimize, "prepared_only_test.zig") }));
++    prepared_tests.setCwd(b.path("."));
++    prepared_tests.setEnvironmentVariable("TF_DSV41_PREPARED_ONLY", "0");
++    b.step("test-dsv41-prepared-host", "Prepared-only selection, integrity and checkpoint-free identity").dependOn(&prepared_tests.step);
+     const reads = b.addTest(.{ .root_module = module(b, b.graph.host, "pack.zig"), .filters = &.{"DeepSeek pack reads:"} });
+     const read_step = b.step("test-dsv41-direct-host", "Pack direct and buffered bytes against mappings without devices");
+     inline for (.{ "0", "1" }) |mode| {
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index d1d7c534d..970c2249d 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -36,7 +36,6 @@ const l2pf_mod = @import("l2pf.zig");
+ const iface = @import("draft/iface.zig");
+ const cuda_stage = @import("cuda_stage.zig");
+ const stage = @import("stage_range.zig");
+-
+ /// The files `boot` opens under TF_DSV41_ASSETS, and the refusal that names them when it is unset (serve_engine.zig).
+ pub const asset_names = struct {
+     pub const rope = "rope.bin";
+@@ -44,7 +43,6 @@ pub const asset_names = struct {
+     pub const aot = "aot";
+     pub const unset = "TF_DSV41_ASSETS: the dir with " ++ rope ++ ", " ++ token_map ++ " and " ++ aot ++ "/ (cuda_model.zig)";
+ };
+-
+ pub const Options = struct {
+     drafts: bool = true,
+     /// rows a prefill window takes (the decode buckets the plan sizes for) when the prompt runs as decode windows
+@@ -60,9 +58,7 @@ pub const Options = struct {
+     /// TP=1 or TP=2 front stage (layers 0..31 + embedding, CED prefill + graphed decode) feeding a Metal tail
+     front_stage: bool = false,
+ };
+-
+ pub const frontStageEnv = cuda_stage.frontStageEnv;
+-
+ /// TF_DSV41_LAYERS=<lo>-<hi>: load and run only that backbone prefix (a reference prefix's model; null: every layer)
+ pub fn layersEnv(gpa: std.mem.Allocator) !?[]const u32 {
+     const lo, const hi = (try @import("sys").environment.range("TF_DSV41_LAYERS", @import("sys").environment.rawText("TF_DSV41_LAYERS"))) orelse return null;
+@@ -70,17 +66,14 @@ pub fn layersEnv(gpa: std.mem.Allocator) !?[]const u32 {
+     for (ls, 0..) |*l, i| l.* = lo + @as(u32, @intCast(i));
+     return ls;
+ }
+-
+ /// TF_DSV41_CONTEXT: the slot's positions; null: block.Options' 4,096
+ pub fn contextEnv() !?i64 {
+     return @import("sys").environment.read(?i64, "TF_DSV41_CONTEXT", null);
+ }
+-
+ /// TF_DSV41_OWN_PREFILL=0: prompts as 16-row decode windows (every rank must agree: the plans differ)
+ pub fn ownPrefillEnv() !bool {
+     return @import("sys").environment.read(bool, "TF_DSV41_OWN_PREFILL", true);
+ }
+-
+ pub const Model = struct {
+     gpa: std.mem.Allocator,
+     retained_next: ?*Model = null,
+@@ -130,7 +123,6 @@ pub const Model = struct {
+     grammar: ?*gg.Masks = null,
+     /// TF_DSV41_L2PF (l2pf.zig): the filled prefetch tables and the runner's side stream
+     l2pf: ?*l2pf_mod.L2pf = null,
+-
+     /// The served engine's DSpark pass: several slots' (slot_pass), else the one-slot pass; null without drafts.
+     pub fn draftPass(m: *Model) ?iface.Pass {
+         if (m.slot_pass) |x| return x.pass();
+@@ -245,16 +237,21 @@ pub const Model = struct {
+         if (o.stage_rank != null) so.enabled = false;
+         // rank 0's --prompt-cache-gib (or variable) on every rank: one resident limit, the same evictions
+         so.resident_bytes = try @import("session_budget.zig").agree(&m.session.plan, so.resident_bytes, o.prompt_cache_gib);
+-        m.cfg = try Config.readBound(gpa, io, pack_dir, o.bound, false);
++        var prepared_boot = try @import("prepared_only.zig").fromEnv(gpa, io, m.tcfg.rank, world, cuda_stage.isStaged(o));
++        defer if (prepared_boot) |*b| b.deinit();
++        var cache: ?prepared.Cache = if (prepared_boot) |*b| b.takeCache() else null;
++        defer if (cache) |*c| c.deinit();
++        m.cfg = if (prepared_boot) |b| b.cfg else try Config.readBound(gpa, io, pack_dir, o.bound, false);
+         // the release's FP8 blocks parse (Metal runs them); refused here, before any pack or launch on CUDA
+         try @import("cuda_format.zig").admit(&m.kernels, &m.ctx, io, &m.cfg, m.tcfg.rank, world);
+         try @import("block_admission.zig").serving(&m.cfg, world);
+         if (o.own_prefill) try @import("block_admission.zig").nativePrefill(&m.cfg, world);
+-        m.pack = if (o.bound) |b| try Pack.openBound(gpa, io, b) else try Pack.open(gpa, io, pack_dir);
++        m.pack = if (prepared_boot) |*b| b.takePack() else if (o.bound) |b| try Pack.openBound(gpa, io, b) else try Pack.open(gpa, io, pack_dir);
+         const backbone = try cuda_stage.backboneLayers(a, &m.cfg, o);
+         var ds: [8]u32 = undefined;
+         const blocks = if (o.drafts) try std.mem.concat(a, u32, &.{ backbone, dspark_emit.blocks(&m.cfg, &ds) }) else backbone;
+         const float_linear = try @import("serve_knobs.zig").floatLinear(&@import("serve_knobs.zig").env);
++        if (prepared_boot) |*b| try b.check(try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts, vision.bias));
+         m.pl = try cuda_stage.buildPlan(gpa, &m.cfg, &m.pack, m.tcfg.rank, world, blocks, o, float_linear);
+         try load.admitPlan(io, &m.cfg, &m.pack, &m.pl);
+         const engram_wkv_shard = world > 1 and try @import("sys").environment.read(bool, "TF_DSV41_ENGRAM_WKV_SHARD", true);
+@@ -266,8 +263,7 @@ pub const Model = struct {
+         }; // no weights check reads the digests here (load.zig)
+         if (engram_wkv_shard and m.tcfg.rank == 0) std.log.info("engram wkv: output-column sharded across {d} ranks (TF_DSV41_ENGRAM_WKV_SHARD=1)", .{world});
+         // TF_DSV41_PREPARED (prepared.zig): each layer's host images read back instead of rebuilt from the pack
+-        var cache = if (cuda_stage.isStaged(o)) null else try prepared.Cache.fromEnv(gpa, io, &m.pack, try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts, vision.bias));
+-        defer if (cache) |*c| c.deinit();
++        if (prepared_boot == null and !cuda_stage.isStaged(o)) cache = try prepared.Cache.fromEnv(gpa, io, &m.pack, try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts, vision.bias));
+         var t_build: i96 = 0;
+         var t_upload: i96 = 0;
+         const t_load = std.Io.Clock.awake.now(io).toNanoseconds();
+@@ -319,7 +315,7 @@ pub const Model = struct {
+             t_build += t1 - t0;
+             t_upload += std.Io.Clock.awake.now(io).toNanoseconds() - t1;
+         }
+-        @import("core").checkpoint.cache.files(io, m.pack.dir, m.pack.files.items);
++        if (prepared_boot == null) @import("core").checkpoint.cache.files(io, m.pack.dir, m.pack.files.items);
+         const ms = struct {
+             fn of(ns: i96) f64 {
+                 return @as(f64, @floatFromInt(ns)) / 1e6;
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index cf820207f..bde032ccc 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 124, 75, 45, 54 }, counts);
++    try t.expectEqual([4]usize{ 126, 75, 45, 55 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+@@ -222,3 +222,11 @@ test "DeepSeek strict env: opening an Engram directory rejects a present blank c
+     // Without ENGRAM_DIR the cache reader is not called and the shared startup blank default remains unchanged.
+     try t.expectEqual(@as(?u64, null), try e.parse("TF_DSV41_ENGRAM_CACHE", ""));
+ }
++
++test "DeepSeek strict env: prepared-only is opt-in and its selector accepts a complete hexadecimal key" {
++    try t.expect(!try e.value(bool, "TF_DSV41_PREPARED_ONLY", null, false));
++    try t.expect(!try e.value(bool, "TF_DSV41_PREPARED_ONLY", "0", false));
++    try check("TF_DSV41_PREPARED_ONLY", "1", true);
++    try check("TF_DSV41_PREPARED_ONLY", "2", false);
++    try check("TF_DSV41_PREPARED_KEY", "00000000000000000000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", true);
++}
+diff --git a/zig/src/families/deepseek_v41/prepared.zig b/zig/src/families/deepseek_v41/prepared.zig
+index 4791ef72e..5c8bea352 100644
+--- a/zig/src/families/deepseek_v41/prepared.zig
++++ b/zig/src/families/deepseek_v41/prepared.zig
+@@ -9,7 +9,7 @@ const Allocator = std.mem.Allocator;
+ 
+ const magic = "TFDSV41P";
+ // the image layout; the pack identity's v3 framing moves every key's folder, so old folders are never read
+-const version: u32 = 2;
++pub const version: u32 = 2;
+ const page: u64 = 4096;
+ 
+ /// What the images depend on besides the pack's bytes.
+@@ -47,6 +47,13 @@ test "a serving key carries the release format and its rank's cuts; EXL3 keys ke
+ /// The builders' source, so a change to how images are made never reads an old folder.
+ const sources = [_][]const u8{ @embedFile("named.zig"), @embedFile("plan.zig"), @embedFile("partition.zig"), @embedFile("stage.zig"), @embedFile("pack.zig"), @embedFile("pack_read.zig"), @embedFile("projection.zig"), @embedFile("names.zig"), @embedFile("plan_release.zig"), @embedFile("stage_release.zig"), @embedFile("release_shard.zig"), @import("core").exl3_layout.source_bytes, @import("prepare.zig").source_bytes };
+ 
++pub fn sourcesDigest() [32]u8 {
++    var h = std.crypto.hash.sha2.Sha256.init(.{});
++    for (sources) |s| h.update(s);
++    for ([_][]const u8{ @embedFile("prepared_only.zig"), @embedFile("prepared_geometry.zig"), @embedFile("prepared_json.zig"), @embedFile("config.zig") }) |s| h.update(s);
++    return h.finalResult();
++}
++
+ pub const Stats = struct { hits: u32 = 0, misses: u32 = 0, written: u32 = 0, read_bytes: u64 = 0, read_ns: u64 = 0, write_ns: u64 = 0 };
+ 
+ pub const Cache = struct {
+@@ -56,6 +63,7 @@ pub const Cache = struct {
+     root: []u8,
+     write: bool,
+     verify: bool,
++    only: bool = false,
+     /// The pack's content identity the key holds for other owners (``packDigest`` reuses verified digests)
+     pack_digest: [32]u8,
+     stats: Stats = .{},
+@@ -63,7 +71,12 @@ pub const Cache = struct {
+     /// The cache TF_DSV41_PREPARED names, or null when unset.
+     pub fn fromEnv(gpa: Allocator, io: Io, p: *const pack_mod.Pack, key: Key) !?Cache {
+         const dir = (try @import("sys").environment.path("TF_DSV41_PREPARED", @import("sys").environment.Process.get(.{}, "TF_DSV41_PREPARED"))) orelse return null;
+-        return try open(gpa, io, dir, try packDigest(io, p), key, try @import("sys").environment.read(bool, "TF_DSV41_PREPARED_WRITE", false), try @import("sys").environment.read(bool, "TF_DSV41_PREPARED_VERIFY", false));
++        var c = try open(gpa, io, dir, try packDigest(io, p), key, try @import("sys").environment.read(bool, "TF_DSV41_PREPARED_WRITE", false), try @import("sys").environment.read(bool, "TF_DSV41_PREPARED_VERIFY", false));
++        errdefer c.deinit();
++        @import("prepared_only.zig").write(&c, p, key) catch |err| {
++            if (!quiet) std.log.warn("dsv41 prepared: manifest publication failed ({t}); checkpoint loading continues", .{err});
++        };
++        return c;
+     }
+ 
+     pub fn open(gpa: Allocator, io: Io, dir: []const u8, pack_digest: [32]u8, key: Key, write: bool, verify: bool) !Cache {
+@@ -117,12 +130,14 @@ pub const Cache = struct {
+         var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+         const t0 = Io.Clock.awake.now(c.io).toNanoseconds();
+         const file = Io.Dir.cwd().openFile(c.io, try c.path(&pbuf, tag, ""), .{}) catch {
++            if (c.only) return @import("prepared_only.zig").entryFailure(tag);
+             c.stats.misses += 1;
+             return false;
+         };
+         defer file.close(c.io);
+         defer @import("core").checkpoint.cache.drop(file);
+-        const got = readInto(b.gpa, c.io, file, b, c.verify, expected) catch |e| {
++        const got = readInto(b.gpa, c.io, file, b, c.verify or c.only, expected) catch |e| {
++            if (c.only) return @import("prepared_only.zig").entryFailure(tag);
+             if (!quiet) std.log.warn("dsv41 prepared: {s} unusable ({t}); building it from the pack", .{ pbuf[0 .. c.root.len + tag.len + 5], e });
+             c.stats.misses += 1;
+             return false;
+@@ -492,25 +507,6 @@ test "prepared metadata corruption is a clean miss with no partial publication"
+     }
+ }
+ 
+-test "Pack identity: a boot with the prepared cache reads the pack's bytes once, not again for sessions" {
+-    const a = std.testing.allocator;
+-    const io = std.testing.io;
+-    var tmp = std.testing.tmpDir(.{});
+-    defer tmp.cleanup();
+-    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+-    defer a.free(root);
+-    var pack = pack_mod.Pack.init(a);
+-    defer pack.deinit();
+-    pack.dir = "/nonexistent-dsv41-pack";
+-    try pack.files.append(pack.arena.allocator(), "absent.safetensors");
+-    const key: Key = .{ .rank = 0, .world = 1, .o_groups = 1, .blocks = &.{}, .dspark = false };
+-    var cache = try Cache.open(a, io, root, @splat(7), key, false, false);
+-    defer cache.deinit();
+-    const want: [32]u8 = @splat(7);
+-    try std.testing.expectEqualSlices(u8, &want, &try packIdentity(io, &pack, &cache));
+-    try std.testing.expectError(error.FileNotFound, packIdentity(io, &pack, null));
+-}
+-
+ test "prepared digest: cold reads every shard and warm reads none" {
+     try @import("prepared_digest_test.zig").reuse(packDigestWithCache, ShardReader);
+ }
+@@ -569,25 +565,8 @@ test "prepared digest: v3 identity moves the folder and images keep their versio
+     try std.testing.expectEqual(@as(usize, 0), miss.out.items.len);
+ }
+ 
+-test "prepared: a release key moves with its resolved cuts, even at the same shape" {
+-    const gpa = std.testing.allocator;
+-    const io = std.testing.io;
+-    var c: @import("config.zig").Config = .{};
+-    c.format = .release_fp8;
+-    const cuts = try @import("release_shard.zig").Cuts.of(&c, 1, 4);
+-    var moved = cuts;
+-    moved.width.lo += 64;
+-    const digest: [32]u8 = @splat(7);
+-    var roots: [3][]const u8 = undefined;
+-    for ([_]?@import("release_shard.zig").Cuts{ cuts, moved, cuts }, &roots) |k, *r| {
+-        const key: Key = .{ .rank = 1, .world = 4, .o_groups = 8, .blocks = &.{ 0, 1 }, .dspark = false, .format = .release_fp8, .cuts = k };
+-        var cache = try Cache.open(gpa, io, "/nonexistent-prepared", digest, key, false, false);
+-        r.* = try gpa.dupe(u8, cache.root);
+-        cache.deinit();
+-    }
+-    defer for (roots) |r| gpa.free(r);
+-    try std.testing.expect(!std.mem.eql(u8, roots[0], roots[1]));
+-    try std.testing.expectEqualStrings(roots[0], roots[2]);
++test {
++    _ = @import("prepared_only_test.zig");
+ }
+ 
+ test "prepared key: the image bias gets its own folder; a text-only key keeps its name" {
+diff --git a/zig/src/families/deepseek_v41/prepared_admission_test.zig b/zig/src/families/deepseek_v41/prepared_admission_test.zig
+new file mode 100644
+index 000000000..3962a2cf9
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/prepared_admission_test.zig
+@@ -0,0 +1,49 @@
++const std = @import("std");
++const only = @import("prepared_only.zig");
++const fixture = @import("prepared_only_test.zig");
++const prepared = @import("prepared.zig");
++const cuda_format = @import("cuda_format.zig");
++const admission = @import("block_admission.zig");
++const a = std.testing.allocator;
++const io = std.testing.io;
++const t = std.testing;
++
++fn refuse(gpa: std.mem.Allocator, root: []const u8, which: u32, world: u32) !void {
++    var boot = try only.open(gpa, io, root, 0, world, null);
++    defer boot.deinit();
++    var cache = boot.takeCache();
++    defer cache.deinit();
++    var kernels: @import("dsv41_kernels").Kernels = undefined;
++    var ctx: @import("cuda").Context = undefined;
++    switch (which) {
++        0 => try t.expectError(error.UnsupportedCheckpoint, cuda_format.admit(&kernels, &ctx, io, &boot.cfg, 0, world)),
++        1 => try t.expectError(error.BadWorld, admission.serving(&boot.cfg, world)),
++        2 => try t.expectError(error.UnsupportedPrefillHeads, admission.nativePrefill(&boot.cfg, world)),
++        else => unreachable,
++    }
++    try t.expect(boot.owns_pack and !boot.owns_cache);
++}
++
++test "prepared admission: each real pre-transfer refusal releases the arena, including allocation failures" {
++    const env = struct {
++        extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
++        extern "c" fn unsetenv([*:0]const u8) c_int;
++    };
++    defer _ = env.unsetenv("TF_DSV41_RELEASE_PREVIEW");
++    _ = env.setenv("TF_DSV41_RELEASE_PREVIEW", "0", 1);
++    for ([_]u32{ 4, 3, 8 }, 0..) |world, which| {
++        var tmp = t.tmpDir(.{});
++        defer tmp.cleanup();
++        const root = try tmp.dir.realPathFileAlloc(io, ".", a);
++        defer a.free(root);
++        const config = if (which == 0) @embedFile("fixtures/flash1017-config.json") else @embedFile("fixtures/config.json");
++        const cfg = try @import("config.zig").Config.parse(a, config);
++        const key = try prepared.keyFor(&cfg, 0, world, &.{0}, false, false);
++        var cache = try fixture.publishConfig(&tmp, root, key, config);
++        defer cache.deinit();
++        const descriptors = try fixture.descriptorCount();
++        try refuse(a, root, @intCast(which), world);
++        try t.checkAllAllocationFailures(a, refuse, .{ root, @as(u32, @intCast(which)), world });
++        try t.expectEqual(descriptors, try fixture.descriptorCount());
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/prepared_env_test.zig b/zig/src/families/deepseek_v41/prepared_env_test.zig
+new file mode 100644
+index 000000000..dba87d35d
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/prepared_env_test.zig
+@@ -0,0 +1,47 @@
++const std = @import("std");
++const a = std.testing.allocator;
++const env = @import("sys").env;
++const names = [_][:0]const u8{
++    "TF_DSV41_PREPARED_ONLY",  "TF_DSV41_PREPARED_KEY",    "TF_DSV41_PREPARED",
++    "TF_DSV41_PREPARED_WRITE", "TF_DSV41_PREPARED_VERIFY", "TF_LOAD_DIRECT",
++};
++
++pub const Scope = struct {
++    values: [names.len]?[:0]u8 = @splat(null),
++
++    pub fn init() !Scope {
++        // Zig 0.17's debug Io must scan its startup environment before libc unsetenv inserts a null entry.
++        _ = std.debug.lockStderr(&.{});
++        std.debug.unlockStderr();
++        var scope: Scope = .{};
++        errdefer for (scope.values) |value| {
++            if (value) |raw| a.free(raw);
++        };
++        for (names, &scope.values) |name, *value| {
++            if (@import("sys").getenv(name)) |raw| value.* = try a.dupeSentinel(u8, raw, 0);
++        }
++        errdefer scope.restore();
++        for (names) |name| try unset(name);
++        return scope;
++    }
++
++    pub fn deinit(scope: *Scope) void {
++        scope.restore();
++        for (scope.values) |value| if (value) |raw| a.free(raw);
++    }
++
++    fn restore(scope: *const Scope) void {
++        for (names, scope.values) |name, value| {
++            const rc = if (value) |raw| env.setenv(name, raw, 1) else env.unsetenv(name);
++            if (rc != 0) @panic("failed to restore prepared test environment");
++        }
++    }
++};
++
++pub fn set(name: [:0]const u8, value: [:0]const u8) !void {
++    try std.testing.expectEqual(@as(c_int, 0), env.setenv(name, value, 1));
++}
++
++pub fn unset(name: [:0]const u8) !void {
++    try std.testing.expectEqual(@as(c_int, 0), env.unsetenv(name));
++}
+diff --git a/zig/src/families/deepseek_v41/prepared_geometry.zig b/zig/src/families/deepseek_v41/prepared_geometry.zig
+new file mode 100644
+index 000000000..79054a97d
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/prepared_geometry.zig
+@@ -0,0 +1,141 @@
++const std = @import("std");
++const pk = @import("pack.zig");
++const names = @import("names.zig");
++const Config = @import("config.zig").Config;
++const exl3 = @import("core").exl3_layout;
++
++pub const File = struct { name: []const u8, size: u64, data_start: u64 };
++
++pub fn file(f: File) !void {
++    if (f.name.len == 0 or f.name.len > 255 or std.mem.indexOfAny(u8, f.name, "/\\\x00") != null or
++        std.mem.eql(u8, f.name, ".") or std.mem.eql(u8, f.name, "..") or
++        f.data_start < 8 or f.data_start > f.size) return error.BadPreparedManifest;
++}
++
++pub fn tensor(c: *const Config, name: []const u8, i: pk.Info, files: []const File) !void {
++    if (name.len == 0 or name.len > 255 or i.file >= files.len or i.rank > 4)
++        return error.BadPreparedManifest;
++    var size: u64 = i.dtype.size();
++    for (i.shape[0..i.rank]) |d| {
++        if (d == 0 or d > std.math.maxInt(u32)) return error.BadPreparedManifest;
++        size = std.math.mul(u64, size, d) catch return error.BadPreparedManifest;
++    }
++    for (i.shape[i.rank..]) |d| if (d != 1) return error.BadPreparedManifest;
++    const f = files[i.file];
++    const end = std.math.add(u64, i.start, i.nbytes) catch return error.BadPreparedManifest;
++    if (size != i.nbytes or end > f.size or i.start < f.data_start or
++        size > std.math.maxInt(usize) or size > std.math.maxInt(i64)) return error.BadPreparedManifest;
++    try model(c, name, i);
++}
++
++fn native(i: pk.Info, s: names.NativeSpec) !void {
++    if (!s.store.accepts(i.dtype) or i.rank != s.rank) return error.BadPreparedManifest;
++    for (s.dims(), i.dims()) |want, have| if (want != have) return error.BadPreparedManifest;
++}
++
++fn projection(c: *const Config, i: pk.Info, suffix: []const u8, k: u32, n: u32) !void {
++    const ok = if (std.mem.eql(u8, suffix, "weight")) blk: {
++        if (c.format == .release_fp8 and i.dtype == .i8) break :blk i.is(.i8, &.{ n, k / 2 });
++        break :blk i.rank == 2 and i.shape[0] == n and i.shape[1] == k and
++            (i.dtype == .bf16 or (c.format == .release_fp8 and i.dtype == .f8_e4m3));
++    } else if (std.mem.eql(u8, suffix, "trellis")) blk: {
++        if (i.dtype != .i16) break :blk false;
++        const g = exl3.Group.fromShape(i.dims()) catch return error.BadPreparedManifest;
++        break :blk g.k() == k and g.n() == n;
++    } else if (std.mem.eql(u8, suffix, "suh")) i.is(.f16, &.{k}) else if (std.mem.eql(u8, suffix, "svh"))
++        i.is(.f16, &.{n})
++    else if (std.mem.eql(u8, suffix, "su")) i.is(.i16, &.{k / 16}) else if (std.mem.eql(u8, suffix, "sv"))
++        i.is(.i16, &.{n / 16})
++    else if (std.mem.eql(u8, suffix, "scale"))
++        i.is(.f8_e8m0, &.{ (n + 31) / 32, (k + 31) / 32 }) or i.is(.f8_e8m0, &.{ n, k / 32 })
++    else
++        true;
++    if (!ok) return error.BadPreparedManifest;
++}
++
++fn projected(c: *const Config, name: []const u8, i: pk.Info, prefix: []const u8, k: u32, n: u32) !bool {
++    if (!std.mem.startsWith(u8, name, prefix) or name.len <= prefix.len or name[prefix.len] != '.') return false;
++    try projection(c, i, name[prefix.len + 1 ..], k, n);
++    return true;
++}
++
++fn model(c: *const Config, name: []const u8, i: pk.Info) !void {
++    if (std.mem.startsWith(u8, name, "layers.")) {
++        const rest = name["layers.".len..];
++        const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return error.BadPreparedManifest;
++        const layer = std.fmt.parseInt(u32, rest[0..dot], 10) catch return error.BadPreparedManifest;
++        if (layer >= c.layers) return error.BadPreparedManifest;
++        const suffix = rest[dot + 1 ..];
++        if (std.mem.eql(u8, suffix, "engram.embed.weight") or std.mem.eql(u8, suffix, "engram.embed.scale")) {
++            const idx = std.mem.indexOfScalar(u32, c.engram_layers.items(), layer) orelse return error.BadPreparedManifest;
++            const weight = std.mem.endsWith(u8, suffix, "weight");
++            if (!i.is(if (weight) .f8_e4m3 else .f8_e8m0, &.{ @intCast(c.engram_rows.items()[idx]), if (weight) 256 else 8 }))
++                return error.BadPreparedManifest;
++            return;
++        }
++    }
++    const bound = @max(c.vocab, c.heads * c.head_dim);
++    for (i.dims()) |d| if (d > bound) return error.BadPreparedManifest;
++    for ((try names.topNatives(c)).items()) |s| if (std.mem.eql(u8, name, s.suffix)) return native(i, s);
++    if (try projected(c, name, i, "head", c.hidden, c.vocab)) return;
++    const mtp = std.mem.startsWith(u8, name, "mtp.");
++    if (!mtp and !std.mem.startsWith(u8, name, "layers.")) return;
++    const rest = name[if (mtp) @as(usize, 4) else 7..];
++    const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return error.BadPreparedManifest;
++    const index = std.fmt.parseInt(u32, rest[0..dot], 10) catch return error.BadPreparedManifest;
++    if (index >= (if (mtp) c.mtp_layers else c.layers)) return error.BadPreparedManifest;
++    const layer = if (mtp) c.layers + index else index;
++    const suffix = rest[dot + 1 ..];
++    for ((try names.blockNatives(c, layer)).items()) |s| if (std.mem.eql(u8, suffix, s.suffix)) return native(i, s);
++    if (mtp) for ((try names.dsparkNatives(c)).items()) |s| {
++        if (std.mem.eql(u8, suffix, s.suffix)) return native(i, s);
++    };
++    if (mtp and std.mem.eql(u8, suffix, "confidence_head.proj.weight")) {
++        if (!names.Store.param.accepts(i.dtype) or
++            i.nbytes / i.dtype.size() != @as(u64, c.hidden) + c.dspark_markov_rank)
++            return error.BadPreparedManifest;
++        return;
++    }
++    if (std.mem.startsWith(u8, suffix, "ffn.experts.")) {
++        const tail = suffix["ffn.experts.".len..];
++        const sep = std.mem.indexOfScalar(u8, tail, '.') orelse return error.BadPreparedManifest;
++        const expert = std.fmt.parseInt(u32, tail[0..sep], 10) catch return error.BadPreparedManifest;
++        if (expert >= c.expertsOf(layer).count) return error.BadPreparedManifest;
++        inline for (std.meta.tags(names.ExpertProj)) |p| {
++            const kn = p.kn(c);
++            if (try projected(c, tail[sep + 1 ..], i, @tagName(p), kn[0], kn[1])) return;
++        }
++        return error.BadPreparedManifest;
++    }
++    if (c.format == .exl3) {
++        for ((try names.blockGroups(c, layer, 0, 1, true)).items()) |s| {
++            if (c.isBackbone(layer)) if (names.plainOf(s)) |plain| {
++                if (std.mem.eql(u8, suffix, plain.suffix)) return native(i, plain);
++            };
++            var buf: [128]u8 = undefined;
++            const prefix = if (s.proj == .wo_a) try std.fmt.bufPrint(&buf, "{s}.{d}", .{ s.suffix, s.slice }) else s.suffix;
++            if (try projected(c, suffix, i, prefix, s.k, s.n)) return;
++        }
++    } else {
++        for ((try names.releaseBlocks(c, layer, true)).items()) |s| {
++            const k = if (s.proj == .engram_wkv) c.hashCols() * c.engram_head_dim else s.k;
++            const n = if (s.proj == .engram_wkv) (c.hc_mult + 1) * c.hidden else if (s.proj == .wo_a) c.o_groups * s.n else s.n;
++            if (try projected(c, suffix, i, s.suffix, k, n)) return;
++        }
++    }
++}
++
++pub fn ranges(a: std.mem.Allocator, infos: []const pk.Info) !void {
++    const sorted = try a.dupe(pk.Info, infos);
++    defer a.free(sorted);
++    std.mem.sort(pk.Info, sorted, {}, struct {
++        fn less(_: void, l: pk.Info, r: pk.Info) bool {
++            return if (l.file == r.file) l.start < r.start else l.file < r.file;
++        }
++    }.less);
++    var previous: ?pk.Info = null;
++    for (sorted) |i| {
++        if (previous) |p| if (p.file == i.file and i.start -| p.start < p.nbytes) return error.BadPreparedManifest;
++        previous = i;
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/prepared_json.zig b/zig/src/families/deepseek_v41/prepared_json.zig
+new file mode 100644
+index 000000000..11fd8cf64
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/prepared_json.zig
+@@ -0,0 +1,51 @@
++const std = @import("std");
++
++pub const manifest_limit = 1 << 28;
++pub const config_limit = 1 << 24;
++pub const depth_limit = 64;
++pub const item_limit = 1 << 24;
++
++pub fn check(bytes: []const u8, size_limit: usize) !void {
++    if (bytes.len > size_limit) return error.PreparedJsonTooLarge;
++    var stack: [depth_limit]u8 = undefined;
++    var depth: usize = 0;
++    var items: usize = 0;
++    var quoted = false;
++    var escaped = false;
++    for (bytes) |c| {
++        if (quoted) {
++            if (escaped) escaped = false else if (c == '\\') escaped = true else if (c == '"') quoted = false;
++            continue;
++        }
++        switch (c) {
++            '"' => quoted = true,
++            '{', '[' => {
++                if (depth == stack.len) return error.PreparedJsonTooDeep;
++                stack[depth] = c;
++                depth += 1;
++                items += 1;
++            },
++            '}', ']' => {
++                if (depth == 0) return error.BadPreparedManifest;
++                depth -= 1;
++                if (stack[depth] != (if (c == '}') @as(u8, '{') else '[')) return error.BadPreparedManifest;
++            },
++            ',', ':' => items += 1,
++            else => {},
++        }
++        if (items > item_limit) return error.PreparedJsonTooLarge;
++    }
++    if (quoted or depth != 0) return error.BadPreparedManifest;
++}
++
++test "prepared JSON bounds depth before parsing, including escaped strings and exact boundary" {
++    const t = std.testing;
++    var bytes: [2 * (depth_limit + 1)]u8 = undefined;
++    @memset(bytes[0 .. depth_limit + 1], '[');
++    @memset(bytes[depth_limit + 1 ..], ']');
++    try t.expectError(error.PreparedJsonTooDeep, check(&bytes, bytes.len));
++    try check(bytes[1 .. bytes.len - 1], bytes.len);
++    try check("{\"ignored\":\"[\\\"{\\\\\"}", 100);
++    try t.expectError(error.PreparedJsonTooLarge, check("{}", 1));
++    try t.expectError(error.BadPreparedManifest, check("{]", 100));
++}
+diff --git a/zig/src/families/deepseek_v41/prepared_only.zig b/zig/src/families/deepseek_v41/prepared_only.zig
+new file mode 100644
+index 000000000..720dbc5b8
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/prepared_only.zig
+@@ -0,0 +1,275 @@
++//! Self-describing prepared folders and checkpoint-free rank boot.
++const std = @import("std");
++const prepared = @import("prepared.zig");
++const pk = @import("pack.zig");
++const Config = @import("config.zig").Config;
++const Io = std.Io;
++const Allocator = std.mem.Allocator;
++const quiet = @import("builtin").is_test;
++const json = @import("prepared_json.zig");
++const geometry = @import("prepared_geometry.zig");
++
++pub const Tensor = struct { name: []const u8, info: pk.Info, marker: ?u32 = null };
++pub const Manifest = struct {
++    version: u32 = 2,
++    image_version: u32 = prepared.version,
++    sources: [32]u8,
++    pack_digest: [32]u8,
++    key: prepared.Key,
++    config_json: []const u8,
++    files: []const geometry.File,
++    tensors: []const Tensor,
++};
++
++pub fn enabled() !bool {
++    return @import("sys").environment.read(bool, "TF_DSV41_PREPARED_ONLY", false);
++}
++
++pub fn entryFailure(tag: []const u8) error{PreparedEntryVerificationFailed} {
++    if (!quiet) std.log.err("prepared-only: entry {s} failed verification; restore the checkpoint to rebuild", .{tag});
++    return error.PreparedEntryVerificationFailed;
++}
++
++fn validHex(hex: []const u8) bool {
++    if (hex.len != 64) return false;
++    for (hex) |c| if (!std.ascii.isHex(c)) return false;
++    return true;
++}
++
++pub fn select(a: Allocator, io: Io, dir: []const u8, rank: u32, explicit: ?[]const u8) ![]u8 {
++    if (explicit) |hex| {
++        if (!validHex(hex)) return error.InvalidPreparedKey;
++        const lower = try a.dupe(u8, hex);
++        defer a.free(lower);
++        for (lower) |*c| c.* = std.ascii.toLower(c.*);
++        return std.fmt.allocPrint(a, "{s}/{s}/rank{d}", .{ dir, lower, rank });
++    }
++    var parent = Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return error.NoPreparedKey;
++    defer parent.close(io);
++    var found: ?[]u8 = null;
++    errdefer if (found) |s| a.free(s);
++    var it = parent.iterate();
++    while (try it.next(io)) |e| {
++        if (e.kind != .directory or !validHex(e.name)) continue;
++        var buf: [96]u8 = undefined;
++        const child = try std.fmt.bufPrint(&buf, "{s}/rank{d}", .{ e.name, rank });
++        var d = parent.openDir(io, child, .{}) catch |err| switch (err) {
++            error.FileNotFound => continue,
++            else => return err,
++        };
++        d.close(io);
++        if (found != null) return error.AmbiguousPreparedKeys;
++        found = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, child });
++    }
++    return found orelse error.NoPreparedKey;
++}
++
++pub const Boot = struct {
++    manifest: std.json.Parsed(Manifest),
++    cfg: Config,
++    pack: pk.Pack,
++    cache: prepared.Cache,
++    owns_pack: bool = true,
++    owns_cache: bool = true,
++
++    pub fn deinit(b: *Boot) void {
++        if (b.owns_cache) b.cache.deinit();
++        if (b.owns_pack) b.pack.deinit();
++        b.manifest.deinit();
++    }
++
++    pub fn takePack(b: *Boot) pk.Pack {
++        std.debug.assert(b.owns_pack);
++        b.owns_pack = false;
++        return b.pack;
++    }
++
++    pub fn takeCache(b: *Boot) prepared.Cache {
++        std.debug.assert(b.owns_cache);
++        b.owns_cache = false;
++        return b.cache;
++    }
++
++    pub fn check(b: *const Boot, key: prepared.Key) !void {
++        const stored = b.manifest.value.key;
++        if (stored.rank != key.rank or stored.world != key.world or stored.o_groups != key.o_groups or
++            stored.dspark != key.dspark or stored.format != key.format or stored.image_bias != key.image_bias or
++            !std.meta.eql(stored.cuts, key.cuts) or !std.mem.eql(u32, stored.blocks, key.blocks)) return error.PreparedSettingsMismatch;
++    }
++};
++
++pub fn fromEnv(a: Allocator, io: Io, rank: u32, world: u32, staged: bool) !?Boot {
++    if (!try enabled()) return null;
++    if (staged) return error.PreparedStageUnsupported;
++    const env = @import("sys").environment;
++    const dir = (try env.path("TF_DSV41_PREPARED", env.Process.get(.{}, "TF_DSV41_PREPARED"))) orelse
++        return error.PreparedDirectoryRequired;
++    return open(a, io, dir, rank, world, env.rawText("TF_DSV41_PREPARED_KEY")) catch |err| {
++        if (!quiet) std.log.err("prepared-only: {t}; set TF_DSV41_PREPARED_KEY to one complete key or restore the checkpoint to rebuild", .{err});
++        return err;
++    };
++}
++
++pub fn open(a: Allocator, io: Io, dir: []const u8, rank: u32, world: u32, explicit: ?[]const u8) !Boot {
++    const root = try select(a, io, dir, rank, explicit);
++    errdefer a.free(root);
++    const path = try std.fs.path.join(a, &.{ root, "manifest.json" });
++    defer a.free(path);
++    const bytes = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(json.manifest_limit));
++    defer a.free(bytes);
++    try json.check(bytes, json.manifest_limit);
++    const parsed = try std.json.parseFromSlice(Manifest, a, bytes, .{ .allocate = .alloc_always });
++    errdefer parsed.deinit();
++    const m = &parsed.value;
++    if (!std.mem.eql(u8, &m.sources, &prepared.sourcesDigest())) {
++        if (!quiet) std.log.err("prepared folder was built by a different engine; restore the checkpoint to rebuild", .{});
++        return error.PreparedSourcesMismatch;
++    }
++    if (m.version != 2 or m.image_version != prepared.version or m.files.len == 0 or
++        m.files.len > 4096 or m.tensors.len > 1 << 20 or m.key.blocks.len > 128) return error.BadPreparedManifest;
++    if (m.key.rank != rank or m.key.world != world) return error.PreparedSettingsMismatch;
++    try json.check(m.config_json, json.config_limit);
++    const cfg = try Config.parse(a, m.config_json);
++    if (m.key.o_groups != cfg.o_groups or m.key.format != cfg.format) return error.BadPreparedManifest;
++    if (m.key.blocks.len > cfg.allLayers()) return error.BadPreparedManifest;
++    var seen: [128]bool = @splat(false);
++    for (m.key.blocks) |block| {
++        if (block >= cfg.allLayers() or seen[block]) return error.BadPreparedManifest;
++        seen[block] = true;
++    }
++    const wanted = try prepared.keyFor(&cfg, rank, world, m.key.blocks, m.key.dspark, m.key.image_bias);
++    if (!std.meta.eql(wanted.cuts, m.key.cuts)) return error.BadPreparedManifest;
++    var expected = try prepared.Cache.open(a, io, dir, m.pack_digest, m.key, false, true);
++    defer expected.deinit();
++    if (!std.mem.eql(u8, root, expected.root)) return error.PreparedKeyMismatch;
++    var pack = pk.Pack.init(a);
++    errdefer pack.deinit();
++    const pa = pack.arena.allocator();
++    var file_names: std.StringHashMapUnmanaged(void) = .empty;
++    defer file_names.deinit(a);
++    const markers = try markerBytes(a, m.tensors);
++    defer a.free(markers);
++    try snapshotMarkers(&pack, io, markers);
++    for (m.files) |f| {
++        try geometry.file(f);
++        const entry = try file_names.getOrPut(a, f.name);
++        if (entry.found_existing) return error.BadPreparedManifest;
++        try pack.files.append(pa, try pa.dupe(u8, f.name));
++    }
++    var marker_offset: u64 = 0;
++    for (m.tensors) |t| {
++        try geometry.tensor(&cfg, t.name, t.info, m.files);
++        if (pack.has(t.name)) return error.BadPreparedManifest;
++        const name = try pa.dupe(u8, t.name);
++        try pack.names.put(pa, name, t.info);
++    }
++    try geometry.ranges(a, pack.names.values());
++    for (m.tensors, pack.names.values()) |t, *info| {
++        info.file += 1;
++        if (t.marker != null) {
++            info.file = 0;
++            info.start = marker_offset;
++            marker_offset += 4;
++        }
++    }
++    return .{ .manifest = parsed, .cfg = cfg, .pack = pack, .cache = .{
++        .gpa = a,
++        .io = io,
++        .root = root,
++        .write = false,
++        .verify = true,
++        .only = true,
++        .pack_digest = m.pack_digest,
++    } };
++}
++
++pub fn write(c: *const prepared.Cache, p: *const pk.Pack, key: prepared.Key) !void {
++    if (!c.write) return;
++    if (p.missing != 0) return error.CheckpointIndexMismatch;
++    const a = c.gpa;
++    const config_json = if (p.bound) |b| try b.readConfig(a) else blk: {
++        const path = try std.fs.path.join(a, &.{ p.dir, "config.json" });
++        defer a.free(path);
++        break :blk try Io.Dir.cwd().readFileAlloc(c.io, path, a, .limited(1 << 24));
++    };
++    defer a.free(config_json);
++    try json.check(config_json, json.config_limit);
++    _ = try Config.parse(a, config_json);
++    const files = try a.alloc(geometry.File, p.files.items.len);
++    defer a.free(files);
++    for (p.files.items, files, 0..) |name, *f, idx| {
++        if (idx >= p.handles.items.len) return error.HeaderOnlyPack;
++        const handle = p.handles.items[idx];
++        var header: [8]u8 = undefined;
++        if (try handle.readPositionalAll(c.io, &header, 0) != 8) return error.BadPreparedManifest;
++        const size = try handle.length(c.io);
++        const len = try @import("core").safetensors.headerSize(std.mem.readInt(u64, &header, .little), size);
++        f.* = .{ .name = name, .size = size, .data_start = 8 + len };
++    }
++    const tensors = try a.alloc(Tensor, p.names.count());
++    defer a.free(tensors);
++    for (p.names.keys(), p.names.values(), tensors) |name, info, *t| {
++        t.* = .{ .name = name, .info = info };
++        if (std.mem.endsWith(u8, name, ".mul1") or std.mem.endsWith(u8, name, ".mcg")) {
++            if (!info.is(.i32, &.{}) or info.nbytes != 4) return error.BadMarker;
++            var value: [4]u8 = undefined;
++            try p.read(c.io, info, .{ .offset = 0, .len = 4 }, &value);
++            t.marker = std.mem.readInt(u32, &value, .little);
++        }
++    }
++    const m: Manifest = .{ .sources = prepared.sourcesDigest(), .pack_digest = c.pack_digest, .key = key, .config_json = config_json, .files = files, .tensors = tensors };
++    const bytes = try std.json.Stringify.valueAlloc(a, m, .{});
++    defer a.free(bytes);
++    try json.check(bytes, json.manifest_limit);
++    const markers = try markerBytes(a, tensors);
++    defer a.free(markers);
++    try publish(c, "manifest.json", bytes);
++}
++
++fn publish(c: *const prepared.Cache, name: []const u8, bytes: []const u8) !void {
++    const a = c.gpa;
++    const path = try std.fs.path.join(a, &.{ c.root, name });
++    defer a.free(path);
++    const tmp = try std.fmt.allocPrint(a, "{s}.tmp", .{path});
++    defer a.free(tmp);
++    errdefer Io.Dir.cwd().deleteFile(c.io, tmp) catch {};
++    try Io.Dir.cwd().writeFile(c.io, .{ .sub_path = tmp, .data = bytes });
++    try Io.Dir.cwd().rename(tmp, Io.Dir.cwd(), path, c.io);
++}
++
++fn markerBytes(a: Allocator, tensors: []const Tensor) ![]u8 {
++    var bytes: std.ArrayList(u8) = .empty;
++    errdefer bytes.deinit(a);
++    for (tensors) |t| {
++        const marker = std.mem.endsWith(u8, t.name, ".mul1") or std.mem.endsWith(u8, t.name, ".mcg");
++        if (marker != (t.marker != null)) return error.BadPreparedManifest;
++        if (t.marker) |value| {
++            if (t.info.rank != 0 or t.info.dtype != .i32 or t.info.nbytes != 4) return error.BadPreparedManifest;
++            _ = @import("core").exl3_layout.fromMarker(value) catch return error.BadPreparedManifest;
++            var buf: [4]u8 = undefined;
++            std.mem.writeInt(u32, &buf, value, .little);
++            try bytes.appendSlice(a, &buf);
++        }
++    }
++    return bytes.toOwnedSlice(a);
++}
++
++fn snapshotMarkers(pack: *pk.Pack, io: Io, bytes: []const u8) !void {
++    if (@import("builtin").os.tag != .linux) return error.PreparedPlatformUnsupported;
++    const linux = std.os.linux;
++    const rc = linux.memfd_create("dsv41-markers", linux.MFD.CLOEXEC | linux.MFD.ALLOW_SEALING);
++    if (linux.errno(rc) != .SUCCESS) return error.PreparedMarkerSnapshotFailed;
++    const f: Io.File = .{ .handle = @intCast(rc), .flags = .{ .nonblocking = false } };
++    errdefer f.close(io);
++    try f.writePositionalAll(io, bytes, 0);
++    const seals = linux.F.SEAL_SEAL | linux.F.SEAL_SHRINK | linux.F.SEAL_GROW | linux.F.SEAL_WRITE;
++    if (linux.errno(linux.fcntl(f.handle, linux.F.ADD_SEALS, seals)) != .SUCCESS)
++        return error.PreparedMarkerSnapshotFailed;
++    const pa = pack.arena.allocator();
++    const name = try std.fmt.allocPrint(pa, "{d}", .{f.handle});
++    try pack.handles.ensureUnusedCapacity(pa, 1);
++    try pack.files.append(pa, name);
++    pack.handles.appendAssumeCapacity(f);
++    pack.io = io;
++    pack.dir = "/proc/self/fd";
++}
+diff --git a/zig/src/families/deepseek_v41/prepared_only_test.zig b/zig/src/families/deepseek_v41/prepared_only_test.zig
+new file mode 100644
+index 000000000..1f77a9204
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/prepared_only_test.zig
+@@ -0,0 +1,355 @@
++const std = @import("std");
++const prepared = @import("prepared.zig");
++const only = @import("prepared_only.zig");
++const pack_mod = @import("pack.zig");
++const named = @import("named.zig");
++const Io = std.Io;
++const Cache = prepared.Cache;
++const Key = prepared.Key;
++const packIdentity = prepared.packIdentity;
++
++test "Pack identity: a boot with the prepared cache reads the pack's bytes once, not again for sessions" {
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
++    defer a.free(root);
++    var pack = pack_mod.Pack.init(a);
++    defer pack.deinit();
++    pack.dir = "/nonexistent-dsv41-pack";
++    try pack.files.append(pack.arena.allocator(), "absent.safetensors");
++    const key: Key = .{ .rank = 0, .world = 1, .o_groups = 1, .blocks = &.{}, .dspark = false };
++    var cache = try Cache.open(a, io, root, @splat(7), key, false, false);
++    defer cache.deinit();
++    const want: [32]u8 = @splat(7);
++    try std.testing.expectEqualSlices(u8, &want, &try packIdentity(io, &pack, &cache));
++    try std.testing.expectError(error.FileNotFound, packIdentity(io, &pack, null));
++}
++
++test "prepared: a release key moves with its resolved cuts, even at the same shape" {
++    const gpa = std.testing.allocator;
++    var c: @import("config.zig").Config = .{};
++    c.format = .release_fp8;
++    const cuts = try @import("release_shard.zig").Cuts.of(&c, 1, 4);
++    var moved = cuts;
++    moved.width.lo += 64;
++    const digest: [32]u8 = @splat(7);
++    var roots: [3][]const u8 = undefined;
++    for ([_]?@import("release_shard.zig").Cuts{ cuts, moved, cuts }, &roots) |k, *r| {
++        const key: Key = .{ .rank = 1, .world = 4, .o_groups = 8, .blocks = &.{ 0, 1 }, .dspark = false, .format = .release_fp8, .cuts = k };
++        var cache = try Cache.open(gpa, io, "/nonexistent-prepared", digest, key, false, false);
++        r.* = try gpa.dupe(u8, cache.root);
++        cache.deinit();
++    }
++    defer for (roots) |r| gpa.free(r);
++    try std.testing.expect(!std.mem.eql(u8, roots[0], roots[1]));
++    try std.testing.expectEqualStrings(roots[0], roots[2]);
++}
++
++const a = std.testing.allocator;
++const io = std.testing.io;
++const t = std.testing;
++const env = @import("prepared_env_test.zig");
++const config_json = @embedFile("fixtures/config.json");
++pub const fixture_key: Key = .{ .rank = 0, .world = 1, .o_groups = 8, .blocks = &.{0}, .dspark = false };
++
++pub fn descriptorCount() !usize {
++    var dir = try Io.Dir.cwd().openDir(io, "/proc/self/fd", .{ .iterate = true });
++    defer dir.close(io);
++    var it = dir.iterate();
++    var count: usize = 0;
++    while (try it.next(io)) |_| count += 1;
++    return count;
++}
++
++pub fn checkpoint(tmp: *t.TmpDir) ![:0]u8 {
++    try tmp.dir.createDir(io, "checkpoint", .default_dir);
++    try tmp.dir.writeFile(io, .{ .sub_path = "checkpoint/config.json", .data = config_json });
++    const image = try pack_mod.image(a, &.{
++        .{ .name = "q.weight", .dtype = "BF16", .shape = &.{4}, .fill = 0x45 },
++        .{ .name = "head.mul1", .dtype = "I32", .shape = &.{} },
++    });
++    defer a.free(image);
++    std.mem.writeInt(u32, image[image.len - 4 ..][0..4], @import("core").exl3_layout.marker_mul1, .little);
++    try tmp.dir.writeFile(io, .{ .sub_path = "checkpoint/weights.safetensors", .data = image });
++    return tmp.dir.realPathFileAlloc(io, "checkpoint", a);
++}
++
++pub fn images(p: *pack_mod.Pack) !named.Builder {
++    var b: named.Builder = .{ .gpa = a, .io = io, .pack = p };
++    errdefer b.deinit();
++    const bytes = try a.alignedAlloc(u8, .@"16", 8);
++    @memset(bytes, 0x45);
++    errdefer a.free(bytes);
++    const name = try a.dupe(u8, "q.weight");
++    errdefer a.free(name);
++    try b.out.append(a, .{ .name = name, .kind = .bf16, .rank = 1, .shape = .{ 4, 1, 1, 1 }, .bytes = bytes });
++    return b;
++}
++
++fn folderHex(c: *const Cache) []const u8 {
++    return std.fs.path.basename(std.fs.path.dirname(c.root).?);
++}
++
++pub fn publish(tmp: *t.TmpDir, root: []const u8, k: Key) !Cache {
++    return publishConfig(tmp, root, k, config_json);
++}
++
++pub fn publishConfig(tmp: *t.TmpDir, root: []const u8, k: Key, config: []const u8) !Cache {
++    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
++    const dir = try checkpoint(tmp);
++    defer a.free(dir);
++    try tmp.dir.writeFile(io, .{ .sub_path = "checkpoint/config.json", .data = config });
++    var p = try pack_mod.Pack.open(a, io, dir);
++    defer p.deinit();
++    var c = try Cache.open(a, io, root, try prepared.packDigest(io, &p), k, true, false);
++    errdefer c.deinit();
++    var b = try images(&p);
++    defer b.deinit();
++    try c.put(&b, "L0");
++    try c.put(&b, "top");
++    try only.write(&c, &p, k);
++    return c;
++}
++
++test "prepared-only: write then delete checkpoint boots with exact images, config, markers and session identity" {
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
++    defer a.free(root);
++    var c = try publish(&tmp, root, fixture_key);
++    defer c.deinit();
++    const identity = c.pack_digest;
++    try tmp.dir.deleteTree(io, "checkpoint");
++    var boot = try only.open(a, io, root, 0, 1, null);
++    defer boot.deinit();
++    try boot.check(fixture_key);
++    try t.expectEqualStrings(config_json, boot.manifest.value.config_json);
++    try t.expectEqual(@as(u32, 129280), boot.cfg.vocab);
++    try t.expectEqual(@as(usize, 1), boot.pack.handles.items.len);
++    try t.expectEqualStrings("/proc/self/fd", boot.pack.dir);
++    try t.expect(boot.cache.only and boot.cache.verify and !boot.cache.write);
++    try t.expectEqualSlices(u8, &identity, &try packIdentity(io, &boot.pack, &boot.cache));
++    try t.expectEqual(@import("core").exl3_layout.Codebook.mul1, try boot.pack.codebook(io, "head"));
++    var expected = try images(&boot.pack);
++    defer expected.deinit();
++    var loaded: named.Builder = .{ .gpa = a, .io = io, .pack = &boot.pack };
++    defer loaded.deinit();
++    try t.expect(try boot.cache.get(&loaded, "L0", expected.out.items));
++    try t.expectEqualSlices(u8, expected.out.items[0].bytes, loaded.out.items[0].bytes);
++    try t.expectError(error.FileNotFound, boot.pack.read(io, try boot.pack.need("q.weight"), .{ .offset = 0, .len = 8 }, expected.out.items[0].bytes));
++    try t.expectError(error.FileNotFound, @import("config.zig").Config.read(a, io, "missing-checkpoint"));
++}
++
++test "prepared-only: zero or multiple keys refuse, explicit key selects and another rank is ignored" {
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
++    defer a.free(root);
++    try t.expectError(error.NoPreparedKey, only.open(a, io, root, 0, 1, null));
++    var first = try publish(&tmp, root, fixture_key);
++    defer first.deinit();
++    var other_key = fixture_key;
++    other_key.rank = 1;
++    other_key.world = 2;
++    var other = try Cache.open(a, io, root, first.pack_digest, other_key, true, false);
++    defer other.deinit();
++    const alone = try only.select(a, io, root, 0, null);
++    defer a.free(alone);
++    try t.expectEqualStrings(first.root, alone);
++    var second_key = fixture_key;
++    second_key.blocks = &.{1};
++    var second = try Cache.open(a, io, root, first.pack_digest, second_key, true, false);
++    defer second.deinit();
++    const checkpoint_dir = try tmp.dir.realPathFileAlloc(io, "checkpoint", a);
++    defer a.free(checkpoint_dir);
++    var p = try pack_mod.Pack.open(a, io, checkpoint_dir);
++    defer p.deinit();
++    try only.write(&second, &p, second_key);
++    try t.expectError(error.AmbiguousPreparedKeys, only.open(a, io, root, 0, 1, null));
++    for ([_]*Cache{ &first, &second }) |c| {
++        var boot = try only.open(a, io, root, 0, 1, folderHex(c));
++        defer boot.deinit();
++        try t.expectEqualStrings(c.root, boot.cache.root);
++    }
++    try t.expectError(error.FileNotFound, only.open(a, io, root, 1, 2, null));
++    try t.expectError(error.PreparedSettingsMismatch, only.open(a, io, root, 0, 2, folderHex(&first)));
++    const upper = try a.dupe(u8, folderHex(&first));
++    defer a.free(upper);
++    for (upper) |*ch| ch.* = std.ascii.toUpper(ch.*);
++    var boot = try only.open(a, io, root, 0, 1, upper);
++    defer boot.deinit();
++    try t.expectEqualStrings(first.root, boot.cache.root);
++    const long: [65]u8 = @splat('a');
++    const invalid: [64]u8 = @splat('g');
++    for ([_][]const u8{ "", "..", "../key", "abcd", &invalid, long[0..63], &long }) |bad|
++        try t.expectError(error.InvalidPreparedKey, only.open(a, io, root, 0, 1, bad));
++}
++
++test "prepared-only: SHA256 is mandatory and missing, truncated or damaged entries never rebuild" {
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
++    defer a.free(root);
++    var c = try publish(&tmp, root, fixture_key);
++    defer c.deinit();
++    var boot = try only.open(a, io, root, 0, 1, null);
++    defer boot.deinit();
++    var expected = try images(&boot.pack);
++    defer expected.deinit();
++    const path = try std.fs.path.join(a, &.{ c.root, "L0.bin" });
++    defer a.free(path);
++    for (0..3) |fault| {
++        try c.put(&expected, "L0");
++        if (fault == 2) {
++            try Io.Dir.cwd().deleteFile(io, path);
++        } else {
++            const f = try Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
++            defer f.close(io);
++            if (fault == 0) try f.writePositionalAll(io, "X", 4096) else try f.setLength(io, 10);
++        }
++        var loaded: named.Builder = .{ .gpa = a, .io = io, .pack = &boot.pack };
++        defer loaded.deinit();
++        boot.cache.verify = false;
++        try t.expectError(error.PreparedEntryVerificationFailed, boot.cache.get(&loaded, "L0", expected.out.items));
++        try t.expectEqual(@as(usize, 0), loaded.out.items.len);
++        try t.expectEqual(@as(u32, 0), boot.cache.stats.misses);
++        var normal: named.Builder = .{ .gpa = a, .io = io, .pack = &boot.pack };
++        defer normal.deinit();
++        c.verify = true;
++        try t.expect(!try c.get(&normal, "L0", expected.out.items));
++    }
++}
++
++fn rewriteManifest(c: *const Cache, sources: bool) !void {
++    const path = try std.fs.path.join(a, &.{ c.root, "manifest.json" });
++    defer a.free(path);
++    const bytes = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20));
++    defer a.free(bytes);
++    var parsed = try std.json.parseFromSlice(only.Manifest, a, bytes, .{});
++    defer parsed.deinit();
++    if (sources) parsed.value.sources[0] ^= 1 else parsed.value.pack_digest[0] ^= 1;
++    const changed = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
++    defer a.free(changed);
++    try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = changed });
++}
++
++test "prepared-only: changed builder digest or manifest identity fails closed" {
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
++    defer a.free(root);
++    var c = try publish(&tmp, root, fixture_key);
++    defer c.deinit();
++    try rewriteManifest(&c, true);
++    try t.expectError(error.PreparedSourcesMismatch, only.open(a, io, root, 0, 1, null));
++    try rewriteManifest(&c, true);
++    try rewriteManifest(&c, false);
++    try t.expectError(error.PreparedKeyMismatch, only.open(a, io, root, 0, 1, null));
++}
++
++test "prepared-only: actual environment defaults off and explicit zero ignores the selector and directory" {
++    var scope = try env.Scope.init();
++    defer scope.deinit();
++    try t.expect(!try only.enabled());
++    try env.set("TF_DSV41_PREPARED", "missing-prepared");
++    try env.set("TF_DSV41_PREPARED_KEY", "invalid");
++    try t.expect(try only.fromEnv(a, io, 0, 1, false) == null);
++    try env.set("TF_DSV41_PREPARED_ONLY", "0");
++    try t.expect(try only.fromEnv(a, io, 0, 1, true) == null);
++    try env.set("TF_DSV41_PREPARED_ONLY", "2");
++    try t.expectError(error.InvalidEnvironment, only.enabled());
++}
++
++test "prepared-only: actual write and boot environment works after source deletion with VERIFY zero" {
++    var scope = try env.Scope.init();
++    defer scope.deinit();
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
++    defer a.free(root);
++    const sentinel = try a.dupeSentinel(u8, root, 0);
++    defer a.free(sentinel);
++    try env.set("TF_DSV41_PREPARED", sentinel);
++    try env.set("TF_DSV41_PREPARED_WRITE", "1");
++    try env.set("TF_DSV41_PREPARED_VERIFY", "0");
++    const dir = try checkpoint(&tmp);
++    defer a.free(dir);
++    var p = try pack_mod.Pack.open(a, io, dir);
++    defer p.deinit();
++    var cache = (try Cache.fromEnv(a, io, &p, fixture_key)).?;
++    defer cache.deinit();
++    var expected = try images(&p);
++    defer expected.deinit();
++    try cache.put(&expected, "L0");
++    try cache.put(&expected, "top");
++    const hex = try a.dupeSentinel(u8, folderHex(&cache), 0);
++    defer a.free(hex);
++    try tmp.dir.deleteTree(io, "checkpoint");
++    try env.set("TF_DSV41_PREPARED_ONLY", "1");
++    try env.set("TF_DSV41_PREPARED_KEY", hex);
++    var boot = (try only.fromEnv(a, io, 0, 1, false)).?;
++    defer boot.deinit();
++    try t.expectEqualSlices(u8, &cache.pack_digest, &try packIdentity(io, &boot.pack, &boot.cache));
++    var loaded: named.Builder = .{ .gpa = a, .io = io, .pack = &boot.pack };
++    defer loaded.deinit();
++    try t.expect(try boot.cache.get(&loaded, "top", expected.out.items));
++    try t.expectError(error.PreparedStageUnsupported, only.fromEnv(a, io, 0, 1, true));
++    try env.unset("TF_DSV41_PREPARED");
++    try t.expectError(error.PreparedDirectoryRequired, only.fromEnv(a, io, 0, 1, false));
++    var changed = fixture_key;
++    changed.blocks = &.{1};
++    try t.expectError(error.PreparedSettingsMismatch, boot.check(changed));
++}
++
++fn allocationBoot(gpa: std.mem.Allocator, root: []const u8) !void {
++    var boot = try only.open(gpa, io, root, 0, 1, null);
++    defer boot.deinit();
++}
++
++test "prepared-only: allocation failures leave no partially owned boot" {
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
++    defer a.free(root);
++    var cache = try publish(&tmp, root, fixture_key);
++    defer cache.deinit();
++    const descriptors = try descriptorCount();
++    // Refusing resizes keeps ArenaAllocator growth counts deterministic across SafeAllocator buckets.
++    var growth = t.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
++    try t.checkAllAllocationFailures(growth.allocator(), allocationBoot, .{root});
++    try t.expectEqual(descriptors, try descriptorCount());
++}
++
++test "prepared-only: missing manifest and every incompatible key setting refuse" {
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
++    defer a.free(root);
++    var cache = try publish(&tmp, root, fixture_key);
++    defer cache.deinit();
++    var boot = try only.open(a, io, root, 0, 1, null);
++    defer boot.deinit();
++    for (0..7) |which| {
++        var changed = fixture_key;
++        switch (which) {
++            0 => changed.rank = 1,
++            1 => changed.world = 2,
++            2 => changed.o_groups = 4,
++            3 => changed.dspark = true,
++            4 => changed.format = .release_fp8,
++            5 => changed.blocks = &.{ 0, 1 },
++            6 => changed.image_bias = true,
++            else => unreachable,
++        }
++        try t.expectError(error.PreparedSettingsMismatch, boot.check(changed));
++    }
++    const path = try std.fs.path.join(a, &.{ cache.root, "manifest.json" });
++    defer a.free(path);
++    try Io.Dir.cwd().deleteFile(io, path);
++    try t.expectError(error.FileNotFound, only.open(a, io, root, 0, 1, null));
++}
++
++test {
++    _ = @import("prepared_safety_test.zig");
++    _ = @import("prepared_json.zig");
++}
+diff --git a/zig/src/families/deepseek_v41/prepared_safety_test.zig b/zig/src/families/deepseek_v41/prepared_safety_test.zig
+new file mode 100644
+index 000000000..1881eb97e
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/prepared_safety_test.zig
+@@ -0,0 +1,393 @@
++const std = @import("std");
++const only = @import("prepared_only.zig");
++const prepared = @import("prepared.zig");
++const pk = @import("pack.zig");
++const fixture = @import("prepared_only_test.zig");
++const geometry = @import("prepared_geometry.zig");
++const json = @import("prepared_json.zig");
++const Config = @import("config.zig").Config;
++const names = @import("names.zig");
++const a = std.testing.allocator;
++const t = std.testing;
++const io = std.testing.io;
++const env = @import("prepared_env_test.zig");
++
++fn manifest(c: *const prepared.Cache) !std.json.Parsed(only.Manifest) {
++    const path = try std.fs.path.join(a, &.{ c.root, "manifest.json" });
++    defer a.free(path);
++    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(json.manifest_limit));
++    defer a.free(bytes);
++    return std.json.parseFromSlice(only.Manifest, a, bytes, .{ .allocate = .alloc_always });
++}
++
++fn save(c: *const prepared.Cache, m: only.Manifest) !void {
++    const path = try std.fs.path.join(a, &.{ c.root, "manifest.json" });
++    defer a.free(path);
++    const bytes = try std.json.Stringify.valueAlloc(a, m, .{});
++    defer a.free(bytes);
++    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
++}
++
++fn refused(gpa: std.mem.Allocator, root: []const u8, want: anyerror) !void {
++    var boot = only.open(gpa, io, root, 0, 1, null) catch |err| {
++        if (err == error.OutOfMemory) return err;
++        try t.expectEqual(want, err);
++        return;
++    };
++    defer boot.deinit();
++    return error.ExpectedRefusal;
++}
++
++fn checkRefusedAllocFailures(root: []const u8, want: anyerror) !void {
++    // Refusing resizes keeps ArenaAllocator growth counts deterministic across SafeAllocator buckets.
++    var growth = t.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
++    try t.checkAllAllocationFailures(growth.allocator(), refused, .{ root, want });
++}
++
++fn tensorInfo(dtype: pk.DType, dims: []const usize) pk.Info {
++    var info: pk.Info = .{ .file = 0, .dtype = dtype, .rank = @intCast(dims.len), .shape = @splat(1), .start = 8, .nbytes = dtype.size() };
++    @memcpy(info.shape[0..dims.len], dims);
++    for (dims) |d| info.nbytes *= d;
++    return info;
++}
++
++test "prepared safety: confidence admission bounds every named rank and cleans up refusals" {
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
++    defer a.free(root);
++    var c = try fixture.publish(&tmp, root, fixture.fixture_key);
++    defer c.deinit();
++    var parsed = try manifest(&c);
++    defer parsed.deinit();
++    const cfg = try Config.parse(a, parsed.value.config_json);
++    const count = cfg.hidden + cfg.dspark_markov_rank;
++    const tensors = try a.dupe(only.Tensor, parsed.value.tensors);
++    defer a.free(tensors);
++    const files = try a.dupe(geometry.File, parsed.value.files);
++    defer a.free(files);
++    var idx: usize = 0;
++    for (tensors, 0..) |entry, n| if (std.mem.eql(u8, entry.name, "q.weight")) {
++        idx = n;
++    };
++    var changed = parsed.value;
++    changed.tensors = tensors;
++    changed.files = files;
++    const descriptors = try fixture.descriptorCount();
++    for ([_]pk.DType{ .f32, .bf16, .f16 }) |dtype| {
++        for (1..6) |rank| {
++            var info = tensorInfo(dtype, &.{count});
++            info.rank = @intCast(rank);
++            info.start = parsed.value.files[0].size;
++            files[0].size = info.start + info.nbytes;
++            tensors[idx] = .{ .name = "mtp.0.confidence_head.proj.weight", .info = info };
++            try save(&c, changed);
++            if (rank <= 4) {
++                var boot = try only.open(a, io, root, 0, 1, null);
++                defer boot.deinit();
++                try t.expectEqual(rank, (try boot.pack.need(tensors[idx].name)).rank);
++            } else {
++                try t.expectError(error.BadPreparedManifest, only.open(a, io, root, 0, 1, null));
++                try checkRefusedAllocFailures(root, error.BadPreparedManifest);
++                tensors[idx].name = "unrecognized.weight";
++                try save(&c, changed);
++                try t.expectError(error.BadPreparedManifest, only.open(a, io, root, 0, 1, null));
++            }
++        }
++    }
++    for ([_]pk.Info{ tensorInfo(.i32, &.{count}), tensorInfo(.bf16, &.{count - 1}) }) |value| {
++        var info = value;
++        info.start = parsed.value.files[0].size;
++        files[0].size = info.start + info.nbytes;
++        tensors[idx] = .{ .name = "mtp.0.confidence_head.proj.weight", .info = info };
++        try save(&c, changed);
++        try t.expectError(error.BadPreparedManifest, only.open(a, io, root, 0, 1, null));
++    }
++    try t.expectEqual(descriptors, try fixture.descriptorCount());
++}
++
++test "prepared safety: supported float projections retain their native half storage and shape rules" {
++    const cfg = try Config.parse(a, @embedFile("fixtures/config.json"));
++    var supported: usize = 0;
++    for ((try names.blockGroups(&cfg, 2, 0, 1, true)).items()) |spec| {
++        const plain = names.plainOf(spec);
++        var group_buf: [128]u8 = undefined;
++        const group = try names.groupName(spec, "layers.2", &group_buf);
++        var buf: [128]u8 = undefined;
++        const name = try std.fmt.bufPrint(&buf, "{s}.weight", .{group});
++        for ([_]pk.DType{ .bf16, .f16, .f32, .i16 }) |dtype| {
++            const info = tensorInfo(dtype, &.{ spec.n, spec.k });
++            const files = [_]geometry.File{.{ .name = "weights.safetensors", .size = info.start + info.nbytes, .data_start = 8 }};
++            if (plain != null and plain.?.store.accepts(dtype)) {
++                try geometry.tensor(&cfg, name, info, &files);
++            } else if (dtype != .bf16) {
++                try t.expectError(error.BadPreparedManifest, geometry.tensor(&cfg, name, info, &files));
++            }
++            if (plain != null and dtype == .f16) {
++                var wrong = info;
++                std.mem.swap(usize, &wrong.shape[0], &wrong.shape[1]);
++                try t.expectError(error.BadPreparedManifest, geometry.tensor(&cfg, name, wrong, &files));
++            }
++        }
++        supported += @intFromBool(plain != null);
++    }
++    try t.expectEqual(@as(usize, 5), supported);
++    const mtp = tensorInfo(.f16, &.{ cfg.q_lora, cfg.hidden });
++    const files = [_]geometry.File{.{ .name = "weights.safetensors", .size = mtp.start + mtp.nbytes, .data_start = 8 }};
++    try t.expectError(error.BadPreparedManifest, geometry.tensor(&cfg, "mtp.0.attn.wq_a.weight", mtp, &files));
++}
++
++test "prepared safety: published BF16 and F16 float projections admit after removing the checkpoint" {
++    const cfg = try Config.parse(a, @embedFile("fixtures/config.json"));
++    for ([_][]const u8{ "BF16", "F16" }, [_]pk.DType{ .bf16, .f16 }) |dtype, want| {
++        var tmp = t.tmpDir(.{});
++        defer tmp.cleanup();
++        const root = try tmp.dir.realPathFileAlloc(io, ".", a);
++        defer a.free(root);
++        const checkpoint = try fixture.checkpoint(&tmp);
++        defer a.free(checkpoint);
++        const name = "layers.0.attn.wq_a.weight";
++        const data = try pk.image(a, &.{.{ .name = name, .dtype = dtype, .shape = &.{ cfg.q_lora, cfg.hidden } }});
++        defer a.free(data);
++        try tmp.dir.writeFile(io, .{ .sub_path = "checkpoint/float.safetensors", .data = data });
++        var p = try pk.Pack.open(a, io, checkpoint);
++        defer p.deinit();
++        var c = try prepared.Cache.open(a, io, root, try prepared.packDigest(io, &p), fixture.fixture_key, true, false);
++        defer c.deinit();
++        try only.write(&c, &p, fixture.fixture_key);
++        try tmp.dir.deleteTree(io, "checkpoint");
++        var boot = try only.open(a, io, root, 0, 1, null);
++        defer boot.deinit();
++        const got = try boot.pack.need(name);
++        try t.expect(got.is(want, &.{ cfg.q_lora, cfg.hidden }));
++        var parsed = try manifest(&c);
++        defer parsed.deinit();
++        const tensors = try a.dupe(only.Tensor, parsed.value.tensors);
++        defer a.free(tensors);
++        for (tensors) |*entry| if (std.mem.eql(u8, entry.name, name)) {
++            entry.info.dtype = .i16;
++        };
++        parsed.value.tensors = tensors;
++        try save(&c, parsed.value);
++        try t.expectError(error.BadPreparedManifest, only.open(a, io, root, 0, 1, null));
++    }
++}
++
++fn legacyFolderHex() [64]u8 {
++    // Freeze the pre-prepared-only key algorithm, while hashing the current builders as the base does.
++    var h = std.crypto.hash.sha2.Sha256.init(.{});
++    h.update("TFDSV41P\x02\x00\x00\x00");
++    inline for (.{
++        "named.zig",      "plan.zig",  "partition.zig",    "stage.zig",         "pack.zig",          "pack_read.zig",
++        "projection.zig", "names.zig", "plan_release.zig", "stage_release.zig", "release_shard.zig",
++    }) |file| h.update(@embedFile(file));
++    h.update(@import("core").exl3_layout.source_bytes);
++    h.update(@import("core").exl3_prepare.source_bytes);
++    h.update(&@as([32]u8, @splat(7)));
++    for ([_]u32{ 0, 1, 8, 0, 1, 0, 8, 0 }) |word| {
++        var bytes: [4]u8 = undefined;
++        std.mem.writeInt(u32, &bytes, word, .little);
++        h.update(&bytes);
++    }
++    return std.fmt.bytesToHex(h.finalResult(), .lower);
++}
++
++test "prepared safety: ordinary cache caller preserves the base folder and tolerates publication failures" {
++    var scope = try env.Scope.init();
++    defer scope.deinit();
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
++    defer a.free(root);
++    const sentinel = try a.dupeSentinel(u8, root, 0);
++    defer a.free(sentinel);
++    const checkpoint = try fixture.checkpoint(&tmp);
++    defer a.free(checkpoint);
++    var p = try pk.Pack.open(a, io, checkpoint);
++    defer p.deinit();
++    var baseline = try prepared.Cache.open(a, io, root, @splat(7), fixture.fixture_key, false, false);
++    defer baseline.deinit();
++    try t.expectEqualStrings(&legacyFolderHex(), std.fs.path.basename(std.fs.path.dirname(baseline.root).?));
++    try env.set("TF_DSV41_PREPARED", sentinel);
++    try env.set("TF_DSV41_PREPARED_WRITE", "1");
++    try env.set("TF_DSV41_PREPARED_VERIFY", "0");
++    for (0..2) |explicit_zero| {
++        if (explicit_zero == 0) try env.unset("TF_DSV41_PREPARED_ONLY") else try env.set("TF_DSV41_PREPARED_ONLY", "0");
++        var c = (try prepared.Cache.fromEnv(a, io, &p, fixture.fixture_key)).?;
++        defer c.deinit();
++        var images = try fixture.images(&p);
++        defer images.deinit();
++        try c.put(&images, "top");
++        const path = try std.fs.path.join(a, &.{ c.root, "manifest.json" });
++        defer a.free(path);
++        try std.Io.Dir.cwd().deleteFile(io, path);
++        try std.Io.Dir.cwd().createDirPath(io, path);
++        var still_usable = (try prepared.Cache.fromEnv(a, io, &p, fixture.fixture_key)).?;
++        defer still_usable.deinit();
++        try t.expectEqualStrings(c.root, still_usable.root);
++        var loaded: @import("named.zig").Builder = .{ .gpa = a, .io = io, .pack = &p };
++        defer loaded.deinit();
++        try t.expect(try still_usable.get(&loaded, "top", images.out.items));
++        try t.expectEqualSlices(u8, images.out.items[0].bytes, loaded.out.items[0].bytes);
++        try t.expectEqual(@as(u32, 1), still_usable.stats.hits);
++        const partial = try std.fmt.allocPrint(a, "{s}.tmp", .{path});
++        defer a.free(partial);
++        try t.expectError(error.FileNotFound, std.Io.Dir.cwd().openFile(io, partial, .{}));
++        try std.Io.Dir.cwd().deleteTree(io, path);
++        try std.Io.Dir.cwd().createDirPath(io, partial);
++        var write_failure = (try prepared.Cache.fromEnv(a, io, &p, fixture.fixture_key)).?;
++        write_failure.deinit();
++        try std.Io.Dir.cwd().deleteTree(io, partial);
++        const config = try std.fs.path.join(a, &.{ checkpoint, "config.json" });
++        defer a.free(config);
++        try std.Io.Dir.cwd().deleteFile(io, config);
++        var missing_config = (try prepared.Cache.fromEnv(a, io, &p, fixture.fixture_key)).?;
++        missing_config.deinit();
++        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config, .data = @embedFile("fixtures/config.json") });
++    }
++}
++
++test "prepared safety: nested outer and decoded config JSON refuse before materializing their trees" {
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
++    defer a.free(root);
++    var c = try fixture.publish(&tmp, root, fixture.fixture_key);
++    defer c.deinit();
++    var parsed = try manifest(&c);
++    defer parsed.deinit();
++    var nested: [2 * (json.depth_limit + 1)]u8 = undefined;
++    @memset(nested[0 .. json.depth_limit + 1], '[');
++    @memset(nested[json.depth_limit + 1 ..], ']');
++    parsed.value.config_json = &nested;
++    try save(&c, parsed.value);
++    try t.expectError(error.PreparedJsonTooDeep, only.open(a, io, root, 0, 1, null));
++    try checkRefusedAllocFailures(root, error.PreparedJsonTooDeep);
++    const large = try a.alloc(u8, json.config_limit + 1);
++    defer a.free(large);
++    @memset(large, ' ');
++    parsed.value.config_json = large;
++    try save(&c, parsed.value);
++    try t.expectError(error.PreparedJsonTooLarge, only.open(a, io, root, 0, 1, null));
++    const path = try std.fs.path.join(a, &.{ c.root, "manifest.json" });
++    defer a.free(path);
++    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = &nested });
++    try t.expectError(error.PreparedJsonTooDeep, only.open(a, io, root, 0, 1, null));
++    try checkRefusedAllocFailures(root, error.PreparedJsonTooDeep);
++    const f = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
++    defer f.close(io);
++    try f.setLength(io, json.manifest_limit + 1);
++    try t.expectError(error.StreamTooLong, only.open(a, io, root, 0, 1, null));
++}
++
++test "prepared safety: geometry, ranges, dtypes, dimensions and file truncation refuse cleanly" {
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
++    defer a.free(root);
++    var c = try fixture.publish(&tmp, root, fixture.fixture_key);
++    defer c.deinit();
++    var parsed = try manifest(&c);
++    defer parsed.deinit();
++    const tensors = try a.dupe(only.Tensor, parsed.value.tensors);
++    defer a.free(tensors);
++    const files = try a.dupe(geometry.File, parsed.value.files);
++    defer a.free(files);
++    var idx: usize = 0;
++    for (tensors, 0..) |entry, n| if (std.mem.eql(u8, entry.name, "q.weight")) {
++        idx = n;
++    };
++    const descriptors = try fixture.descriptorCount();
++    for (0..18) |fault| {
++        @memcpy(tensors, parsed.value.tensors);
++        @memcpy(files, parsed.value.files);
++        const i = &tensors[idx].info;
++        switch (fault) {
++            0 => i.nbytes += 1,
++            1 => i.start = std.math.maxInt(u64),
++            2 => i.start = files[i.file].size,
++            3 => i.file = @intCast(files.len),
++            4 => i.rank = @intCast(i.shape.len + 1),
++            5 => i.shape[0] = std.math.maxInt(usize),
++            6 => i.dtype = .f32,
++            7 => files[i.file].size = i.start + i.nbytes - 1,
++            8 => i.start = 0,
++            9 => i.shape[0] = 0,
++            10 => tensors[idx].name = "norm.weight",
++            11 => i.shape[i.rank] = 2,
++            12 => files[i.file].name = "../weights",
++            13 => {
++                tensors[idx].name = "norm.weight";
++                i.shape[0] = 2;
++                i.shape[1] = 4;
++                i.rank = 2;
++                i.dtype = .u8;
++            },
++            14 => {
++                tensors[idx].name = "head.weight";
++                i.shape[0] = 2;
++                i.shape[1] = 2;
++                i.rank = 2;
++            },
++            15 => {
++                tensors[idx].name = "layers.0.ffn.experts.0.w1.weight";
++                i.shape[0] = 2;
++                i.shape[1] = 2;
++                i.rank = 2;
++            },
++            16 => {
++                const other: usize = if (idx == 0) 1 else 0;
++                i.start = tensors[other].info.start;
++                files[i.file].size += 8;
++            },
++            17 => {
++                i.rank = 3;
++                @memset(i.shape[0..3], std.math.maxInt(u32));
++            },
++            else => unreachable,
++        }
++        var changed = parsed.value;
++        changed.tensors = tensors;
++        changed.files = files;
++        try save(&c, changed);
++        try t.expectError(error.BadPreparedManifest, only.open(a, io, root, 0, 1, null));
++        if (fault == 14) try checkRefusedAllocFailures(root, error.BadPreparedManifest);
++    }
++    try t.expectEqual(descriptors, try fixture.descriptorCount());
++    try save(&c, parsed.value);
++    var boot = try only.open(a, io, root, 0, 1, null);
++    defer boot.deinit();
++    var owned = boot.takePack();
++    defer owned.deinit();
++    try t.expect(!boot.owns_pack and boot.owns_cache);
++    try t.expect(owned.has("q.weight"));
++}
++
++test "prepared safety: marker snapshots resist writes and truncation and direct reads keep the codebook" {
++    var scope = try env.Scope.init();
++    defer scope.deinit();
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
++    defer a.free(root);
++    var c = try fixture.publish(&tmp, root, fixture.fixture_key);
++    defer c.deinit();
++    for ([_][:0]const u8{ "0", "1" }) |direct| {
++        try env.set("TF_LOAD_DIRECT", direct);
++        var boot = try only.open(a, io, root, 0, 1, null);
++        defer boot.deinit();
++        const linux = std.os.linux;
++        const fd = boot.pack.handles.items[0].handle;
++        try t.expectEqual(linux.E.PERM, linux.errno(linux.write(fd, "bad", 3)));
++        try t.expectEqual(linux.E.PERM, linux.errno(linux.ftruncate(fd, 0)));
++        try t.expectEqual(@import("core").exl3_layout.Codebook.mul1, try boot.pack.codebook(io, "head"));
++    }
++    var parsed = try manifest(&c);
++    defer parsed.deinit();
++    const tensors = try a.dupe(only.Tensor, parsed.value.tensors);
++    defer a.free(tensors);
++    for (tensors) |*entry| entry.marker = null;
++    parsed.value.tensors = tensors;
++    try save(&c, parsed.value);
++    try t.expectError(error.BadPreparedManifest, only.open(a, io, root, 0, 1, null));
++}
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 15dbdb130..b58ccf1fd 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -3,6 +3,8 @@ const std = @import("std");
+ const Rule = @import("environment.zig").Rule;
+ 
+ pub const rules = [_]Rule{
++    .{ .name = "TF_DSV41_PREPARED_ONLY", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (default 0; 1 requires verified prepared images without a checkpoint)" },
++    .{ .name = "TF_DSV41_PREPARED_KEY", .scope = .dsv41, .kind = .path, .blank_default = false, .forms = "a 64-digit hexadecimal prepared folder key" },
+     .{ .name = "TF_DSV41_MHC_DEFER", .scope = .dsv41, .kind = .toggle, .trim = " \t", .no_word = false, .forms = "0, 1, true, false, on, off or yes (any case)" },
+     .{ .name = "TF_DSV41_COEF_LATE", .scope = .dsv41, .kind = .toggle, .trim = " \t", .no_word = false, .forms = "0, 1, true, false, on, off or yes (any case)" },
+     .{ .name = "TF_DSV41_LOOKUP", .scope = .dsv41, .kind = .toggle, .trim = " \t", .forms = "0, 1, true, false, on, off, yes or no (any case); blank turns lookup drafts off" },
+-- 
+2.43.0
+
